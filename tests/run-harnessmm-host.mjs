@@ -117,7 +117,7 @@ test('settings toggle mounts, disables and re-enables the built plugin through C
 test('ordinary native same-message batching survives an ineligible graph envelope', async () => {
   const r = await run({ mode: 'native', enabled: true, scenario: 'batched' })
   assert.equal(r.certificates, 0)
-  assert.deepEqual(r.actions.map(a => a.name), ['ff_file', 'ff_edit'])
+  assert.deepEqual(r.actions.map(a => a.name), ['ff_read', 'ff_edit'])
   assert.match(r.source, /return a\+b/)
   assert.equal(r.physical.length, 2)
 })

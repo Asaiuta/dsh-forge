@@ -1,4 +1,4 @@
-/** Real DSH profile resolution for a source-linked Forge with no local runtime SDK. */
+/** Real DSH profile resolution for a source-linked dsh-forge-ng with no local runtime SDK. */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -27,11 +27,11 @@ export async function installLinkedResolution(ctx, modules, root, { omitPeer = f
   const installAnchor = path.join(install, 'package.json')
   fs.writeFileSync(installAnchor, JSON.stringify({ name: 'offline-host', dependencies: { '@deepseek-ai/dsh-llm': '*' } }))
   fs.mkdirSync(path.join(profileDir, 'node_modules'), { recursive: true })
-  fs.symlinkSync(root, path.join(profileDir, 'node_modules/dsh-forge'), 'junction')
-  fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({ name: 'offline-profile', dependencies: { 'dsh-forge': `link:${root}` } }))
+  fs.symlinkSync(root, path.join(profileDir, 'node_modules/dsh-forge-ng'), 'junction')
+  fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({ name: 'offline-profile', dependencies: { 'dsh-forge-ng': `link:${root}` } }))
   const resolution = await createRuntimeResolution({ installAnchor, home: profileHome,
-    profile: { dir: profileDir, skippedBundles: [], layers: [{ packageName: 'dsh-forge', packageDir: root }] } })
-  assert.equal(resolution.linkedRoots.some(row => row.name === 'dsh-forge' && path.resolve(row.realPath) === path.resolve(root)), true)
+    profile: { dir: profileDir, skippedBundles: [], layers: [{ packageName: 'dsh-forge-ng', packageDir: root }] } })
+  assert.equal(resolution.linkedRoots.some(row => row.name === 'dsh-forge-ng' && path.resolve(row.realPath) === path.resolve(root)), true)
   const fork = ctx.plugin(PluginPackages, { resolution })
   try { await fork } catch (error) { await fork.dispose(); throw error }
   return fork

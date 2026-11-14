@@ -6,6 +6,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
 import { createEditTool } from '../../src/tools-edit.ts'
+import { createReadFileTool } from '../../src/tools-read-file.ts'
 import { createFileTool } from '../../src/tools-files.ts'
 import { createExecutionGuard } from '../../src/execution.ts'
 import { defineForgeTool } from '../../src/host.ts'
@@ -51,6 +52,7 @@ export async function runHost({ modules, mode, enabled, scenario = 'success', st
     edit = createEditTool({ get() { throw new Error('fixture must not start an index') } }, { get: name => host.get(name) })
     const guard = createExecutionGuard(host.fs, host, policy)
     host.tools.register(defineForgeTool(edit, guard, { fs: host.fs, events: host }))
+    host.tools.register(defineForgeTool(createReadFileTool(), guard, { fs: host.fs, events: host }))
     host.tools.register(defineForgeTool(createFileTool(), guard, { fs: host.fs, events: host }))
     host.tools.register(tools.defineTool({ name: 'pilot_check', description: 'Offline fixture build/test.', parameters: { kind: { type: 'string', enum: ['build', 'test'], required: true } },
       output: { schema: { type: 'object', additionalProperties: false, properties: { exitCode: { type: 'integer', required: true } } }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
@@ -117,14 +119,14 @@ export async function runHost({ modules, mode, enabled, scenario = 'success', st
         await scheduler
       }
       let entries = [
-        { options: { id: 'dsh-forge', name: 'dsh-forge', config: { surface: 'full' } } },
-        { options: { id: 'dsh-forge-harnessmm', name: 'dsh-forge/harnessmm', config: { enabled: false, selector } } },
+        { options: { id: 'dsh-forge-ng', name: 'dsh-forge-ng', config: { surface: 'full' } } },
+        { options: { id: 'dsh-forge-ng-harnessmm', name: 'dsh-forge-ng/harnessmm', config: { enabled: false, selector } } },
       ]
       const forgeEntry = entries[0]
       const handler = createConfigHandler(() => ({
         entries: () => entries,
         async edit(entry, change) {
-          assert.equal(entry.options.id, 'dsh-forge-harnessmm')
+          assert.equal(entry.options.id, 'dsh-forge-ng-harnessmm')
           const config = change(entry.options.config, {})
           await mount(config) // Real Cordis lifecycle, local persistence seam.
           entries = entries.map(row => row === entry ? { options: { ...row.options, config } } : row)

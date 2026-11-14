@@ -3,7 +3,7 @@ export const expectedSourceHash = 'a4d428515bf4f53eaa146881e036fbb7156f0437c7afb
 export function fixturePlan() {
   const watch = [{ path: 'sum.mjs', sha256: expectedSourceHash }]
   return { nodes: [
-    { id: 'read', tool: 'ff_file', args: { action: 'read', files: [{ path: 'sum.mjs' }] }, accept: { field: ['read', 'complete'], equals: true } },
+    { id: 'read', tool: 'ff_read', args: { path: 'sum.mjs' }, accept: { field: ['complete'], equals: true } },
     { id: 'edit', tool: 'ff_edit', args: { path: 'sum.mjs', match: 'literal', find: 'return a-b', replaceWith: 'return a+b', reason: 'Fix the supplied sum fixture' }, accept: { field: ['status'], equals: 'applied' } },
     { id: 'build', tool: 'pilot_check', args: { kind: 'build' }, accept: { field: ['exitCode'], equals: 0 }, watch },
     { id: 'test', tool: 'pilot_check', args: { kind: 'test' }, accept: { field: ['exitCode'], equals: 0 }, watch },
@@ -16,19 +16,19 @@ export async function directFixture(tools, expectedHash) {
   let at = 'read'
   const rejected = reason => ({ status: 'deferred', at, reason, receipts })
   try {
-    const read = await tools.ff_file({ action: 'read', files: [{ path: 'sum.mjs' }] })
+    const read = await tools.ff_read({ path: 'sum.mjs' })
     receipts.push({ node: 'read', kind: 'action', value: read })
-    if (read?.read?.complete !== true) return rejected('guard_rejected')
+    if (read?.complete !== true) return rejected('guard_rejected')
     at = 'edit'
     const edit = await tools.ff_edit({ path: 'sum.mjs', match: 'literal', find: 'return a-b', replaceWith: 'return a+b', reason: 'Fix the supplied sum fixture' })
     receipts.push({ node: 'edit', kind: 'action', value: edit })
     if (edit?.status !== 'applied') return rejected('guard_rejected')
     const unchanged = async () => {
       if (typeof expectedHash !== 'string' || !/^[a-f0-9]{64}$/.test(expectedHash)) return 'missing_snapshot'
-      const value = await tools.ff_file({ action: 'read', files: [{ path: 'sum.mjs', startLine: 1, endLine: 1 }] })
+      const value = await tools.ff_read({ path: 'sum.mjs' })
       receipts.push({ node: at, kind: 'watch', path: 'sum.mjs', value })
-      const page = value?.read
-      return page?.complete === true && page.total === 1 && page.items?.length === 1 && page.items[0].snapshot === expectedHash ? undefined : 'source_changed_or_unreadable'
+      const page = value
+      return page?.complete === true && page.items?.length === 1 && page.items[0].snapshot === expectedHash ? undefined : 'source_changed_or_unreadable'
     }
     at = 'build'
     const buildGuard = await unchanged()

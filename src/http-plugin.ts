@@ -202,7 +202,7 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
         return
       }
       if (request.method === 'GET') {
-        const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge/harnessmm')
+        const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge-ng/harnessmm')
         send(response, 200, { ok: true, state: { ...readSettings(findEntry(current).options.config),
           ...readHarnessSettings(harness?.options.config, harness !== undefined, harnessActive()) } })
         return
@@ -214,7 +214,7 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
 
       const body = await readJson(request)
       const entry = findEntry(current)
-      const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge/harnessmm')
+      const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge-ng/harnessmm')
       const schedulerEdit = body !== null && typeof body === 'object'
         && (Object.hasOwn(body, 'harnessmmEnabled') || Object.hasOwn(body, 'harnessmmSelector'))
       if (schedulerEdit && !harness) throw new ConfigEditError('请先更新并重新加载 Forge 插件，缺少 HarnessMM 配置条目')
