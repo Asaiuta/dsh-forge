@@ -42,7 +42,10 @@ const listeners = []
 assert.equal(name, 'dsh-forge-ng')
 assert.deepEqual([...inject], ['tools', 'commands', 'fs', 'systemPrompt'])
 
-for await (const d of apply(host)) { if (typeof d === 'function') disposers.push(d) }
+// Real host contract (cordis.js:359-365): apply(ctx, config) with config
+// validated through runtime.Config["~standard"] beforehand — pass the exact
+// profile row shape the desktop ships.
+for await (const d of apply(host, { hideBuiltinTools: true, governPack: true, statusCommand: true })) { if (typeof d === 'function') disposers.push(d) }
 
 // Dynamic mounting: the 4 govern schemas register conditionally, invisible
 // until a forge_govern call selects the pack.
@@ -69,6 +72,17 @@ assert.equal(sections.length, 1, 'guidance section registered')
 assert.match(sections[0].text, /forge_search what=name/)
 assert.equal(commands.length, 1, 'status command registered')
 assert.equal(commands[0].name, 'forge-ng-status')
+// dsh-commands normalizeDefinition contract (host lib/index.js:149-163):
+// name regex, non-empty description, function handler, no empty input hint.
+assert.match(commands[0].name, /^[a-z][a-z0-9_-]*$/u)
+assert.ok(commands[0].description.trim().length > 0, 'description non-empty')
+assert.equal(typeof commands[0].handler, 'function')
+assert.ok(!('input' in commands[0]) || commands[0].input.hint.trim().length > 0, 'no empty input hint')
+// normalizeResult contract (host lib/index.js:184-204): result carries kind.
+const statusResult = await commands[0].handler()
+assert.equal(statusResult.kind, 'success')
+assert.match(statusResult.text, /sidecar: connected/)
+console.log('status command ok:', statusResult.text.split('\n')[0])
 
 // one real engine round-trip through the built bundle
 const search = registered.find(d => d.name === 'forge_search')

@@ -46,8 +46,9 @@ function optionalService<T>(host: NgHostContext, name: string): T | undefined {
   return (typeof host.get === 'function' ? host.get(name) : undefined) as T | undefined
 }
 
-export async function* apply(ctx: Context & NgHostContext) {
-  const rawConfig = (ctx as unknown as { config?: Record<string, unknown> }).config
+export async function* apply(ctx: Context & NgHostContext, rawConfig?: unknown) {
+  // Config arrives as apply's second argument (cordis convention). Reading
+  // ctx.config throws "cannot get property without inject" on the host proxy.
   const config: NgConfig = resolveConfig(rawConfig)
   const host = ctx as unknown as NgHostContext
   const sidecar = new Sidecar(config.sidecarPath ?? Sidecar.defaultBinary())
@@ -88,7 +89,7 @@ export async function* apply(ctx: Context & NgHostContext) {
   }
 
   if (config.statusCommand && host.commands) {
-    host.commands.register(createNgStatusCommand(sidecar, owned.size))
+    yield host.commands.register(createNgStatusCommand(sidecar, owned.size))
   }
 }
 
@@ -96,15 +97,16 @@ function createNgStatusCommand(sidecar: Sidecar, toolCount: number) {
   return {
     name: 'forge-ng-status',
     description: '查看 dsh-forge-ng 引擎状态（sidecar 连通性、常驻工具面、内置隐藏）。',
-    input: { hint: '' },
-    async handler(): Promise<{ text: string }> {
+    // No `input`: the host rejects an empty hint (dsh-commands normalizeDefinition),
+    // and a no-arg command needs none.
+    async handler(): Promise<{ kind: 'success'; text: string }> {
       const alive = await sidecar.ping()
       const lines = [
         `dsh-forge-ng ${alive ? 'sidecar: connected' : 'sidecar: UNAVAILABLE（检查 rust_indexer/target/release 构建）'}`,
         `常驻工具：${toolCount}（forge_search / forge_read / forge_edit / forge_file / forge_symbols${toolCount > 5 ? ' + forge_govern' : ''}）`,
         '协议：forge-core v2（docs/ng-rewrite-spec.md §2）',
       ]
-      return { text: lines.join('\n') }
+      return { kind: 'success' as const, text: lines.join('\n') }
     },
   }
 }
