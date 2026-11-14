@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { workdirOf, type ForgeExec } from './core.ts'
 import { sourceRead, sourceSymbol, sha256 } from './source-read.ts'
-import { boundedOutput, jsonBytes, outputFragment, OUTPUT_CONTENT_BYTES } from './output-budget.ts'
+import { boundedOutput, jsonBytes, outputFragment, OUTPUT_CONTENT_BYTES, OUTPUT_PAGE_BYTES } from './output-budget.ts'
 
 interface Selection { path: string; symbol?: string; startLine?: number; endLine?: number }
 interface Cursor { scope: string; selections: Selection[]; snapshot: string; index: number; offset: number; expires: number }
@@ -22,7 +22,7 @@ function selectionsOf(value: unknown): Selection[] {
     return { path: s.path, ...(s.symbol ? { symbol: s.symbol } : {}), ...(s.startLine ? { startLine: s.startLine } : {}), ...(s.endLine ? { endLine: s.endLine } : {}) }
   })
 }
-export function createBatchReader() {
+export function createBatchReader(windowBytes: number = OUTPUT_CONTENT_BYTES) {
   const cursors = new Map<string, Cursor>()
   return {
     description: 'Read 1–20 explicit UTF-8 files, ranges or symbols. LF-normalized text; lossless UTF-16 fragments under a shared byte budget. Continue with cursor alone; source changes invalidate it. A single symbol uses files=[{path,symbol}]; plain single-file reads use read.',
@@ -77,7 +77,7 @@ export function createBatchReader() {
         if (startLine > lines.length) throw new Error(`startLine exceeds ${source.file}'s ${lines.length} lines`)
         const selected = lines.slice(startLine - 1, endLine).join('\n')
         const base = { index, path: source.file, snapshot: source.snapshot, startLine, endLine, offset, end: selected.length, total: selected.length, text: '', complete: true }
-        const available = OUTPUT_CONTENT_BYTES - used - jsonBytes(base) - 32
+        const available = windowBytes - used - jsonBytes(base) - 32
         if (available < 16) { if (!items.length) throw new Error('selection identity exceeds output budget'); break }
         const fragment = outputFragment(selected, offset, available)
         const item = { ...base, text: fragment.text, end: fragment.end, complete: fragment.end === selected.length }
@@ -93,7 +93,7 @@ export function createBatchReader() {
         while (cursors.size > 128) cursors.delete(cursors.keys().next().value!)
         result.nextCursor = nextCursor
       }
-      return boundedOutput(result, 'narrow files')
+      return boundedOutput(result, 'narrow files', windowBytes + OUTPUT_PAGE_BYTES)
     },
   } as const
 }

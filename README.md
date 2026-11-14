@@ -10,6 +10,8 @@
 
 > **状态** `v0.2.0` · 尚未发布到 npm，按[源码安装](#安装) · MIT · 需要 Node `^22.19 || >=24` 与 DSH `>=0.2.0-rc.2`
 
+任务分配与交接位于台账的「计划」页；操作查询与取消位于顶部「… → 操作记录」。可选的操作回执去重、引用证据和 Rust 执行配置见 [能力说明](docs/adopted-capabilities.md)。
+
 ## 目录
 
 - [架构](#架构)
@@ -34,6 +36,8 @@
 
 可选的原生索引 sidecar（`rust_indexer/`）会接管扫描、事实提取和图缓存校验。不装也能用全部工具，只是符号与 Trace 查询会退回 WASM 路径。
 
+另有默认关闭的 [HarnessMM 宿主调度器](docs/harnessmm.md)：标准模式和 PTC 共用执行图、跨反馈复用及模型回调替换。已通过离线真实宿主验证，在线质量与费用收益尚未评估。
+
 ---
 
 ## 工具面
@@ -42,7 +46,7 @@
 |---|---|---|---|
 | `ff_find` | 检索 | 模糊查找文件名和路径，容错拼写。路径模式交给内置 `glob`。 | 记得大概文件名或拼写不确定时使用。 |
 | `ff_grep` | 检索 | 模糊内容搜索，或一次查询多个字面量。普通文本和正则交给内置 `grep`。 | 搜索调用点、配置名和不确定的文本。 |
-| `ff_symbols` | 检索 | `view=outline` 列出单文件定义；`view=definitions` 跨文件查找精确符号定义。正文交给内置 `read`。 | 已知符号用 `read file_path=<file>#<Symbol>`。 |
+| `ff_symbols` | 检索 | `view=outline` 列出定义；`view=definitions` 定位定义；`view=references` 按证据类型分页查看引用候选。 | 已知符号直接读取；引用候选不等于安全重命名证明。 |
 | `ff_trace` | 完整 | 静态依赖、影响、IPC、暴露关系和 FFI 证据。 | 定义查询交给 `ff_symbols`，不接受 `symbol:`。 |
 | `ff_edit` | 完整 | 编辑、复查已有批次、执行符号。默认编辑仍可追加 `verify`。 | `action=verify` 不制造编辑批次；`action=eval` 试跑 JS/Python 或已有 Rust 测试。 |
 | `ff_file` | 完整 | 多文件/范围/符号读取，以及创建、删除、移动、代码转移。 | `action=read` 用 `files` 或续页 `cursor`；符号编辑归 `ff_edit`。 |
@@ -141,7 +145,7 @@ AST 支持 11 种语言：JavaScript、TypeScript（含 TSX/MTS/CTS）、Python�
   name: dsh-forge
   config:
     surface: full                   # 默认 retrieval
-    hideBuiltinWrites: true          # 默认 false；仅 full 生效
+    hideBuiltinTools: true           # 默认 true；retrieval 只隐 read/glob/grep，full 额外隐 edit/write
 ```
 
 | `surface` | 结果 |
@@ -153,7 +157,7 @@ AST 支持 11 种语言：JavaScript、TypeScript（含 TSX/MTS/CTS）、Python�
 
 `action=eval` 的小结果和日志直接放在 `evaluation.result`，`resultComplete: true` 表示本次已返回完整存档，无须再查询。较大结果为 `resultComplete: false`，通过 `resultId`、`offset` 续读；`evidenceComplete` 单独表示采集是否丢失内容，超时或日志截断仍会标记不完整。`action=verify path=...` 默认只检查语法；按 batch 复查默认检查 bridge 和语法。显式在 path 模式请求 bridge/IPC 仍返回 `not_run`，因为没有修改前基线。
 
-`hideBuiltinWrites` 在替代能力可用的代理中隐藏内置 `edit` / `write`，原生 schema、PTC 声明及内置提示词同步消失。当前支持共享本地文件系统、无沙箱或会话为 `danger-full-access`、从全局或预设继承的工具。受限会话保留内置权限升级入口；远程文件系统、代理自身注册的工具、缺少公开限制接口或 Forge 替代工具被遮蔽时也保留入口。`/forge-status` 显示逐项结果。关闭开关、切回 retrieval 或卸载会恢复原入口；其它插件自身的限制不受影响。
+`hideBuiltinTools` 默认开启，在替代能力可用的代理中隐藏内置 `read` / `glob` / `grep` / `edit` / `write`，原生 schema、PTC 声明及内置提示词同步消失。`retrieval` 只隐 `read` / `glob` / `grep`（这三个 Forge 工具两面都挂），`full` 额外隐 `edit` / `write`。当前支持共享本地文件系统、从全局或预设继承的工具；写入类的替代还需要无沙箱或会话为 `danger-full-access`，受限会话保留内置 `edit` / `write` 的权限升级入口——但 `read` / `glob` / `grep` 从不申请授权，受限会话也照常隐藏。远程文件系统、代理自身注册的工具、缺少公开限制接口或 Forge 替代工具被遮蔽时同样保留内置入口。`/forge-status` 显示逐项结果。关闭开关或卸载会恢复原入口；其它插件自身的限制不受影响。
 
 启用后的整文件写入使用 `ff_file action=create`，覆盖已有文件须显式 `overwrite=true`；限工作区内、8 MiB，自动创建缺失父目录。权限或观察版本拒绝时不创建目录；提交失败清理本次仍为空的目录，成功批次的文件回滚保留目录。
 
@@ -239,11 +243,11 @@ UI 修改前后全文仅放入 SDK 展示元数据，不再放进工具 `value` 
 - **设置 → DSH-Forge**：设置面板侧栏里的一行（页面标题同名）。
 - **插件 → dsh-forge → 配置**：插件管理页里该组合包自己的配置页，行内摘要写「检索工具与内置工具增强」。
 
-两处是同一个页面，包含 surface 控件和「可替代时隐藏内置 edit / write」开关；后者仅 full 可设置。
+两处是同一个页面，包含 surface 控件、「可替代时隐藏内置 edit / write」开关（仅 full 可设置），以及默认关闭的 **HarnessMM** 开关和**候选选择**。开关与候选选择即时保存；主设置仍使用“保存”。候选选择可在 HarnessMM 关闭时预先配置。次要解释收进 info 提示，键盘聚焦或点击可读。
 
 保存写入的是**当前 profile 的 `cordis.patch.yml`**（`configEditor` 的语义），然后走 Loader 的正常生命周期 —— 这一行会被重载，工具面真的按新配置重新注册，不需要重启应用。
 
-页面只写 `surface` 和 `hideBuiltinWrites`，其它键原样穿过，不会被页面删掉。
+“保存”只写主行的 `surface` 和 `hideBuiltinTools`，其它键原样穿过。HarnessMM 开关与候选选择每次只保存各自字段并重载调度器行，不改变另一字段，也不提交或丢弃未保存的工具设置。候选选择中“交还主模型”对应 `selector: abstain`，“模型选择（额外请求）”对应 `selector: model`，后者会在多个候选同时就绪时额外请求当前模型并产生费用。开关与实际挂载不一致时显示等待状态，正常稳定状态仅保留读屏通知。首次升级需重新加载新版组合包。启停说明、低成本测试方法和可复制提示词见 [HarnessMM 文档](docs/harnessmm.md#低成本验收)。
 
 页面依赖一条独立行 `dsh-forge-http`（`inject: ['webServer','configEditor']`，路由 `GET/POST /forge-config`）。headless / SDK profile 没有 `webServer`，这一行由 cordis 直接跳过，主插件照常加载，只是没有页面可用。
 
@@ -251,21 +255,21 @@ UI 修改前后全文仅放入 SDK 展示元数据，不再放进工具 `value` 
 
 装了 `dsh-better-sidebar` 时，右侧栏的「+」菜单里多一页**台账**：批次列表（`#id`、时间、kind、reason、文件数、检查徽标），点开一批看逐文件快照 diff。
 
-布局按用户可见的 VCPChat ProjectForge 对齐：计划、施工线、改动文件、详情、Git 五个互斥分页。工程选择只占一条紧凑导航，搜索、创建、跨工作区选择放入“工程管理”折叠区，不再占用大块侧栏。施工线内提供搜索折叠区；点击批次进入详情，返回时回施工线；工程验收报告保留在详情页。
+布局按用户可见的 VCPChat ProjectForge 对齐：计划、施工线、文件、详情、Git 五个互斥分页。工程选择只占一条紧凑导航，搜索、创建、跨工作区选择放入“工程管理”折叠区，不再占用大块侧栏。施工线内提供搜索折叠区；点击批次进入详情，返回时回施工线；工程验收报告保留在详情页。
 
-Git 分页首先是一扇门：**进入即切换到 better-sidebar 自带的 Git 页**（`openTab({ type: 'git' })`，那个内置分页的 id 一直叫 `git`）。它已有状态、暂存、提交、推送、分支、提交图和带语法高亮的 diff，本插件不再造第二套。打开前先查 `getTab('git')` 且 `isTabEnabled('git') !== false`；因为 `openTab` 对禁用或缺失的类型是**静默空操作**，所以结果会如实回报，不能假定成功。`getTab` 本身不可用（很老的版本）不算“确定缺失”，此时仍会尝试，否则会被永久困在降级视图。
+Git 页直接提供本地变更浏览，暂存、提交、推送等通过 **打开宿主 Git** 进入 better-sidebar。进入分页不会自动跳转；按钮点击时仍检查宿主 Git 页是否存在及启用，打开失败会显示错误。
 
-**跳转必须用 ref 守卫，只跑一次。** `openTab` 内部走 `store.reduce`，是**同步**通知并触发重渲染的；如果把这个动作挂在随渲染重建的回调或未加守卫的 effect 上，就会变成：打开 → 重渲染 → 再打开 → …，直到 React 抛 “Maximum update depth exceeded” 崩溃。因此：(1) `openBuiltinGitTab(sidebar)` 只在 `ctx.inject` 作用域里创建一次，不放进每次渲染都执行的 `component` 工厂里；(2) 组件内用 ref 保证**每次进入只跳一次**，离开再进入才重新允许。两层都做，因为任一层单独依靠对方的引用稳定性都不够。
+分支栏、28px 文件行和差异配色对齐 better-sidebar，沿用宿主语义色。冲突、已暂存、更改分别分组，可折叠目录、切换平铺列表并筛选路径。文件列表和 diff 都按可视窗口渲染，目录排序复用 Collator，折叠操作复用已构建的树。
 
-只有在那扇门打不开时（分页被设置禁用，或这个版本没装），才提供降级的只读视图：分支、上游、领先/落后（`↑n ↓n`）、远程，按“冲突 / 已暂存 / 工作区改动”分组的**目录树**，以及点开后的左侧索引版本 / 右侧工作区原文对照。
+选中文件后才读取 Git 原生 patch：已暂存对比 HEAD 与索引，工作区对比索引与当前文件，冲突对比 HEAD 与含冲突标记的工作区。支持统一/并排视图，旧、新文本与行号均保留；默认每个变更保留 3 行上下文，可显式展开完整上下文。新增、删除、重命名、二进制和仅属性变化分别呈现。语法着色只处理当前可见的短行，长行完整显示为纯文本。
 
-改动清单按编辑器惯例呈现：每行一个等宽单字母状态徽标（M/A/D/R/U）用宿主 `--dsw-alias-state-*` 语义色着色；文件名在前、目录路径变暗、行数 `+n −n` 右对齐；分组标题带数量胶囊。目录树把 `src/client/changes/*` 这类平铺列表折成层级，并像编辑器一样压缩单子目录链（无自带文件且只有一个子目录时并成 `src/client/changes` 一行），压缩在分支处或本层有文件处停止；目录行带变更文件数，可展开/收起，默认全展开；排序固定为目录优先、名称大小写不敏感 + 码位兜底，不随运行环境 locale 变化。这里不暂存、不提交、不推送、不丢弃；`POST /forge-git` 直接 405，后端也没有对应路由，误点改不了仓库。Git 历史与施工快照是两套独立记录。不在仓库内、无未提交改动、二进制、超过 1 MiB、该侧版本不存在都会分别说明，不截断冒充完整。
+隐藏分页取消在途读取，返回分页或刷新重新查询状态并清空差异缓存。当前状态内最多缓存 6 份 patch，合计不超过 2,000,000 个 UTF-16 code units；超过缓存预算的结果仍可查看。不会后台轮询仓库；外部修改后用刷新获取新状态。读取命令超时或超过输出上限时明确报错，不把截断 patch 当作完整差异。
 
-视觉层米用参考实现的结构语言：施工线是左侧细轨 + 圆点的时间线，圆点颜色只表达批次种类（edit 蓝、rollback 橙、external 紫、delete 红、create 绿）；批次与任务是 1px 细边、10px 圆角的卡片；状态用胶囊徽标着色（同组绿/橙/红/紫，明暗背景均可读）；计划页指标改为随容器自动换列的网格。不搬的部分：Electron 标题栏与窗口按钮、`backdrop-filter` 玻璃面板、CodeMirror 编辑器。布局用容器查询而非固定 300px 分栏，因为没有 300px 可占。
+页面不提供仓库写入路由，`POST /forge-git` 返回 405。Git 与施工快照是独立数据源；模型工具的输出契约未扩张。
 
 按钮、文本输入和分页条采用宿主 `Button` / `Input` / `SegmentedTabs`，任务与报告草稿在切页时保留。台账根容器自身负责纵向滚动，受侧栏高度限制，不依赖外层页面滚动；换分页时回到顶部。
 
-Git 读取经宿主 `subprocess` 能力执行，环境为 `GIT_CONFIG_COUNT=0`、`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`、`LC_MESSAGES=C`，单命令 30s 超时、输出 8 MiB 上限；宿主不提供子进程能力时路由返回 503，不降级到 `node:child_process` 在沙箱外 spawn。命令只包含 `rev-parse / status --porcelain=v2 / diff --numstat / remote / show :path`。路径经规范化后必须留在仓库根内，`.git` 及其 NTFS 别名（`GIT~1`、尾随点/空格、`::$INDEX_ALLOCATION`）一律拒绝。
+Git 读取经宿主 `subprocess` 能力执行，环境为 `GIT_CONFIG_COUNT=0`、`GIT_TERMINAL_PROMPT=0`、`GIT_OPTIONAL_LOCKS=0`、`LC_MESSAGES=C`，单命令 30s 超时、输出 8 MiB 上限；宿主不提供子进程能力时路由返回 503，不降级到 `node:child_process` 在沙箱外 spawn。状态读取固定使用 5 条命令（仓库根、状态、两侧 numstat、远程名称）；差异通过只读 `git diff` 获取，禁用外部 diff、textconv 和路径通配解释；新文件通过 `--no-index` 比较，不改动真实索引。路径经规范化后必须留在仓库根内，`.git` 及其 NTFS 别名（`GIT~1`、尾随点/空格、`::$INDEX_ALLOCATION`）一律拒绝。
 
 - 数据就是 `~/.dsh/forge/snapshots/` 里的账本，与 `ff_history` 同源；检查徽标区分历史判定与当前适用性，`passed→stale` 不是当前通过。
 - 列表支持 `keyword`、`pathContains`、`actor`、`kind`、`projectId`、`taskId`、精确 `file` 和 `unassigned` 筛选及不透明游标分页；`taskId` 需要 `projectId`，工程与未归属互斥。改变筛选或工程修订必须重新查询，旧游标不能混用。
@@ -297,6 +301,8 @@ Git 读取经宿主 `subprocess` 能力执行，环境为 `GIT_CONFIG_COUNT=0`�
 
 源码修改不会自动更新正在运行的 GUI：需先 `pnpm run build` 生成客户端/服务产物，再由宿主重载插件并刷新页面。设置页保存 surface 触发的配置重载，不等于替你构建了新源码。
 
+设置页独立浏览器验收：设置 `DSH_FORGE_NATIVE_MODULES` 为宿主 `node_modules`、`DSH_FORGE_REACT_MODULES` 为含 React/ReactDOM 的模块目录后，运行 `node tests/build-settings-layout.mjs`，再用已安装 Playwright 的 Python 运行 `tests/verify-settings-layout.py`。使用未改写的宿主 Button、SegmentedControl、Tooltip、info 图标及 CSS，检查 1100px/360px × 明暗主题 × 中英文八组布局、提示键盘/点击/关闭、费用信息、标签与保存隔离。夹具只提供本地 mock HTTP，不启动服务器，不代表线上 GUI 已部署。
+
 本轮本地构建已成功（含 pnpm 自动 prepare），但未完成宿主重载，不宣称已部署到运行中的 GUI。2026-11-02 使用 Playwright/Edge 访问现有 GUI `http://127.0.0.1:33158`，页面和台账接口均返回 `Browser access is disabled`；未改变访问策略、未启动替代服务器，因此没有完成浏览器 E2E/布局验收。源码/组件测试不能冒充该 URL 的真实加载验收。
 
 独立组件浏览器验证：`tests/build-ledger-layout.mjs` 从本地宿主组件副本抽取未经改写的 Button/Input/SegmentedTabs 及其 CSS，配合真实 React 和 mock HTTP，`tests/verify-ledger-layout.py` 使用 Playwright/Edge 检查固定 640px 高容器。1100px/360px × 明暗主题四组均验证导航收起高度 ≤48px、滚轮与 Home/PageDown、尾部操作可达、单分页可见、详情返回及无横向溢出。该测试不启动服务器，也不等于已部署 GUI E2E；需用环境变量 `DSH_FORGE_NATIVE_MODULES`、`DSH_FORGE_REACT_MODULES` 指定本地模块目录。
@@ -308,7 +314,7 @@ Git 读取经宿主 `subprocess` 能力执行，环境为 `GIT_CONFIG_COUNT=0`�
 1. **数据都在插件私有目录**：快照与批次账本在 `~/.dsh/forge/snapshots/`，票据在 `~/.dsh/forge/tickets/`，验证记录在 `~/.dsh/forge/verification/`。即使用户仓库没有 Git，也有完整快照与回滚；这些目录整体可删，下次调用重建。旧版 `~/.dsh/forge/cards/` 随知识卡片工具一起废弃，留着也不会被读。
 2. **目录只在机器索引命中时返回**：`ff_find` 在机器索引（Everything）答话时会返回目录并带尾部 `/`，走 fff 模糊回退时只返回文件。路径模式和目录下的文件列表交给内置 `glob`，不要给 `ff_find` 传 `mode`。
 3. **单文件 2 MiB 上限**：AST 解析超限会降级并提示改用 `ff_grep`。
-4. **单文件正文优先内置 `read`，多文件用 `ff_file action=read`**：`ff_symbols` 只接受 `outline` 与 `definitions`；已知符号时使用内置 `read` 的 `file_path=<file>#<Symbol>`。增强不可用时，用 `ff_symbols view=definitions` 定位范围，再用内置 `read` 的 `offset` / `limit` 读正文。
+4. **单文件正文优先内置 `read`，多文件或已知符号用 `ff_file action=read`**：full 模式直接通过 `files=[{path,symbol}]` 读取已知定义，无需先取大纲。`ff_symbols` 提供 `outline`、`definitions` 与 `references`；retrieval 模式可用内置 `read` 的 `file_path=<file>#<Symbol>`。增强不可用时，用 `ff_symbols view=definitions` 定位范围，再用内置 `read` 的 `offset` / `limit` 读正文。
 5. **读取正文与结构分工**：`ff_symbols` 仅查询结构，不提供正文视图。保留旧读取层的历史基准：≤256 KB 一次性解码，更大的按 256 KB 分块；94 MB 日志读取 `L500001-500005` 时常驻内存 254 MB → 9 MB、缓冲区 93.8 MB → 0.25 MB，耗时 224 ms → 246 ms。该实现仍扫到 EOF 取总行数，是恒定内存而非零成本；这些历史数字不代表当前内置 read 增强的复测，也不恢复已移除的 Forge 正文参数。
 6. **分页预算与引擎硬截断分开**：`ff_grep` 每页最多返回 `limit` 条，单模式和多字面量模式都会保留已收集的溢出命中并通过 `nextCursor` 继续，写入覆盖层同样受作用域与分页预算约束。引擎在单文件内最多收集 2000 条；超过这 2000 条的命中无法翻页取得，结果会给出文件名与硬截断提示。游标绑定原查询与索引实例，5 分钟过期；未知、过期或变更参数的游标明确拒绝，不会静默从第一页重来。
 7. **空结果分两种**：区分"索引看不见"和"被 `path=` 约束滤掉"，后者会直接告出命中有多少落在约束之外。

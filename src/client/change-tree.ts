@@ -66,8 +66,9 @@ interface DirDraft {
  * Leaving this to the runtime's default locale would let the same change list
  * order differently on two machines.
  */
+const nameCollator = new Intl.Collator('en', { sensitivity: 'base' })
 function compareNames(left: string, right: string): number {
-  const collated = left.localeCompare(right, 'en', { sensitivity: 'base' })
+  const collated = nameCollator.compare(left, right)
   if (collated !== 0) return collated
   if (left === right) return 0
   return left < right ? -1 : 1

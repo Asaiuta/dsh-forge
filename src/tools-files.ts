@@ -9,8 +9,8 @@ import { resolveBeforeEvidence } from './tools-trace.ts'
 import { findSymbol, parseFile, normalizeText, symbolSpan, syntaxValid, detectLanguage } from './ast.ts'
 import { applyEditSteps } from './edit-engine.ts'
 import { isSymbolicLink } from './fs-paths.ts'
-import { validateAttribution } from './projects.ts'
-import { createBatchReader, type ReadManyPage } from './read-many.ts'
+import { validateAttribution, withTaskClaim } from './projects.ts'
+import { operationTool } from './operations.ts'
 
 /** Leading spaces of the nearest usable line at/after the insertion point (then before),
  *  skipping the moved range in same-file moves and tab-indented lines — space re-indent only.
@@ -168,14 +168,16 @@ function validateFileArgs(args: Record<string, unknown>): void {
 
 
 export function createFileTool() {
-  const reader = createBatchReader()
+  // Every remaining action mutates; reading lives in ff_read.
+  return operationTool(fileToolDefinition(), () => true)
+}
+function fileToolDefinition() {
   return {
     name: 'ff_file',
-    description: 'Read a known symbol with action=read, files=[{path,symbol}]; also batches files/ranges with snapshot paging. Plain single-file reads use read. Create/remove/move files or transfer code atomically inside the workspace. create makes missing parents; other writes require them. Read before writing; symbol edits use ff_edit.',
+    description: 'Create/remove/move files or transfer code atomically inside the workspace. create makes missing parents; other writes require them. Read before writing; symbol edits use ff_edit. Source reading is ff_read.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['read', 'create', 'remove', 'move', 'copy_code', 'move_code'], description: 'read takes files or cursor; writes take path and reason. Unrelated fields are rejected.' },
+      action: { type: 'string', required: true, enum: ['create', 'remove', 'move', 'copy_code', 'move_code'], description: 'All actions write; related fields are rejected per action. Source reading is ff_read.' },
       path: { type: 'string', description: 'Write target, absolute or workspace-relative; source for move/transfers.' },
-      ...reader.parameters,
       destination: { type: 'string', description: 'Required for move/transfers.' },
       content: { type: 'string', description: 'Required for create: literal UTF-8 text.' },
       overwrite: { type: 'boolean', description: 'create/move: allow overwriting the destination. Default false.' },
@@ -194,7 +196,6 @@ export function createFileTool() {
     },
     output: { schema: { type: 'object', additionalProperties: false, properties: {
       batch: { type: 'integer' }, files: { type: 'array', items: { type: 'string' } },
-      read: { type: 'object', additionalProperties: true, description: 'Read page: ordered selections with complete paths, source hashes, line ranges, UTF-16 offsets and LF text; complete/nextCursor govern continuation.' },
       note: { type: 'string' },
       audit: {
         type: 'object',
@@ -210,8 +211,7 @@ export function createFileTool() {
           rows: { type: 'array', items: { type: 'object', additionalProperties: true } },
         },
       },
-    } }, render: (_args: unknown, value: { batch?: number; files?: string[]; read?: ReadManyPage; note?: string; audit?: EditAudit }) => {
-      if (value.read) return reader.output.render(_args, value.read)
+    } }, render: (_args: unknown, value: { batch?: number; files: string[]; note?: string; audit?: EditAudit }) => {
       const lines = [`batch #${value.batch}\n${value.files!.join('\n')}${value.note ? `\n[${value.note}]` : ''}`]
       if (value.audit) lines.push(...renderAudit(value.audit))
       return [{ type: 'text' as const, text: lines.join('\n') }]
@@ -235,7 +235,6 @@ export function createFileTool() {
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       try {
-        if (args.action === 'read') { const { action: _, ...input } = args; return { read: await reader.execute(input, exec) } }
         validateFileArgs(args)
         const workspace = canonicalWorkspace(workdirOf(exec))
         const store = storeFor(workspace), action = required(args, 'action'), reason = required(args, 'reason')
@@ -253,7 +252,7 @@ export function createFileTool() {
         }
         const snapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : ''
         const committed = await withFileLock(store.dir, () => withFileLocks([source, ...(destination ? [destination] : [])], async () => {
-          const attribution = validateAttribution(workspace, args)
+          const attribution = validateAttribution(workspace, args, exec?.agent?.session?.header?.id ?? 'unknown')
           await prepareWorkspace(store, exec)
           exec?.signal?.throwIfAborted()
           // Checked inside the locks, for the same reason ff_edit checks inside
@@ -412,7 +411,7 @@ export function createFileTool() {
           }
           exec?.signal?.throwIfAborted()
           return await withNativeWrite(exec, changes.map(change => change.file), () => {
-            validateAttribution(workspace, attribution ?? {})
+            validateAttribution(workspace, attribution ?? {}, exec?.agent?.session?.header?.id ?? 'unknown')
             for (const change of changes) {
               const current = read(change.file)
               if ((current === null) !== (change.before === null) || current && change.before && !current.equals(change.before)) throw new Error('file changed during planning; nothing written')
@@ -425,7 +424,7 @@ export function createFileTool() {
               return { file, op: change.after === null ? 'delete' : change.before === null ? 'create' : 'update', before: change.before === null ? null : putBlob(store, change.before).id,
                 after: change.after === null ? null : putBlob(store, change.after).id, bytes: change.after?.length ?? 0, eol: enc.eol, bom: enc.bom }
             })
-            const commit = () => commitFiles(store, { kind: 'edit', actor: exec?.agent?.session?.header?.id ?? 'unknown', reason, nodes, ...(attribution ? { attribution } : {}) }, changes)
+            const commit = () => withTaskClaim(workspace, attribution, exec?.agent?.session?.header?.id ?? 'unknown', () => commitFiles(store, { kind: 'edit', actor: exec?.agent?.session?.header?.id ?? 'unknown', reason, nodes, ...(attribution ? { attribution } : {}) }, changes))
             const batch = action === 'create' ? withCreateParents(source, workspace, () => hasPendingTransaction(store), commit) : commit()
             return { batch: batch.id, files: nodes.map(node => node.file), ...(transferNote ? { note: transferNote } : {}) }
           })

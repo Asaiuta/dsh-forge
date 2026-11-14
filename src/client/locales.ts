@@ -3,9 +3,9 @@
  *
  * Two rules, both learned the hard way on other plugin pages:
  *
- *  - A control gets a label and nothing else. No rationale, no measured numbers,
- *    no sentence explaining why the setting exists — that belongs in the README,
- *    where it can be rewritten without a rebuild.
+ *  - Controls keep concise labels. Necessary secondary explanations belong in
+ *    accessible info tooltips, not permanent helper paragraphs. Consequential
+ *    choices retain explicit outcome wording.
  *  - A failure gets the shortest sentence that names what to fix. The host's own
  *    messages are already that shape, so they are shown verbatim rather than
  *    wrapped in an apology.
@@ -26,7 +26,20 @@ const zh = {
   surface: '工具面',
   surfaceRetrieval: '检索',
   surfaceFull: '完整',
-  hideBuiltinWrites: '可替代时隐藏内置 edit / write',
+  hideBuiltinTools: '可替代时隐藏内置 read / glob / grep / edit / write',
+  harnessmm: 'HarnessMM',
+  harnessmmInfo: 'HarnessMM 信息',
+  harnessmmHint: '开关与候选选择即时保存。关闭会丢弃未执行图，不撤销已完成的写入。建议在任务之间切换。',
+  harnessmmSelector: '候选选择',
+  harnessmmSelectorAbstain: '交还主模型',
+  harnessmmSelectorModel: '模型选择（额外请求）',
+  harnessmmSelectorInfo: '候选选择信息',
+  harnessmmSelectorHint: '多个候选同时就绪时，交还主模型，或使用当前模型额外请求一次选择，产生费用。唯一候选直接执行。选择后立即保存。',
+  harnessmmOn: '已开启',
+  harnessmmOff: '已关闭',
+  harnessmmPending: '已保存，等待生效…',
+  harnessmmUnavailable: '请更新并重新加载 Forge 插件',
+  harnessmmPendingError: '开关尚未生效，请检查插件状态或重新加载插件',
   save: '保存',
   discard: '放弃',
   saved: '已保存',
@@ -41,7 +54,20 @@ const en = {
   surface: 'Tool surface',
   surfaceRetrieval: 'Retrieval',
   surfaceFull: 'Full',
-  hideBuiltinWrites: 'Hide built-in edit / write when replaceable',
+  hideBuiltinTools: 'Hide built-in read / glob / grep / edit / write when replaceable',
+  harnessmm: 'HarnessMM',
+  harnessmmInfo: 'HarnessMM information',
+  harnessmmHint: 'The switch and candidate policy save immediately. Turning off discards pending graphs, not completed writes. Change between tasks.',
+  harnessmmSelector: 'Candidate selection',
+  harnessmmSelectorAbstain: 'Return to main model',
+  harnessmmSelectorModel: 'Model selection (extra request)',
+  harnessmmSelectorInfo: 'Candidate selection information',
+  harnessmmSelectorHint: 'With multiple ready candidates, return to the main model or make an extra, billable selection request using the current model. A single candidate runs directly. Changes save immediately.',
+  harnessmmOn: 'On',
+  harnessmmOff: 'Off',
+  harnessmmPending: 'Saved, applying…',
+  harnessmmUnavailable: 'Update and reload the Forge plugin',
+  harnessmmPendingError: 'The change is not active yet. Check the plugin status or reload it.',
   save: 'Save',
   discard: 'Discard',
   saved: 'Saved',

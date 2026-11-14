@@ -36,6 +36,8 @@ import type {
 import { readdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { dataDir } from './data-dir.ts'
+export { dataDir } from './data-dir.ts'
 
 /** Result shape every tool execute() returns to DSH. */
 export interface ToolFailure {
@@ -51,11 +53,7 @@ export interface ToolFailure {
  * ~/.pi/agent/fff; here ~/.dsh/forge/fff) so frecency learned across DSH
  * sessions accumulates in one place. Override with DSH_FORGE_DATA_DIR.
  */
-export function dataDir(): string {
-  const override = process.env.DSH_FORGE_DATA_DIR
-  if (override && override.trim() !== '') return path.resolve(override)
-  return path.join(homedir(), '.dsh', 'forge')
-}
+// The location helper is shared with the optional host scheduler.
 
 export function frecencyDbPath(): string {
   return path.join(dataDir(), 'fff', 'frecency')

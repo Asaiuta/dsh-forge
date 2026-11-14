@@ -3,15 +3,18 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { dataDir, withFileLock } from './core.ts'
 import { canonicalWorkspace } from './fs-paths.ts'
-import { atomicWrite, getBlob, readLedgerTail, storeFor, type LedgerBatch, type BatchAttribution } from './ledger.ts'
+import { atomicWrite, readLedgerTail, storeFor, type LedgerBatch, type BatchAttribution } from './ledger.ts'
 import { listRecords, applicabilityOf, type VerificationRecord } from './verification.ts'
+import { updateCoordination, validateCoordination, taskWritable, type TaskCoordination } from './task-coordination.ts'
+import { operationFor, type OperationIdentity } from './operation-context.ts'
+import { addLineStats, emptyLineStats, nodeLineStats, type LineStats } from './line-stats.ts'
 
 export type ProjectStatus = 'active' | 'review' | 'accepted' | 'archived'
 export type TaskStatus = 'pending' | 'doing' | 'done' | 'blocked'
-export interface ProjectTask { id: string; title: string; note: string; status: TaskStatus; archived: boolean; createdAt: number; updatedAt: number }
+export interface ProjectTask { id: string; title: string; note: string; status: TaskStatus; archived: boolean; createdAt: number; updatedAt: number; coordination?: TaskCoordination }
 export interface ProjectLink { taskId: string; batchId: number }
 export interface ProjectOverview {
-  batches: number; tasks: Array<{ id: string; title: string; note: string; status: TaskStatus; archived: boolean }>
+  batches: number; tasks: Array<Pick<ProjectTask, 'id' | 'title' | 'note' | 'status' | 'archived' | 'coordination'>>
   actors: Array<{ actor: string; batches: number }>; files: Array<{ file: string; count: number }>
   lineChanges: { added: number; deleted: number; unavailable: number; method: string }
 }
@@ -31,16 +34,16 @@ export interface TodoSource {
  writes: number
  todos: Array<{content: string; status: 'pending' | 'in_progress' | 'completed'}>
 }
-export interface Project { id: string; name: string; workspace: string; status: ProjectStatus; createdAt: number; updatedAt: number; revision: number; tasks: ProjectTask[]; links: ProjectLink[]; reports: ProjectReport[]; todoSource?: TodoSource }
+export interface Project { id: string; name: string; workspace: string; status: ProjectStatus; createdAt: number; updatedAt: number; revision: number; tasks: ProjectTask[]; links: ProjectLink[]; reports: ProjectReport[]; todoSource?: TodoSource; lastOperation?: OperationIdentity & { revision: number } }
 interface ProjectStore { version: 1; workspace: string; projects: Project[] }
 const projectStatuses = ['active', 'review', 'accepted', 'archived'] as const
 const taskStatuses = ['pending', 'doing', 'done', 'blocked'] as const
 const fields: Record<string, readonly string[]> = {
  create: ['name'], list: ['query'], get: ['projectId'], overview: ['projectId'],
  update: ['projectId','revision','name','status'],
- task_add: ['projectId','revision','title','status','note'],
- task_update: ['projectId','revision','taskId','title','status','archived','note'],
- task_delete: ['projectId','revision','taskId'],
+ task_add: ['projectId','revision','title','status','note','coordinated','dependencies'],
+ task_update: ['projectId','revision','taskId','title','status','archived','note','coordinated','dependencies','taskAction','taskRevision','expectedOwner','targetSessionId','reason','evidence','nextTaskId','nextTaskRevision'],
+ task_delete: ['projectId','revision','taskId','taskRevision'],
  link: ['projectId','revision','taskId','batchId'], unlink: ['projectId','revision','taskId','batchId'],
  report: ['projectId','revision','conclusion','issues','status'],
 }
@@ -97,6 +100,8 @@ function validateProject(p: Project, workspace: string): void {
   object(r.summary); reports.add(r.id)
  }
  if (p.status === 'accepted') complete(p)
+ if (p.lastOperation && (typeof p.lastOperation.id !== 'string' || !/^[a-f0-9]{64}$/.test(p.lastOperation.digest) || !Number.isSafeInteger(p.lastOperation.revision) || p.lastOperation.revision > p.revision)) throw new Error('invalid project operation identity')
+ validateCoordination(p)
 }
 function load(file: string, workspace?: string): ProjectStore {
  if (!existsSync(file)) {
@@ -174,7 +179,7 @@ export async function captureTodoProject(
     const title=todo.content.slice(0,20000)
     const status=todo.status==='in_progress'?'doing':todo.status==='completed'?'done':'pending'
     const found=byTitle.get(title) ?? target.tasks.find(t=>t.title===todo.content)
-    if(found){ found.status=status; found.updatedAt=now }
+    if(found){ if (!found.coordination) { found.status=status; found.updatedAt=now } }
     else target.tasks.push({id:randomUUID(),title,note:'',status,archived:false,createdAt:now,updatedAt:now})
    }
    target.todoSource={...target.todoSource!,turn,callId,capturedAt:now,callIds:[...callsOf(target),callId],writes:(target.todoSource!.writes ?? 1)+1,todos:snapshot}
@@ -220,7 +225,7 @@ export function isUnassignedBatch(workspace: string, batch: LedgerBatch): boolea
  return !batch.attribution && !listProjects({ workspace }).some(p => p.links.some(l => l.batchId === batch.id))
 }
 /** Explicit attribution is checked under the workspace lock, including at the mutation fence. */
-export function validateAttribution(workspace: string, input: { projectId?: unknown; taskId?: unknown }): BatchAttribution | undefined {
+export function validateAttribution(workspace: string, input: { projectId?: unknown; taskId?: unknown }, actor = 'unknown'): BatchAttribution | undefined {
  if (input.projectId === undefined) {
   if (input.taskId !== undefined) throw new Error('taskId requires projectId')
   return undefined
@@ -230,7 +235,27 @@ export function validateAttribution(workspace: string, input: { projectId?: unkn
  if (input.taskId === undefined) return { projectId }
  const taskId = text(input.taskId, 'taskId'), task = p.tasks.find(t => t.id === taskId)
  if (!task || task.archived) throw new Error('task not found or archived in project')
+ taskWritable(p, task, actor)
  return { projectId, taskId }
+}
+/** Called under the existing workspace/provider locks, immediately before the synchronous commit. */
+export function withTaskClaim<T>(workspace: string, attribution: BatchAttribution | undefined, actor: string, commit: () => T): T {
+ validateAttribution(workspace, attribution ?? {}, actor)
+ if (!attribution?.taskId) return commit()
+ const loc = location(workspace), state = load(loc.file, loc.root), project = state.projects.find(p => p.id === attribution.projectId)!
+ const task = project.tasks.find(t => t.id === attribution.taskId)!
+ if (!task.coordination || task.coordination.owner) return commit()
+ task.coordination.owner = actor; task.coordination.revision++; task.status = 'doing'; task.updatedAt = Date.now()
+ project.revision++; project.updatedAt = task.updatedAt
+ // A failed/crashed write may leave this explicit claim in place. Ownership is
+ // conservative; it is never proof that file changes succeeded. release is explicit.
+ atomicWrite(loc.file, JSON.stringify(state))
+ return commit()
+}
+export function coordinationReceipt(workspace: string, attribution?: BatchAttribution) {
+ if (!attribution?.taskId) return undefined
+ const project = getProject(workspace, attribution.projectId), task = project.tasks.find(t => t.id === attribution.taskId)
+ return task?.coordination ? { projectId: project.id, revision: project.revision, taskId: task.id, taskRevision: task.coordination.revision, owner: task.coordination.owner } : undefined
 }
 function linkedBatches(p: Project): LedgerBatch[] {
  const all = readLedgerTail(storeFor(p.workspace), Number.MAX_SAFE_INTEGER), ids = new Set(all.map(b => b.id))
@@ -253,41 +278,42 @@ function captureEvidence(p: Project, capturedAt: number): ReportEvidence {
   } }),
  }
 }
-/** Exact line LCS under a bounded work budget; binary/missing/large pairs are explicitly unavailable. */
-function lineDelta(before: Buffer | null, after: Buffer | null): { added: number; deleted: number } | null {
- if ((before?.includes(0)) || (after?.includes(0))) return null
- const lines = (b: Buffer | null) => { if (!b?.length) return []; const s=b.toString('utf8').replace(/\r\n?/g,'\n'); const a=s.split('\n'); if(a.at(-1)==='') a.pop(); return a }
- let a=lines(before), b=lines(after)
- let start=0; while(start<a.length && start<b.length && a[start]===b[start]) start++
- a=a.slice(start); b=b.slice(start)
- while(a.length && b.length && a.at(-1)===b.at(-1)) { a.pop(); b.pop() }
- if(a.length*b.length>1_000_000) return null
- const row=new Uint32Array(b.length+1)
- for(const x of a) { let diagonal=0; for(let j=1;j<=b.length;j++) { const old=row[j]; row[j]=x===b[j-1]?diagonal+1:Math.max(row[j],row[j-1]); diagonal=old } }
- return { added:b.length-row[b.length], deleted:a.length-row[b.length] }
-}
-function overview(p: Project): ProjectOverview {
- const batches=linkedBatches(p), actors=new Map<string,number>(), files=new Map<string,number>()
- const lineChanges={added:0,deleted:0,unavailable:0,method:'Exact textual line LCS per unique batch node; not semantic contribution; binary/missing/large nodes unavailable'}
+function overview(p: Project, panel = false): ProjectOverview & { changes?: number; lastActivity?: number } {
+ const batches=linkedBatches(p), actors=new Map<string,{batches:number;lineChanges:LineStats}>(), files=new Map<string,{count:number;lineChanges:LineStats}>()
+ const lineChanges={...emptyLineStats(),method:'Exact textual line LCS per unique batch node; not semantic contribution; binary/missing/large nodes unavailable'}
  const store=storeFor(p.workspace)
+ let changes=0, lastActivity=0
  for(const b of batches) {
-  actors.set(b.actor,(actors.get(b.actor)??0)+1)
+  const actor=actors.get(b.actor)??{batches:0,lineChanges:emptyLineStats()};actor.batches++;actors.set(b.actor,actor)
+  lastActivity=Math.max(lastActivity,b.ts)
   for(const n of b.nodes) {
-   files.set(n.file,(files.get(n.file)??0)+1)
-   const before=n.before===null?null:getBlob(store,n.before), after=n.after===null?null:getBlob(store,n.after)
-   const delta=(n.before!==null && before===null)||(n.after!==null && after===null)?null:lineDelta(before,after)
-   if(delta) { lineChanges.added+=delta.added; lineChanges.deleted+=delta.deleted } else lineChanges.unavailable++
+   changes++
+   const file=files.get(n.file)??{count:0,lineChanges:emptyLineStats()};file.count++;files.set(n.file,file)
+   const delta=nodeLineStats(store,n)
+   addLineStats(lineChanges,delta);addLineStats(actor.lineChanges,delta);addLineStats(file.lineChanges,delta)
   }
  }
- return {batches:batches.length,tasks:p.tasks.map(({id,title,note,status,archived})=>({id,title,note,status,archived})),actors:[...actors].map(([actor,batches])=>({actor,batches})),files:[...files].map(([file,count])=>({file,count})),lineChanges}
+ return {batches:batches.length,tasks:p.tasks.map(({id,title,note,status,archived,coordination})=>({id,title,note,status,archived,...(coordination ? { coordination: structuredClone(coordination) } : {})})),
+  actors:[...actors].map(([actor,value])=>({actor,batches:value.batches,...(panel?{lineChanges:value.lineChanges}:{})})),
+  files:[...files].map(([file,value])=>({file,count:value.count,...(panel?{lineChanges:value.lineChanges}:{})})),lineChanges,...(panel?{changes,lastActivity}:{}),}
 }
 export function projectOverview(workspace: string, projectId: string): ProjectOverview { return overview(getProject(workspace,projectId)) }
+/** Rich HTTP view; model tools and frozen report schemas retain their compact contract. */
+export function projectPanelOverview(workspace: string, projectId: string) { return overview(getProject(workspace,projectId),true) }
 
 /** HTTP/tool shared service. All mutation actions except create require projectId + current revision.
  * Unknown fields fail before IO. Returned records are detached disk snapshots. Human states are not machine checks.
  * Locking shares forge's workspace lock (single host process); each successful mutation replaces one JSON atomically.
  */
-export async function projectAction(input: unknown, defaultWorkspace?: string, actor = 'unknown'): Promise<Project | Project[] | ProjectOverview> {
+const PANEL_AUTHORITY = Symbol('project panel task management')
+/** Human panel actions have explicit authority; JSON/tool arguments cannot grant it. */
+export function projectPanelTaskAction(input: Record<string, unknown>, sessions: readonly string[]) {
+ if (input.action !== 'task_update') throw new Error('panel task action must be task_update')
+ if (['claim', 'handoff'].includes(String(input.taskAction)) && typeof input.targetSessionId !== 'string') throw new Error('请选择执行会话')
+ if (input.targetSessionId !== undefined && !sessions.includes(String(input.targetSessionId))) throw new Error('请选择此工作区已登记的执行会话')
+ return projectAction(input, undefined, 'forge-projects-http', PANEL_AUTHORITY)
+}
+export async function projectAction(input: unknown, defaultWorkspace?: string, actor = 'unknown', authority?: typeof PANEL_AUTHORITY): Promise<Project | Project[] | ProjectOverview> {
  object(input)
  const action=text(input.action,'action'); const allowed=fields[action]
  if(!allowed) throw new Error(`unknown action: ${action}`)
@@ -314,6 +340,7 @@ export async function projectAction(input: unknown, defaultWorkspace?: string, a
     if(input.status!==undefined) p.status=choice(input.status,projectStatuses,'status')
    } else if(action==='task_add') {
     p.tasks.push({id:randomUUID(),title:text(input.title,'title'),note:input.note===undefined?'':optionalText(input.note,'note'),status:input.status===undefined?'pending':choice(input.status,taskStatuses,'task status'),archived:false,createdAt:now,updatedAt:now})
+    updateCoordination(p, p.tasks.at(-1)!, input, actor, now)
    } else if(action==='report') {
     const status=choice(input.status,['draft','review','accepted'],'report status')
     if(!Array.isArray(input.issues)) throw new Error('issues must be a string array')
@@ -325,15 +352,18 @@ export async function projectAction(input: unknown, defaultWorkspace?: string, a
     const taskId=text(input.taskId,'taskId'); const task=p.tasks.find(t=>t.id===taskId)
     if(!task) throw new Error('task not found')
     if(action==='task_update') {
-     if(input.title===undefined && input.status===undefined && input.archived===undefined && input.note===undefined) throw new Error('task_update requires a change')
+     if(['title','status','archived','note','coordinated','dependencies','taskAction'].every(k => input[k]===undefined)) throw new Error('task_update requires a change')
+     updateCoordination(p, task, input, actor, now, authority === PANEL_AUTHORITY)
      if(input.note!==undefined) task.note=optionalText(input.note,'note')
      if(input.title!==undefined) task.title=text(input.title,'title')
      if(input.status!==undefined) task.status=choice(input.status,taskStatuses,'task status')
      if(input.archived!==undefined) { if(typeof input.archived!=='boolean') throw new Error('archived must be boolean'); task.archived=input.archived }
      task.updatedAt=now
     } else if(action==='task_delete') {
+     if (task.coordination && (input.taskRevision !== task.coordination.revision || task.coordination.owner && task.coordination.owner !== actor)) throw new Error('task deletion requires current taskRevision and ownership')
      p.tasks=p.tasks.filter(t=>t.id!==taskId); p.links=p.links.filter(l=>l.taskId!==taskId)
     } else {
+     if (task.coordination?.owner && task.coordination.owner !== actor) throw new Error('task links require the current owner')
      const batchId=integer(input.batchId,'batchId')
      if(!readLedgerTail(loc.store,Number.MAX_SAFE_INTEGER).some(b=>b.id===batchId)) throw new Error('batch not found in project workspace')
      const index=p.links.findIndex(l=>l.taskId===taskId && l.batchId===batchId)
@@ -343,6 +373,8 @@ export async function projectAction(input: unknown, defaultWorkspace?: string, a
    }
    p.revision++; p.updatedAt=now
   }
+  const operation = operationFor(loc.root)
+  if (operation) p.lastOperation = { ...operation, revision: p.revision }
   validateProject(p,loc.root)
   linkedBatches(p)
   mkdirSync(loc.store.dir,{recursive:true}); atomicWrite(loc.file,JSON.stringify(state))

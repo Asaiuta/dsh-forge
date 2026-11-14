@@ -34,7 +34,7 @@
 
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { peekTraceGraph } from './tools-trace.ts'
+import { assembleTraceGraph, peekTraceGraph } from './tools-trace.ts'
 import { extractTraceFileFromBytes, selectBridgeFacts } from './trace-facts.ts'
 import { scriptFacts } from './facts.ts'
 import { bridgeModel, diffBridges, type CheckResult } from './bridge-check.ts'
@@ -152,6 +152,32 @@ export function notApplicableAudit(requested: readonly string[], detail: string)
  *  "nothing to check", and staleness outranks an incomplete run. */
 const AUDIT_RANK: Record<AuditStatus, number> = { partial: 0, stale: 1, not_run: 2 }
 
+/** Workspaces with a graph build already in flight. */
+const WARMING = new Set<string>()
+
+/**
+ * Build the Trace graph in the background so the *next* edit can audit.
+ *
+ * The audit itself may not build: it runs on every edit, and rule 1 of this
+ * module is that a cold audit is skipped rather than paid for. But skipping
+ * forever is not a policy either — `peekTraceGraph` reads a process-local cache
+ * that nothing in a normal session ever fills, so the audit stayed dormant for
+ * the whole process and every edit reported `no_baseline`.
+ *
+ * The fix is the pattern `FinderPool.main` already uses: pay the build once,
+ * off the caller's path, and let later calls hit the cache. The caller's write
+ * lock is released before auditing, so this never delays the edit that
+ * triggered it. A failed build is not an edit failure — the next edit retries.
+ */
+function wakeTraceGraph(workdir: string): void {
+  const key = path.resolve(workdir)
+  if (WARMING.has(key)) return
+  WARMING.add(key)
+  void assembleTraceGraph(key)
+    .catch(() => { /* retried by the next edit */ })
+    .finally(() => WARMING.delete(key))
+}
+
 /**
  * Diff the cached before-facts against a freshly extracted edited file.
  *
@@ -259,7 +285,15 @@ export async function auditEdit(workdir: string, rel: string, steps: readonly Ed
   try {
     const assembled = peekTraceGraph(workdir)
     if (!assembled) {
-      return outcome('not_run', 'no_baseline', { detail: 'no cached Trace graph for this workspace; no consumer recheck was run' })
+      // Wake the graph for the next edit instead of staying dormant for the
+      // life of the process. The write lock is already released here, so this
+      // costs the caller nothing; assembleTraceGraph coalesces concurrent
+      // requests and fills the same process-local cache peekTraceGraph reads.
+      // Without this, the only thing that ever populated that cache was a
+      // manual ff_trace — so every edit in a normal session reported
+      // no_baseline and the audit never ran once.
+      wakeTraceGraph(workdir)
+      return outcome('not_run', 'no_baseline', { detail: 'no cached Trace graph for this workspace yet; no consumer recheck was run (warming it now — the next edit is audited automatically)' })
     }
     const baseline: AuditBaseline = {
       source: 'cached-graph',

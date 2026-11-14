@@ -57,6 +57,7 @@ function taskCounts(tasks: ProjectOverview['tasks']) {
 function taskSummary(task: ProjectOverview['tasks'][number]) {
  const truncated: string[] = []
  return { id: task.id, title: preview(task.title, 'title', truncated), status: task.status, archived: task.archived,
+  ...(task.coordination ? { coordination: { revision: task.coordination.revision, owner: task.coordination.owner, dependencies: task.coordination.dependencies.length, evidence: !!task.coordination.evidence } } : {}),
   ...(task.note ? { note: preview(task.note, 'note', truncated) } : {}), ...(truncated.length ? { truncated } : {}) }
 }
 function projectSummary(project: Project, withWorkspace = false) {
@@ -136,6 +137,7 @@ export class ProjectOutput {
    if (action === 'task_add' || action === 'task_update') {
     const task = action === 'task_add' ? project.tasks.at(-1)! : project.tasks.find(t => t.id === String(args.taskId).trim())!
     payload.task = taskSummary(task); payload.tasks = taskCounts(project.tasks)
+    if (args.taskAction === 'advance') payload.nextTask = taskSummary(project.tasks.find(t => t.id === args.nextTaskId)!)
    }
    if (action === 'task_delete') { payload.deletedTaskId = String(args.taskId).trim(); payload.tasks = taskCounts(project.tasks) }
    if (action === 'link' || action === 'unlink') payload.link = { taskId: String(args.taskId).trim(), batchId: args.batchId, linked: action === 'link' }

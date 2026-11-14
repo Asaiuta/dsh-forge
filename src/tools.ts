@@ -14,6 +14,7 @@ import type { GrepMode, GrepResult } from '@ff-labs/fff-node'
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { explainAbsence, literalNeedle, walkForName, walkNewerThan, type AbsenceWalk } from './absence.ts'
 import { overlaySnapshot, searchOverlay } from './overlay.ts'
+import { jsonBytes, outputFit, OUTPUT_CONTENT_BYTES, OUTPUT_PAGE_BYTES } from './output-budget.ts'
 import {
   CONTEXT_MAX,
   FILTER_MAX_EXTRA_PAGES,
@@ -30,6 +31,8 @@ import {
   type GrepItem,
   type ToolFailure,
   clampInt,
+  globToRegExp,
+  parseConstraints,
   compileConstraintFilter,
   noteQueryHit,
   renderFindItems,
@@ -245,23 +248,92 @@ interface GrepCallOptions {
   timeBudgetMs: number
   /**
    * The engine's `smartCase`, whose name is misleading: `true` is "insensitive
-   * only for an all-lowercase query", `false` is "always sensitive". ffgrep
-   * serves `true` (lowercase patterns ignore case, as its description says);
-   * the built-in `grep` serves `false`, because ripgrep's default is a
-   * case-sensitive regular expression and a takeover must not soften that.
+   * only for an all-lowercase query", `false` is "always sensitive".
+   *
+   * Per mode, because the two tools this one now answers for disagreed: fuzzy
+   * and plain serve `true` (a lowercase word matches any casing, which is what
+   * ffgrep always promised), while regex serves `false` — ripgrep's default is a
+   * case-sensitive regular expression, and a takeover that quietly widened it
+   * would make `foo` match `FOO`, which no regex author asked for. `(?i)` stays
+   * the explicit way to widen one.
    */
   smartCase: boolean
 }
 
-function grepCallOptions(mode: string | undefined, context: number, limit: number, timeBudgetMs: number, smartCase = true): GrepCallOptions {
+/**
+ * Relative-path filter from a `glob` pattern list: inclusive unless prefixed `!`.
+ *
+ * The matcher is {@link globToRegExp}, the same compiler a `path=` constraint
+ * already uses, so `**`, `?`, `{a,b}` and Windows case-insensitivity mean one
+ * thing in both places. With only exclusions present everything else stays in;
+ * with inclusions present a file must match one of them and none of the
+ * exclusions.
+ *
+ * @param patterns - non-empty patterns, `!` meaning exclude, in caller order.
+ */
+function globMatcher(patterns: readonly string[]): ((rel: string) => boolean) | undefined {
+  const { includes, excludes } = parseConstraints(patterns.join('\n'))
+  if (includes.length === 0 && excludes.length === 0) return undefined
+  const includeRes = includes.map((glob) => globToRegExp(glob))
+  const excludeRes = excludes.map((glob) => globToRegExp(glob))
+  return (rel: string) => {
+    const normalized = rel.split(path.sep).join('/')
+    if (excludeRes.some((re) => re.test(normalized))) return false
+    if (includeRes.length === 0) return true
+    return includeRes.some((re) => re.test(normalized))
+  }
+}
+
+/** Both constraints must hold; either being absent leaves the other alone. */
+function composeFilters(
+  first: ((rel: string) => boolean) | undefined,
+  second: ((rel: string) => boolean) | undefined,
+): ((rel: string) => boolean) | undefined {
+  if (!first) return second
+  if (!second) return first
+  return (rel: string) => first(rel) && second(rel)
+}
+
+const GREP_MODES = ['fuzzy', 'plain', 'regex'] as const
+type ForgeGrepMode = (typeof GREP_MODES)[number]
+
+/**
+ * Which matching mode actually runs, and whether the request was upgraded.
+ *
+ * An unspecified mode keeps ffgrep's habit: fuzzy for an ordinary word, because
+ * a typo is what this tool is for. Two conditions override it, and both are cases
+ * where fuzzy would answer a different question without saying so:
+ *
+ * - A non-ASCII query: fff 0.11.0's fuzzy matcher returns nothing at all for CJK
+ *   (measured: "中文标记" → 0 hits, the same text as a literal → 1).
+ * - Context: fuzzy hits carry no context lines (measured: contextBefore/After
+ *   length 0 in fuzzy, 2 in plain), so a context page would omit exactly what
+ *   was asked for.
+ *
+ * An explicit mode is honoured; asking for fuzzy *with* context is the one case
+ * that still upgrades, and the caller is told so in the result instead of being
+ * handed a page that answers a subtly different question.
+ */
+function resolveGrepMode(requested: ForgeGrepMode | undefined, pattern: string, context: number): { mode: GrepMode; upgraded: boolean } {
+  if (requested !== undefined) {
+    if (requested === 'fuzzy' && context > 0) return { mode: 'plain', upgraded: true }
+    return { mode: requested as GrepMode, upgraded: false }
+  }
+  if (context > 0) return { mode: 'plain', upgraded: false }
+  if (/[^\x00-\x7F]/.test(pattern)) return { mode: 'plain', upgraded: false }
+  return { mode: 'fuzzy', upgraded: false }
+}
+
+function grepCallOptions(mode: string | undefined, before: number, after: number, limit: number, timeBudgetMs: number): GrepCallOptions {
   const resolvedMode: GrepMode = mode === 'regex' || mode === 'fuzzy' ? mode : 'plain'
   return {
     mode: resolvedMode,
-    beforeContext: context,
-    afterContext: context,
+    beforeContext: before,
+    afterContext: after,
     pageSize: limit,
     timeBudgetMs,
-    smartCase,
+    // See the field note: a regex is case-sensitive unless it says otherwise.
+    smartCase: resolvedMode !== 'regex',
   } as const
 }
 
@@ -358,6 +430,69 @@ function runGrep(
   } as const
 }
 
+/**
+ * Engine pages a tally may walk.
+ *
+ * `files_with_matches`, `count` and `summary` describe the whole tree, so they
+ * follow the engine cursor instead of returning the first page. The cap bounds a
+ * pathological query's latency; reaching it is reported, never hidden.
+ */
+const GREP_COLLECT_MAX_PAGES = 40
+
+interface GrepTally {
+  counts: Map<string, number>
+  totalMatched: number
+  filesSearched: number
+  eligibleFiles: number
+  truncated: boolean
+  regexFallbackError?: string
+}
+
+/**
+ * Count matches per file across the whole edition.
+ *
+ * No items are retained, which is the point: a 200-hit page with context is
+ * hundreds of kilobytes, while the same answer as counts is a few hundred bytes.
+ * The walk uses the engine's maximum page size rather than the caller's
+ * content-limit, because `limit` describes how many lines a *page* shows and a
+ * tally shows none.
+ *
+ * @param filter - composed path/glob constraint, applied after the engine.
+ * @returns the tally, or a failure when the engine refuses the query.
+ */
+function countGrep(
+  lease: FinderLease,
+  pattern: string | string[],
+  options: GrepCallOptions,
+  filter: ((rel: string) => boolean) | undefined,
+): { value: GrepTally } | ToolFailure {
+  const counts = new Map<string, number>()
+  let cursor: GrepResult['nextCursor'] | undefined
+  let totalMatched = 0, filesSearched = 0, eligibleFiles = 0, truncated = false
+  let regexFallbackError: string | undefined
+  for (let page = 0; page < GREP_COLLECT_MAX_PAGES; page++) {
+    // Same reason as runGrep: `enforceTimeBudget` stays off so an empty answer
+    // is a real absence and not a scan that stopped early.
+    const callOptions = { ...options, pageSize: GREP_LIMIT_MAX, cursor, maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE }
+    const result = Array.isArray(pattern)
+      ? lease.finder.multiGrep({ ...callOptions, patterns: pattern })
+      : lease.finder.grep(pattern, callOptions)
+    if (!result.ok) return failure(`fff grep failed: ${result.error}`)
+    filesSearched += result.value.totalFilesSearched
+    eligibleFiles = result.value.filteredFileCount
+    if (result.value.regexFallbackError) regexFallbackError = result.value.regexFallbackError
+    for (const match of result.value.items) {
+      if (filter && !filter(match.relativePath)) continue
+      counts.set(match.relativePath, (counts.get(match.relativePath) ?? 0) + 1)
+      totalMatched++
+    }
+    cursor = result.value.nextCursor ?? undefined as GrepResult['nextCursor'] | undefined
+    if (!cursor) break
+    if (page === GREP_COLLECT_MAX_PAGES - 1) truncated = true
+  }
+  return { value: { counts, totalMatched, filesSearched, eligibleFiles, truncated, regexFallbackError } }
+}
+
 const GREP_ITEM_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -395,8 +530,20 @@ const FORGE_GREP_PARAMETERS: ParameterSchemaSpec = {
   pattern: { type: 'string', description: 'One nonempty fuzzy search text; use this for typos or frecency-ranked content search.' },
   patterns: { type: 'array', items: { type: 'string' }, description: '2-16 nonempty literals, OR-matched in one pass.' },
   path: { type: 'string', description: 'Directory or file, absolute or workspace-relative, default workspace.' },
-  context: { type: 'integer', description: `Lines around each hit, 0-${CONTEXT_MAX}; positive context forces literal matching; default 0.` },
-  limit: { type: 'integer', description: `Hits per page (default ${GREP_LIMIT_DEFAULT}, max ${GREP_LIMIT_MAX}).` },
+  glob: { type: 'array', items: { type: 'string' }, description: 'Relative-path filter; a leading ! excludes. Applies after path.' },
+  mode: {
+    type: 'string',
+    enum: GREP_MODES,
+    description: 'fuzzy (default for a word: typo-tolerant, frecency-ranked); plain (literal substring); regex (Rust regex, case-sensitive unless the pattern carries (?i)).',
+  },
+  beforeContext: { type: 'integer', description: `Lines before each hit, 0-${CONTEXT_MAX}; either side > 0 leaves fuzzy matching, which carries no context lines; default 0.` },
+  afterContext: { type: 'integer', description: `Lines after each hit, 0-${CONTEXT_MAX}; default 0.` },
+  outputMode: {
+    type: 'string',
+    enum: ['content', 'files_with_matches', 'count', 'summary'],
+    description: 'content (default) returns lines; files_with_matches only paths; count adds per-file totals; summary returns totals only. The last three always answer the whole tree, so no cursor.',
+  },
+  limit: { type: 'integer', description: `Hits per page (default ${GREP_LIMIT_DEFAULT}, max ${GREP_LIMIT_MAX}); a page also stops at ${OUTPUT_CONTENT_BYTES} rendered bytes.` },
   cursor: { type: 'string', description: 'Previous nextCursor; keep search arguments unchanged.' },
 }
 
@@ -406,8 +553,7 @@ export function createGrepTool(pool: FinderPool) {
   const pageBudget = 8 * 1024 * 1024
   return {
     name: 'ff_grep',
-    description: 'Fuzzy content search (typos tolerated, frecency-ranked) and 2-16 literal patterns in one OR pass. '
-      + 'For plain or regex searches use the built-in grep. '
+    description: 'Content search: fuzzy (typos tolerated, frecency-ranked), literal via mode=plain, Rust regex via mode=regex, or 2-16 literal patterns in one OR pass. '
       + 'Pass path at any directory and the engine re-roots onto it — node_modules, another drive and another checkout included. '
       + 'For definitions use ff_symbols view=definitions. Lowercase patterns ignore case; positive context and non-ASCII queries use literal matching. Warming pages may be partial; paginate with cursor.',
     parameters: FORGE_GREP_PARAMETERS,
@@ -418,12 +564,44 @@ export function createGrepTool(pool: FinderPool) {
         properties: {
           items: { type: 'array', required: true, items: GREP_ITEM_SCHEMA },
           totalMatched: { type: 'integer', required: true },
+          filesMatched: { type: 'integer' },
+          outputMode: { type: 'string' },
+          files: { type: 'array', items: { type: 'string' } },
+          counts: {
+            type: 'array',
+            items: {
+              type: 'object', additionalProperties: false,
+              properties: { file: { type: 'string', required: true }, count: { type: 'integer', required: true } },
+            },
+          },
           nextCursor: { type: 'string' },
           warming: { type: 'boolean' },
           note: { type: 'string' },
         },
       },
-      render: (_args: unknown, value: { items: GrepItem[]; totalMatched: number; warming?: boolean; note?: string }) => {
+      render: (_args: unknown, value: {
+        items: GrepItem[]; totalMatched: number; warming?: boolean; note?: string
+        filesMatched?: number; outputMode?: string; files?: string[]; counts?: Array<{ file: string; count: number }>
+      }) => {
+        // A tally already states its scope, so it renders as one block and never
+        // as "no matches": an empty files list is a real answer here.
+        if (value.outputMode !== undefined && value.outputMode !== 'content') {
+          const header: string[] = []
+          if (value.warming) header.push('[index still warming — results may be partial]')
+          if (value.note) header.push(`[${value.note}]`)
+          const lines = [...header]
+          if (value.outputMode === 'summary') {
+            lines.push(`${value.totalMatched} match(es) in ${value.filesMatched ?? 0} file(s)`)
+          } else if (value.outputMode === 'files_with_matches') {
+            lines.push(...(value.files ?? []))
+            if ((value.files ?? []).length === 0) lines.push('no files matched')
+          } else {
+            for (const row of value.counts ?? []) lines.push(`${row.count}  ${row.file}`)
+            if ((value.counts ?? []).length === 0) lines.push('no files matched')
+            lines.push(`[${value.totalMatched} match(es) in ${value.filesMatched ?? 0} file(s)]`)
+          }
+          return text(lines.join('\n'))
+        }
         // Headers first, then the empty case — see renderGlobPage for why.
         if (value.items.length === 0) {
           const header: string[] = []
@@ -452,28 +630,29 @@ export function createGrepTool(pool: FinderPool) {
         : []
       if (pattern !== '' && patterns.length > 0) return failure('provide either pattern or patterns, not both')
       if (pattern === '' && patterns.length === 0) return failure('pattern is required (or patterns with 2-16 literals)')
-      // Neither key is in the schema. They are refused rather than ignored so a
-      // caller that learned them from an older surface is told where the
-      // built-in already answers: plain/regex search, and symbol attachment.
-      if (args.mode !== undefined) return failure('no mode: use the built-in grep for plain or regex search')
+      const requestedMode = typeof args.mode === 'string' && args.mode !== '' ? args.mode as ForgeGrepMode : undefined
+      if (requestedMode !== undefined && !(GREP_MODES as readonly string[]).includes(requestedMode)) {
+        return failure(`mode must be one of ${GREP_MODES.join(', ')}`)
+      }
+      if (patterns.length > 0 && requestedMode !== undefined) return failure('patterns is already literal; drop mode')
       if (args.enclosing !== undefined) return failure('does not attach symbols; use ff_symbols for structure')
-      const context = clampInt(args.context, 0, 0, CONTEXT_MAX)
-      // Fuzzy is the default because a typo is what this tool is for, but two
-      // requests override it, both because fuzzy cannot serve them and would
-      // answer something else without saying so:
-      //
-      // - A non-ASCII query: fff 0.11.0's fuzzy matcher returns nothing at all
-      //   for CJK (measured: "中文标记" → 0 hits, the same text as a literal →
-      //   1), and subsequence matching across ideographs is not a useful answer
-      //   anyway.
-      // - `context`: fuzzy hits carry no context lines at all (measured: the
-      //   same putBlob call returns contextBefore/After length 0 in fuzzy, 2 in
-      //   plain). Asking for context is asking to see the lines around a match,
-      //   so a page without them is a failed answer — run the literal match the
-      //   caller is clearly describing.
-      const mode: GrepMode | undefined = patterns.length === 0
-        ? (/[^\x00-\x7F]/.test(pattern) || context > 0 ? 'plain' : 'fuzzy')
-        : undefined
+      if (args.context !== undefined) return failure('context was split into beforeContext and afterContext; passing context would be silently ignored')
+      const before = clampInt(args.beforeContext, 0, 0, CONTEXT_MAX)
+      const after = clampInt(args.afterContext, 0, 0, CONTEXT_MAX)
+      const context = Math.max(before, after)
+      const resolved = patterns.length === 0
+        ? resolveGrepMode(requestedMode, pattern, context)
+        : { mode: undefined as GrepMode | undefined, upgraded: false }
+      const mode: GrepMode | undefined = resolved.mode
+      const outputMode = typeof args.outputMode === 'string' ? args.outputMode : 'content'
+      if (!['content', 'files_with_matches', 'count', 'summary'].includes(outputMode)) {
+        return failure('outputMode must be content, files_with_matches, count or summary')
+      }
+      if (outputMode !== 'content' && context > 0) {
+        return failure(`${outputMode} returns no lines; drop beforeContext and afterContext`)
+      }
+      const globs = Array.isArray(args.glob) ? args.glob.filter((g): g is string => typeof g === 'string' && g !== '') : []
+      const globFilter = globs.length > 0 ? globMatcher(globs) : undefined
       // Multi-literal OR mode. Absorbed from the former fff_multi_grep: same
       // engine call, same page/cursor contract, so a caller that used
       // `patterns` keeps working — it just has one fewer tool to choose from.
@@ -485,9 +664,52 @@ export function createGrepTool(pool: FinderPool) {
       const scope = await resolveScope(pool, workdirOf(exec), typeof args.path === 'string' ? args.path : undefined)
       if (isFailure(scope)) return scope
       try {
-      const options = grepCallOptions(mode, context, limit, timeBudgetMs)
+      const options = grepCallOptions(mode, before, after, limit, timeBudgetMs)
       const overlay = overlaySnapshot(scope.lease.basePath)
-      const key = JSON.stringify([workdirOf(exec), scope.lease.basePath, args.path ?? null, query, context, limit])
+      const key = JSON.stringify([workdirOf(exec), scope.lease.basePath, args.path ?? null, globs, query, before, after, limit, outputMode])
+      const scopeFilter = composeFilters(scope.prefixFilter, globFilter)
+      if (outputMode !== 'content') {
+        if (typeof args.cursor === 'string' && args.cursor !== '') return failure(`${outputMode} answers the whole tree; drop cursor`)
+        const tally = countGrep(scope.lease, query, options, scopeFilter)
+        if (isFailure(tally)) return tally
+        const t = tally.value
+        // Live files are authoritative for the same reason content pages drop
+        // their index hits: the index still holds pre-write bytes. Count from
+        // the bytes this session wrote, and remove the stale index tallies.
+        for (const file of overlay.shadowed) t.counts.delete(file)
+        const liveFiles = overlay.files.filter(file => !scopeFilter || scopeFilter(file.rel))
+        const live = searchOverlay(liveFiles, query, { mode: Array.isArray(query) ? 'plain' : options.mode, smartCase: options.smartCase, context: 0, limit: Number.MAX_SAFE_INTEGER })
+        for (const item of live) t.counts.set(item.file, (t.counts.get(item.file) ?? 0) + 1)
+        t.totalMatched = [...t.counts.values()].reduce((sum, n) => sum + n, 0)
+        const notes: string[] = []
+        if (t.regexFallbackError) notes.push(`regex failed to compile (${t.regexFallbackError}); literal fallback used`)
+        if (t.truncated) notes.push(`stopped after ${GREP_COLLECT_MAX_PAGES} engine pages — totals are a lower bound; narrow path or glob`)
+        if (live.length > 0) notes.push(`${live.length} hit(s) come from live content of file(s) written by this session — the index has not caught up yet`)
+        if (scope.lease.warming) notes.push('index still warming — results may be partial')
+        const files = [...t.counts.keys()]
+          .sort((a, b) => (t.counts.get(b)! - t.counts.get(a)!) || a.localeCompare(b))
+          .map(file => ({ file: displayPath(workdirOf(exec), scope.lease.basePath, file), count: t.counts.get(file)! }))
+        // The list is byte-capped like a content page; a truncated list says so
+        // rather than quietly reporting fewer files than it counted.
+        const kept: typeof files = []
+        let used = 0, cut = false
+        for (const row of files) {
+          const size = Buffer.byteLength(row.file, 'utf8') + 12
+          if (used + size > OUTPUT_CONTENT_BYTES) { cut = true; break }
+          kept.push(row); used += size
+        }
+        if (cut) notes.push(`listed ${kept.length} of ${files.length} files within the ${OUTPUT_CONTENT_BYTES}-byte page budget`)
+        return {
+          items: [],
+          totalMatched: t.totalMatched,
+          filesMatched: t.counts.size,
+          outputMode,
+          ...(outputMode === 'files_with_matches' ? { files: kept.map(row => row.file) } : {}),
+          ...(outputMode === 'count' ? { counts: kept } : {}),
+          ...(scope.lease.warming ? { warming: true } : {}),
+          ...(notes.length ? { note: notes.join('; ') } : {}),
+        }
+      }
       const cursor = typeof args.cursor === 'string' ? args.cursor : ''
       const saved = cursor ? pages.get(cursor) : undefined
       if (cursor && (!saved || saved.key !== key || saved.finder !== scope.lease.finder || saved.overlayIdentity !== overlay.identity || Date.now() - saved.at > 300_000)) {
@@ -495,7 +717,7 @@ export function createGrepTool(pool: FinderPool) {
       }
       const buffered = saved && saved.outcome.items.length > 0
       const result = buffered ? { value: saved.outcome }
-        : runGrep(scope.lease, query, options, saved?.outcome.nextCursorId ?? undefined, scope.prefixFilter)
+        : runGrep(scope.lease, query, options, saved?.outcome.nextCursorId ?? undefined, scopeFilter)
       if (isFailure(result)) return result
       let value = result.value
       // Files committed by this process are authoritative: the index still holds
@@ -509,10 +731,13 @@ export function createGrepTool(pool: FinderPool) {
         liveHits = 0
         if (buffered) return outcome
         const kept = outcome.items.filter((item) => !shadowed.has(item.file))
-        const files = overlay.files.filter(file => !scope.prefixFilter || scope.prefixFilter(file.rel))
+        const files = overlay.files.filter(file => !scopeFilter || scopeFilter(file.rel))
         const live = saved ? [] : searchOverlay(files, query, {
           mode: Array.isArray(query) ? 'plain' : liveMode,
           smartCase: options.smartCase,
+          // The overlay matcher takes one symmetric window. Using the larger
+          // side can only over-report context lines it already has; it can
+          // never hide a line the engine would have shown.
           context,
           limit: Number.MAX_SAFE_INTEGER,
         })
@@ -523,12 +748,13 @@ export function createGrepTool(pool: FinderPool) {
 
       const paginating = typeof args.cursor === 'string' && args.cursor.trim() !== ''
       const notes: string[] = []
+      if (resolved.upgraded) notes.push('mode=fuzzy cannot carry context lines; answered with plain')
       // An empty page gets the same treatment as the glob page: wait out a scan that
       // is still running, then say what the disk holds if it is still empty.
       if (value.items.length === 0 && !paginating) {
         await waitForWarm(scope)
         if (value.items.length === 0) {
-          const retry = runGrep(scope.lease, query, options, undefined, scope.prefixFilter)
+          const retry = runGrep(scope.lease, query, options, undefined, scopeFilter)
           if (!isFailure(retry)) value = withLive(retry.value, options.mode)
         }
         if (value.items.length === 0) {
@@ -544,7 +770,7 @@ export function createGrepTool(pool: FinderPool) {
           } else if (contentIndexIsStale(scope.lease) && await pool.rescan(scope.lease)) {
             // The index was demonstrably behind (a directory changed after the
             // last scan), so the empty page was not an answer. Retry once.
-            const retry = runGrep(scope.lease, query, options, undefined, scope.prefixFilter)
+            const retry = runGrep(scope.lease, query, options, undefined, scopeFilter)
             if (!isFailure(retry)) value = withLive(retry.value, options.mode)
           }
         }
@@ -564,11 +790,32 @@ export function createGrepTool(pool: FinderPool) {
       if (liveHits > 0) {
         notes.push(`${liveHits} hit(s) come from live content of file(s) written by this session — the index has not caught up yet`)
       }
-      if (scope.prefixFilter && value.filteredFrom > value.items.length) {
+      if ((scope.prefixFilter || globFilter) && value.filteredFrom > value.items.length) {
         notes.push(`page filled from ${value.filteredFrom} raw hits before constraint filtering`)
       }
-      const shown = value.items.slice(0, limit)
-      const rest = value.items.slice(limit)
+      // A page is bounded by rendered bytes as well as by hit count. With
+      // beforeContext/afterContext one hit carries up to 41 lines, so the count
+      // limit alone let a legal call (limit=200, context=20) return hundreds of
+      // kilobytes in a single result. Whichever bound is tighter wins, and the
+      // remainder rides the cursor exactly as a count overflow does.
+      const pageHeader = notes.map((note) => `[${note}]`)
+      const firstItemBytes = value.items.length > 0 ? Buffer.byteLength(renderGrepItems([value.items[0]], []), 'utf8') : 0
+      if (firstItemBytes > OUTPUT_CONTENT_BYTES) {
+        notes.push(`one hit renders ${firstItemBytes} bytes, over the ${OUTPUT_CONTENT_BYTES}-byte page budget — reduce beforeContext/afterContext`)
+      }
+      // Two ceilings, because the same page travels twice: as rendered text for
+      // the model and as the JSON value a PTC caller replays. The escaped copy is
+      // the larger one — measured at limit=200 it was 15.7 KiB against 8.2 KiB of
+      // text — so whichever is tighter decides.
+      const project = (rows: readonly GrepItem[], count: number) => rows.slice(0, count).map(item => ({
+        ...item, file: displayPath(workdirOf(exec), scope.lease.basePath, item.file),
+      }))
+      const jsonFits = (count: number) => jsonBytes(project(value.items, count)) <= OUTPUT_PAGE_BYTES - 256
+      const textFit = outputFit(value.items, (slice) => renderGrepItems(slice as GrepItem[], pageHeader))
+      let take = Math.min(limit, textFit === 0 && value.items.length > 0 ? 1 : textFit)
+      while (take > 1 && !jsonFits(take)) take--
+      const shown = value.items.slice(0, take)
+      const rest = value.items.slice(take)
       let nextCursor: string | undefined
       if (rest.length > 0 || value.nextCursorId) {
         const outcome = { ...value, items: rest, totalMatched: rest.length }
@@ -593,7 +840,7 @@ export function createGrepTool(pool: FinderPool) {
         }
       }
       return {
-        items: shown.map(item => ({ ...item, file: displayPath(workdirOf(exec), scope.lease.basePath, item.file) })),
+        items: project(shown, shown.length),
         totalMatched: shown.length,
         ...(nextCursor ? { nextCursor } : {}),
         ...(scope.lease.warming ? { warming: true } : {}),
@@ -812,9 +1059,21 @@ async function nameSearch(
       noteQueryHit(path.resolve(lease.basePath, item.path), pattern)
     }
   }
+  // A count limit does not bound a page: 200 long paths render past both the
+  // text budget and the serialized value. Cut on the rendered form, and say
+  // what was cut rather than answering with fewer rows than it claims.
+  const projected = items.map(item => ({ ...item, path: displayPath(workdirOf(exec), lease.basePath, item.path) }))
+  let take = Math.min(limit, projected.length)
+  take = Math.min(take, outputFit(projected, (slice) => renderFindItems(slice as FindItem[], [])) || Math.min(1, take))
+  while (take > 1 && jsonBytes(projected.slice(0, take)) > OUTPUT_PAGE_BYTES - 256) take--
+  const kept = projected.slice(0, take)
+  const totalMatched = filter ? items.length : result.value.totalMatched
+  if (take < Math.min(limit, projected.length)) {
+    note = joinNotes(note, `page stopped at ${OUTPUT_CONTENT_BYTES} rendered bytes; ${take} of ${totalMatched} shown — narrow pattern or path for the rest`)
+  }
   return {
-    items: items.slice(0, limit).map(item => ({ ...item, path: displayPath(workdirOf(exec), lease.basePath, item.path) })),
-    totalMatched: filter ? items.length : result.value.totalMatched,
+    items: kept,
+    totalMatched,
     ...(lease.warming ? { warming: true } : {}),
     ...(note ? { note } : {}),
   }

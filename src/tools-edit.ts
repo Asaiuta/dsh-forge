@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto'
 import { boundedOutput, jsonBytes, outputPreview, OUTPUT_PAGE_BYTES } from './output-budget.ts'
 import { archiveOutputReceipt, readOutputReceipt } from './output-receipts.ts'
+import { operationTool, queryOperation, OPERATION_SCHEMA, type OperationReceipt } from './operations.ts'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { EditOptions, EditStep, StepReport, StepCandidate } from './edit-engine.ts'
@@ -49,14 +50,13 @@ import { createTicket, deleteTicket, loadTicket } from './tickets.ts'
 import { canonicalWorkspace, isSymbolicLink, readBoundedFile } from './fs-paths.ts'
 import { historyContentMatches, nodeId, readNode, snapshot } from './history.ts'
 import { DIFF_PAGE_FIELDS, DIFF_PAGE_SCHEMA, NODE_DIFF_SCHEMA, historyDiffOutput, renderDiffPage, type DiffPage } from './history-output.ts'
-import { applicabilityOf, listRecords, readRevision } from './verification.ts'
+import { applicabilityOf, hashWorkspaceFile, listRecords, readRevision, type CheckResult as VerificationCheckResult } from './verification.ts'
 import { detectLanguage, enclosingSymbol, findSymbol, normalizeText, parseFile, symbolSpan, syntaxValid } from './ast.ts'
 import { AUDIT_REASONS, AUDIT_STATUSES, auditCommit, renderAudit, type EditAudit } from './edit-audit.ts'
-import { runStaticCheck, type CheckSelector } from './check-static.ts'
+import { persistRecord } from './check-record.ts'
 import { resolveBeforeEvidence } from './tools-trace.ts'
-import { validateAttribution, getProject, listProjects, projectBatchMembership } from './projects.ts'
+import { validateAttribution, withTaskClaim, getProject, listProjects, projectBatchMembership } from './projects.ts'
 import type { BatchAttribution } from './ledger.ts'
-import { createStaticVerifier } from './verify-static.ts'
 import { createSymbolEvaluator } from './symbol-eval.ts'
 import type { EvalServices } from './eval-process.ts'
 
@@ -168,7 +168,6 @@ interface ApplyParams {
   mode: 'atomic' | 'bestEffort'
   /** Refuse the write when the planned text introduces syntax errors into a file that parsed cleanly. */
   revertOnSyntaxError?: boolean
-  verify?: CheckSelector[]
   symbolEdit?: SymbolEdit
   /** Ticket reply: verified target coordinates. */
   pinned?: Array<StepCandidate & { stepIndex: number }>
@@ -230,7 +229,7 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
   const { abs, workdir, steps, reason, actor, mode } = params
   const store = storeFor(workspaceForFile(abs, workdir))
   const workspace = store.root
-  validateAttribution(workspace, params.attribution ?? {})
+  validateAttribution(workspace, params.attribution ?? {}, params.actor)
   await prepareWorkspace(store, params.exec)
   const rel = relForward(workspace, abs)
   const exists = existsSync(abs)
@@ -288,7 +287,6 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
         reason,
         mode: 'atomic',
         ...(params.revertOnSyntaxError ? { revertOnSyntaxError: true } : {}),
-        ...(params.verify?.length ? { verify: [...params.verify] } : {}),
         sourceHash: hash,
         ...(params.attribution ? { attribution: params.attribution } : {}),
         workdir,
@@ -355,17 +353,17 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
   let batch: ReturnType<typeof recordBatch>
   try {
     batch = await withNativeWrite(params.exec, [abs], () => {
-      validateAttribution(workspace, params.attribution ?? {})
+      validateAttribution(workspace, params.attribution ?? {}, actor)
       if ((existsSync(abs) ? sha256(readFileSync(abs)) : '') !== hash) throw new Error('file changed while planning; nothing written')
       if (rawBuf) {
         const known = readKnownState(store, rel)
         if (known && known.hash !== hash) externalBatchId = recordExternalState(store, rel, rawBuf, enc.eol, enc.bom).batch.id
       }
       const after = putBlob(store, newRaw).id
-      return commitFiles(store, {
+      return withTaskClaim(workspace, params.attribution, actor, () => commitFiles(store, {
         kind: 'edit', reason, actor, ...(params.attribution ? { attribution: params.attribution } : {}),
         nodes: [{ file: rel, op, before, after, bytes: newRaw.length, eol: newEncoding.eol, bom: newEncoding.bom }],
-      }, [{ file: abs, before: rawBuf, after: newRaw }])
+      }, [{ file: abs, before: rawBuf, after: newRaw }]))
     })
   } catch (cause) {
     return { ok: false, error: `write failed for ${abs}: ${causeMessage(cause)}`, reports: planned.reports }
@@ -416,15 +414,17 @@ const STEP_ITEM_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    op: { type: 'string', enum: ['replace', 'insert', 'delete', 'target'], description: 'Usually omit: find+replaceWith → target; start+text → replace; after+text → insert; start alone → delete. Never mix these shapes.' },
-    start: { type: 'integer', description: 'Required for replace/delete: first line, 1-based.' },
-    end: { type: 'integer', description: 'replace/delete: inclusive last line; default start.' },
-    after: { type: 'integer', description: 'Required for insert: original line to insert after; 0 = file start.' },
-    find: { type: 'string', description: 'Required for target: nonempty literal block.' },
-    replaceWith: { type: 'string', description: 'Required for target: replacement; empty deletes.' },
-    text: { type: 'string', description: 'Required for replace/insert: newline-separated text.' },
-    expect: { type: 'string', description: 'Expected start/after line; re-anchor within ±20 lines.' },
-    inline: { type: 'boolean', description: 'target: force single-line substring match (auto when whole-line fails); requires atomic mode.' },
+    // No `op`: the shape IS the verb. `inferOp` reads find/after/start(+text),
+    // so a discriminator would only restate what the present fields already say.
+    // Keeping it out of the schema also stops the two from disagreeing.
+    start: { type: 'integer', description: 'First line, 1-based. With text replaces that line; alone deletes it.' },
+    end: { type: 'integer', description: 'Inclusive last line of the range; default start.' },
+    after: { type: 'integer', description: 'Insert after this line instead; 0 = file start.' },
+    find: { type: 'string', description: 'Literal block to locate; whole lines unless match=literal.' },
+    replaceWith: { type: 'string', description: 'Replacement for find; empty deletes the match.' },
+    text: { type: 'string', description: 'Newline-separated new content for start/end or after.' },
+    expect: { type: 'string', description: 'Expected existing text; re-anchor within ±20 lines when it moved.' },
+    inline: { type: 'boolean', description: 'Single-line find: match a substring instead of whole lines.' },
   },
 } as const
 
@@ -441,20 +441,21 @@ function verifyCandidateStillMatches(abs: string, find: string, start: number, e
 }
 
 export function createEditTool(pool: FinderPool, services: EvalServices = { get: () => undefined }) {
-  const mutation = createEditMutator(pool), verification = createStaticVerifier(), evaluation = createSymbolEvaluator(services)
+  return operationTool(editToolDefinition(pool, services), args => (args.action ?? 'edit') === 'edit')
+}
+function editToolDefinition(pool: FinderPool, services: EvalServices) {
+  const mutation = createEditMutator(pool), evaluation = createSymbolEvaluator(services)
   const { path: _path, symbol: _symbol, ...evalParameters } = evaluation.parameters
   return {
     ...mutation,
-    description: mutation.description + ' action=verify rechecks recorded bridge/IPC contracts or parser syntax. action=eval runs an exported JS/Python callable or existing Rust test in a fresh host-confined process; imports/setup may have side effects. returned is not passed. Use project compilers/tests for build/type correctness.',
+    description: mutation.description + ' action=eval runs an exported JS/Python callable or existing Rust test in a fresh host-confined process; imports/setup may have side effects. returned is not passed. Use project compilers/tests for build/type correctness.',
     parameters: { ...mutation.parameters, ...evalParameters,
-      action: { type: 'string', enum: ['edit', 'verify', 'eval'], description: 'Default edit. verify: batch|path; defaults to bridge+syntax for batch, syntax for path. eval: path+sourceSymbol; small results/logs inline, resultComplete=false uses resultId+offset.' },
-      batch: verification.parameters.batch,
+      action: { type: 'string', enum: ['edit', 'eval'], description: 'Default edit. eval: path+sourceSymbol; small results/logs inline, resultComplete=false uses resultId+offset.' },
       sourceSymbol: { ...mutation.parameters.sourceSymbol, description: 'Exact qualified symbol for editing or action=eval; no mutation edit/content parameters with eval.' },
     },
     output: { schema: { ...mutation.output.schema, properties: { ...mutation.output.schema.properties,
       check: { type: 'object', additionalProperties: true }, evaluation: { type: 'object', additionalProperties: true },
-    } }, render: (args: unknown, value: Parameters<typeof mutation.output.render>[1] & { check?: { text: string }; evaluation?: Record<string, unknown> }) => {
-      if (value.check) return verification.output.render(args, value.check)
+    } }, render: (args: unknown, value: Parameters<typeof mutation.output.render>[1] & { evaluation?: Record<string, unknown> }) => {
       if (value.evaluation) return evaluation.output.render(args, value.evaluation)
       return mutation.output.render(args, value)
     } },
@@ -467,20 +468,12 @@ export function createEditTool(pool: FinderPool, services: EvalServices = { get:
     async execute(args: Record<string, unknown>, exec?: ForgeExec) {
       const { action = 'edit', ...input } = args
       if (action === 'edit') return mutation.execute(input, exec)
-      if (action === 'verify') {
-        const foreign = Object.keys(input).find(key => !['batch', 'path', 'verify'].includes(key))
-        if (foreign) return failure(`${foreign} is not allowed for action=verify`)
-        const { verify, ...target } = input
-        const result = await verification.execute({ ...target, ...(verify === undefined ? {} : { checks: verify }) }, exec)
-        if ('error' in result) return result
-        return { status: result.status, check: result }
-      }
       if (action === 'eval') {
         const { sourceSymbol, ...target } = input
         const result = await evaluation.execute({ ...target, ...(sourceSymbol === undefined ? {} : { symbol: sourceSymbol }) }, exec)
         return { status: typeof result.status === 'string' ? result.status : 'evidence', evaluation: result }
       }
-      return failure('action must be edit, verify or eval')
+      return failure('action must be edit or eval')
     },
   } as const
 }
@@ -492,7 +485,7 @@ function createEditMutator(pool: FinderPool) {
       'Batch independent edits to one file in ONE call: {path,steps:[{find,replaceWith},...],reason}. All steps address the ORIGINAL snapshot; overlaps fail. match=literal makes every pair exact, preserving whitespace and line endings. Top-level find/replaceWith is for one change only. Symbol edit: sourceSymbol+edit+content (delete omits content). receipt=diff returns snapshot hunks; continue via ff_history. Ambiguous block matches write nothing: resend only ticket+choice. Preserves UTF-8 CRLF/LF/BOM; refuses binary files. Create files and transfer code with ff_file.',
     parameters: {
       path: { type: 'string', description: 'File path (absolute or workspace-relative). Required unless answering a ticket.' },
-      steps: { type: 'array', items: STEP_ITEM_SCHEMA, description: 'Batch 1–50 edits in one call. Match: {find,replaceWith}; lines: {start,text}; insert: {after,text}; delete: {op:"delete",start}. match=literal accepts only match pairs. Exclusive with top-level find and sourceSymbol.' },
+      steps: { type: 'array', items: STEP_ITEM_SCHEMA, description: 'Batch 1-50 edits in one call; the present fields pick the verb: {find,replaceWith} replaces text, {start,end,text} replaces lines, {after,text} inserts, {start} alone deletes. match=literal applies to every pair. Exclusive with top-level find and sourceSymbol.' },
       find: { type: 'string', description: 'Single replacement: text to locate. Use match=literal for an exact substring; default block matches whole lines with indentation tolerance.' },
       replaceWith: { type: 'string', description: 'Replacement for find; empty deletes the match.' },
       match: { type: 'string', enum: ['block', 'literal'], description: 'Default block. literal applies to every steps pair or the single find/replaceWith; exact substrings with whitespace, BOM and line endings preserved.' },
@@ -509,7 +502,6 @@ function createEditMutator(pool: FinderPool) {
       ticket: { type: 'string', description: 'Ticket id from an ambiguous ff_edit. Applies that saved batch; requires a path-less resend carrying choice.' },
       choice: { type: 'string', description: 'Ticket only: one index, "2,3", or "all".' },
       snapshotId: { type: 'string', description: 'Baseline from ff_trace capture=true; the write is refused if those bytes moved.' },
-      verify: { type: 'array', items: { type: 'string', enum: ['bridge', 'ipc', 'syntax'] }, description: 'Run static checks over it once the batch lands; the verdict is archived for ff_history checks=true. Costs a workspace scan — the [audit] line already covers the changed files.' },
     },
     output: {
       schema: {
@@ -594,20 +586,19 @@ function createEditMutator(pool: FinderPool) {
               verified: { type: 'boolean', required: true },
             },
           },
-          verification: {
+          archived: {
             type: 'object',
             additionalProperties: false,
             properties: {
-              status: { type: 'string', required: true, enum: ['passed', 'failed', 'partial', 'not_run', 'stale'] },
-              text: { type: 'string', required: true },
-              id: { type: 'string' },
-              persisted: { type: 'boolean' },
+              id: { type: 'string', required: true },
+              persisted: { type: 'boolean', required: true },
+              detail: { type: 'string' },
             },
           },
           note: { type: 'string' },
         },
       },
-      render: (_args: unknown, value: { status: string; diff?: DiffPage; batch?: number; applied?: number; skipped?: number; created?: boolean; externalBatch?: number; syntaxWarning?: string; ticket?: string; candidates?: Array<{ index: number; start: number; end: number; symbol?: string | null; preview: string }>; reports?: StepReport[]; audit?: EditAudit; beforeEvidence?: { snapshotId: string; verified: boolean }; verification?: { status: string; text: string; id?: string; persisted?: boolean }; note?: string }) => {
+      render: (_args: unknown, value: { status: string; diff?: DiffPage; batch?: number; applied?: number; skipped?: number; created?: boolean; externalBatch?: number; syntaxWarning?: string; ticket?: string; candidates?: Array<{ index: number; start: number; end: number; symbol?: string | null; preview: string }>; reports?: StepReport[]; audit?: EditAudit; beforeEvidence?: { snapshotId: string; verified: boolean }; archived?: { id: string; persisted: boolean; detail?: string }; note?: string }) => {
         const lines: string[] = []
         if (value.status === 'ticket') {
           lines.push(`ambiguous target — nothing written; ticket ${value.ticket} signed. Apply it with ff_edit {ticket: "${value.ticket}", choice: <index>} (no path, no steps)`)
@@ -634,7 +625,7 @@ function createEditMutator(pool: FinderPool) {
         if (value.beforeEvidence) lines.push(`before-evidence: ${value.beforeEvidence.snapshotId} (content-bound, bytes unchanged at write time)`)
         if (value.syntaxWarning) lines.push(`[warn] ${value.syntaxWarning}`)
         if (value.audit) lines.push(...renderAudit(value.audit as Parameters<typeof renderAudit>[0]))
-        if (value.verification) lines.push(value.verification.text)
+        if (value.archived) lines.push(`[archived] ${value.archived.persisted ? `record ${value.archived.id} saved for ff_history checks=true` : `not persisted: ${value.archived.detail ?? 'storage refused the record'}`}`)
         if (value.note) lines.push(`[${value.note}]`)
         if (value.diff) lines.push(...renderDiffPage(value.diff))
         return text(lines.join('\n'))
@@ -657,7 +648,7 @@ function createEditMutator(pool: FinderPool) {
     },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
-      const allowed = new Set(['match', 'replaceAll', 'receipt', 'path', 'find', 'replaceWith', 'steps', 'reason', 'revertOnSyntaxError', 'ticket', 'choice', 'snapshotId', 'verify', 'sourceSymbol', 'includeLeadingComment', 'edit', 'content', 'projectId', 'taskId'])
+      const allowed = new Set(['match', 'replaceAll', 'receipt', 'path', 'find', 'replaceWith', 'steps', 'reason', 'revertOnSyntaxError', 'ticket', 'choice', 'snapshotId', 'sourceSymbol', 'includeLeadingComment', 'edit', 'content', 'projectId', 'taskId'])
       for (const key of Object.keys(args)) if (!allowed.has(key)) return failure(`${key} is not a parameter of ff_edit`)
       for (const key of ['revertOnSyntaxError', 'includeLeadingComment']) if (args[key] !== undefined && typeof args[key] !== 'boolean') return failure(`${key} must be boolean`)
       for (const key of ['path', 'reason', 'snapshotId']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
@@ -707,7 +698,9 @@ function createEditMutator(pool: FinderPool) {
         // a ticket — sugar never bypasses the governance path.
         if (typeof args.find !== 'string' || args.find === '') return failure('steps requires 1-50 step objects (or a single find/replaceWith pair)')
         if (typeof args.replaceWith !== 'string') return failure('replaceWith is required with find — use an empty string to delete the matched block')
-        steps = [{ op: 'target', find: args.find, replaceWith: args.replaceWith }]
+        // The shape is the verb (see inferOp); setting `op` here would be the
+        // one place a discriminator survived the schema's removal.
+        steps = [{ find: args.find, replaceWith: args.replaceWith }]
       } else {
         if (!Array.isArray(args.steps) || args.steps.length === 0) return failure('steps requires 1-50 step objects')
         if (args.steps.length > MAX_STEPS) return failure(`steps accepts at most ${MAX_STEPS} steps`)
@@ -730,8 +723,6 @@ function createEditMutator(pool: FinderPool) {
       const abs = resolveFilePath(exec, rawPath)
       const workdir = canonicalWorkspace(workdirOf(exec))
       const snapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : ''
-      const verify = normaliseVerify(args.verify)
-      if ('error' in verify) return failure(verify.error)
       // The write lock covers the batch only. Auditing after it releases keeps a
       // slow graph read from holding construction back; the post-write hash is
       // carried out of the lock so a later writer becomes `stale`, not a finding.
@@ -740,13 +731,13 @@ function createEditMutator(pool: FinderPool) {
       // exactly the window the check exists to close.
       const committed: ApplyResult | { throwable: string } | { beforeRejected: BeforeRejection } = await withFileLock(storeFor(workdir).dir, () => withFileLock(abs, async () => {
         try {
-          const attribution = validateAttribution(workdir, args)
+          const attribution = validateAttribution(workdir, args, actorOf(exec))
           if (snapshotId !== '') {
             await prepareWorkspace(storeFor(workspaceForFile(abs, workdir)), exec)
             const before = resolveBeforeEvidence(workdir, snapshotId, abs)
             if (!before.ok) return { beforeRejected: before }
           }
-          return await applyBatch(pool, { abs, workdir, steps, reason, actor: actorOf(exec), attribution, mode: 'atomic', exec, verify: verify.checks, symbolEdit,
+          return await applyBatch(pool, { abs, workdir, steps, reason, actor: actorOf(exec), attribution, mode: 'atomic', exec, symbolEdit,
             ...(args.match === 'literal' ? args.steps !== undefined ? { literalSteps: true } : { literalEdit: { find: args.find as string, replaceWith: args.replaceWith as string, replaceAll: args.replaceAll === true } } : {}),
             revertOnSyntaxError: symbolEdit !== undefined || args.revertOnSyntaxError === true })
         } catch (cause) { return { throwable: causeMessage(cause) } }
@@ -759,7 +750,7 @@ function createEditMutator(pool: FinderPool) {
         // not read as "this edit is forbidden".
         return failure(`snapshot ${snapshotId} rejected before writing (${before.reason}): ${before.detail}`)
       }
-      return await shapeCommitted(committed, { workdir, abs, steps, exec, receipt: args.receipt === 'diff', verify: verify.checks, ...(snapshotId !== '' ? { beforeSnapshot: snapshotId } : {}) })
+      return await shapeCommitted(committed, { workdir, abs, steps, exec, receipt: args.receipt === 'diff', ...(snapshotId !== '' ? { beforeSnapshot: snapshotId } : {}) })
     },
   } as const
 }
@@ -821,7 +812,7 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
     try {
       const live = loadTicket(id)
       if ('error' in live) return { throwable: live.error }
-      validateAttribution(workdir, ticket.attribution ?? {})
+      validateAttribution(workdir, ticket.attribution ?? {}, actorOf(exec))
       await prepareWorkspace(storeFor(workspaceForFile(abs, workdir)), exec)
       // All choices refer to one original snapshot; any drift requires a new decision.
       const stillThere = existsSync(abs) && sha256(readFileSync(abs)) === ticket.sourceHash
@@ -836,7 +827,6 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
           actor: actorOf(exec),
           mode: 'atomic',
           ...(ticket.revertOnSyntaxError === true ? { revertOnSyntaxError: true } : {}),
-          verify: ticket.verify,
           attribution: ticket.attribution,
           exec,
           pinned: [...ticket.decisions, ...chosen.map(candidate => ({ ...candidate, stepIndex: ticket.stepIndex }))],
@@ -851,7 +841,7 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
       // Invalidated — re-plan against current content.
       deleteTicket(id)
       const fresh = await applyBatch(pool, { abs, workdir, steps: ticket.steps, reason: ticket.reason,
-        actor: actorOf(exec), attribution: ticket.attribution, mode: 'atomic', noWrite: true, exec, verify: ticket.verify,
+        actor: actorOf(exec), attribution: ticket.attribution, mode: 'atomic', noWrite: true, exec,
         ...(ticket.revertOnSyntaxError === true ? { revertOnSyntaxError: true } : {}) })
       return { fresh }
     } catch (cause) { return { throwable: causeMessage(cause) } }
@@ -859,10 +849,10 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
   if ('throwable' in committed) return failure(committed.throwable)
   if ('fresh' in committed) {
     return 'ticket' in committed.fresh
-      ? shapeCommitted(committed.fresh, { workdir, abs, steps: ticket.steps, kind: 'ticket', verify: ticket.verify, exec, receipt: args.receipt === 'diff' })
+      ? shapeCommitted(committed.fresh, { workdir, abs, steps: ticket.steps, kind: 'ticket', exec, receipt: args.receipt === 'diff' })
       : failure(!committed.fresh.ok && 'error' in committed.fresh ? committed.fresh.error : 'ticket invalidated; re-send ff_edit against current content')
   }
-  return shapeCommitted(committed.result, { workdir, abs, steps: ticket.steps, kind: 'ticket', verify: ticket.verify, exec, receipt: args.receipt === 'diff' })
+  return shapeCommitted(committed.result, { workdir, abs, steps: ticket.steps, kind: 'ticket', exec, receipt: args.receipt === 'diff' })
 }
 
 /** Project the engine result onto the tool output shape. Hard failures keep
@@ -915,20 +905,14 @@ function shapeApplyResult(result: ApplyResult): Record<string, unknown> {
  * carry no audit at all: pretending to recheck untouched bytes is exactly the
  * "unrun looks like passed" failure the audit status vocabulary exists to stop.
  */
-async function shapeCommitted(result: ApplyResult, context: { workdir: string; abs: string; steps: readonly EditStep[]; kind?: 'edit' | 'ticket'; receipt?: boolean; beforeSnapshot?: string; verify?: readonly CheckSelector[]; exec?: ForgeExec }): Promise<Record<string, unknown>> {
+async function shapeCommitted(result: ApplyResult, context: { workdir: string; abs: string; steps: readonly EditStep[]; kind?: 'edit' | 'ticket'; receipt?: boolean; beforeSnapshot?: string; exec?: ForgeExec }): Promise<Record<string, unknown>> {
   const shaped = shapeApplyResult(result)
   // Reported even when nothing changed: the caller asked "was this file still
   // the one the baseline described", and that answer is independent of whether
   // the batch turned out to be a no-op.
   const evidence = context.beforeSnapshot ? { snapshotId: context.beforeSnapshot, verified: true } : undefined
-  const checks = context.verify ?? []
   if (!result.ok || result.noChange) {
-    // A verification asked for on a batch that wrote nothing has no scope; say
-    // so instead of returning an empty verdict that reads like a pass.
-    const skipped = checks.length > 0
-      ? { verification: { status: 'not_run' as const, text: '[verify] not_run: this call wrote nothing, so there is no batch to check' } }
-      : undefined
-    const receipt: Record<string, unknown> = { ...shaped, ...(evidence ? { beforeEvidence: evidence } : {}), ...(skipped ?? {}) }
+    const receipt: Record<string, unknown> = { ...shaped, ...(evidence ? { beforeEvidence: evidence } : {}) }
     if ('error' in shaped) return receipt
     const { reports: _reports, candidates: _candidates, ...compact } = receipt
     return boundEditReceipt(receipt, compact, context.workdir,
@@ -943,7 +927,7 @@ async function shapeCommitted(result: ApplyResult, context: { workdir: string; a
     hash: result.hash,
     syntaxWarning: result.syntaxWarning !== undefined,
   })
-  const verification = checks.length > 0 ? await verifyBatch(result.batchId, checks, context.exec) : undefined
+  const archived = await archiveFindings(result, audit, context)
   let diff: DiffPage | undefined, diffNote: string | undefined
   if (context.receipt && result.batchId) {
     try {
@@ -953,7 +937,7 @@ async function shapeCommitted(result: ApplyResult, context: { workdir: string; a
       diff = historyDiffOutput.read(store, batch, batch.nodes.map((node, index) => ({ node, index })), `batch:${batch.id}`)
     } catch (cause) { diffNote = `edit committed; diff unavailable: ${causeMessage(cause)}. Retrieve ff_history batch=${result.batchId}` }
   }
-  const receipt = { ...shaped, ...(evidence ? { beforeEvidence: evidence } : {}), audit, ...(verification ? { verification } : {}),
+  const receipt = { ...shaped, ...(evidence ? { beforeEvidence: evidence } : {}), audit, ...(archived ? { archived } : {}),
     ...(diff ? { diff } : {}), ...(diffNote ? { note: diffNote } : {}) }
   return boundEditReceipt(receipt, {
     status: 'applied', workspace: result.workspace ?? context.workdir, batch: result.batchId,
@@ -962,8 +946,65 @@ async function shapeCommitted(result: ApplyResult, context: { workdir: string; a
     ...(result.syntaxWarning ? { syntaxWarning: outputPreview(result.syntaxWarning) } : {}),
     audit: { status: audit.status, reason: audit.reason },
     ...(evidence ? { beforeEvidence: evidence } : {}),
-    ...(verification ? { verification: { ...verification, text: outputPreview(verification.text) } } : {}),
+    ...(archived ? { archived } : {}),
   }, result.workspace ?? context.workdir, 'edit committed')
+}
+
+/**
+ * Archive what went wrong, and only that.
+ *
+ * Both inputs are already paid for before this runs: the write path parsed the
+ * file (`parseFile` → `syntaxWarning`), and the audit resolved the consumer
+ * surface. So this is one write, never a second scan — the reason `verify` was
+ * a parameter is gone, not moved.
+ *
+ * It deliberately does not archive a pass. A `passed` record is not evidence:
+ * nobody goes back and reads the one that said the file was fine. History stays
+ * a list of things that broke, which is also what keeps 2,000 edits a month
+ * from burying the four that mattered.
+ *
+ * Failure is not failure of the edit. The bytes are on disk; a storage error
+ * must not turn that into a failed call, so it is reported beside the result.
+ */
+async function archiveFindings(
+  result: ApplyOk,
+  audit: EditAudit,
+  context: { workdir: string; abs: string },
+): Promise<{ id: string; persisted: boolean; detail?: string } | undefined> {
+  const rel = relForward(context.workdir, context.abs)
+  const checks: VerificationCheckResult[] = []
+  if (result.syntaxWarning !== undefined) {
+    checks.push({
+      id: 'syntax', kind: 'syntax', status: 'failed',
+      coverage: { files: 1 },
+      findings: [{ code: 'syntax_error', message: result.syntaxWarning, source: { file: rel } }],
+    })
+  }
+  if (audit.rows.length > 0) {
+    checks.push({
+      id: 'bridge', kind: 'bridge', status: 'partial',
+      coverage: { files: audit.coverage.analyzed },
+      findings: audit.rows.map((row) => ({
+        code: 'dangling_consumer',
+        message: `${row.object}.${row.member}: ${row.sites} surviving reference(s) in ${row.files} file(s) — ${row.sample.join(', ')}`,
+        source: { file: rel },
+      })),
+    })
+  }
+  if (checks.length === 0) return undefined
+  try {
+    const store = storeFor(result.workspace ?? context.workdir)
+    const record = await persistRecord(
+      context.workdir, store, 'internal-static',
+      result.batchId === undefined ? [] : [result.batchId],
+      checks.map((check) => check.kind), checks,
+      [{ file: rel, hash: hashWorkspaceFile(context.workdir, rel) }],
+      new Date().toISOString(),
+    )
+    return { id: record.id, persisted: record.persisted, ...(record.detail === undefined ? {} : { detail: record.detail }) }
+  } catch (cause) {
+    return { id: '', persisted: false, detail: causeMessage(cause) }
+  }
 }
 
 /** One receipt budget, whether the call committed, was unchanged, or needs a ticket choice. */
@@ -978,54 +1019,6 @@ function boundEditReceipt(receipt: Record<string, unknown>, compact: Record<stri
       : `${outcome}; receipt omitted by budget and could not be archived. Step diagnostics are unavailable.${compact.batch ? ` ff_history batch=${compact.batch} retrieves the committed patch.` : ''}` }
 }
 
-/** Which static checks `verify` accepts. The order is the report order. */
-const VERIFY_CHECKS: readonly CheckSelector[] = ['bridge', 'ipc', 'syntax']
-
-/**
- * Read `verify` before the write, not after: a typo discovered once the bytes
- * have landed would leave a committed batch and a failed call.
- */
-function normaliseVerify(raw: unknown): { checks: CheckSelector[] } | { error: string } {
-  if (raw === undefined || raw === null) return { checks: [] }
-  if (!Array.isArray(raw)) return { error: 'verify must be a list of check names (bridge, ipc, syntax) — omit it to keep the audit line only' }
-  const checks: CheckSelector[] = []
-  for (const item of raw) {
-    if (typeof item !== 'string' || !VERIFY_CHECKS.includes(item as CheckSelector)) {
-      return { error: `verify takes ${VERIFY_CHECKS.join(', ')} — got: ${JSON.stringify(item)}` }
-    }
-    if (!checks.includes(item as CheckSelector)) checks.push(item as CheckSelector)
-  }
-  return { checks }
-}
-
-/**
- * The batch-level verdict that used to be a separate tool.
- *
- * `ffcheck action=static` had zero calls in 149 recorded sessions: nobody asks
- * a second question about a write they just made. The same engine runs here, on
- * the batch this call created, and archives its record for ff_history — reached
- * at the moment the caller is already looking at the diff.
- */
-async function verifyBatch(
-  batchId: number | undefined,
-  checks: readonly CheckSelector[],
-  exec: ForgeExec | undefined,
-): Promise<{ status: string; text: string; id?: string; persisted?: boolean }> {
-  try {
-    const result = await runStaticCheck({ batches: batchId === undefined ? [] : [batchId], checks: [...checks] }, exec)
-    if ('error' in result) return { status: 'not_run', text: `[verify] not_run: ${result.error}` }
-    return {
-      status: result.status,
-      text: result.text,
-      ...(result.verification ? { id: result.verification.id, persisted: result.verification.persisted } : {}),
-    }
-  } catch (cause) {
-    // The write stands. A check that could not run must never read as an edit
-    // that failed, so it comes back as not_run with its own sentence.
-    return { status: 'not_run', text: `[verify] not_run: ${cause instanceof Error ? cause.message : String(cause)}` }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // ff_history
 // ---------------------------------------------------------------------------
@@ -1038,6 +1031,7 @@ export function createHistoryTool() {
       'Pass batch or node for that batch\'s immutable snapshot diffs instead of a listing (independent of the files and of Git). ' +
       'Diffs use 3 context lines and whole-hunk pages. Repeat selection with cursor to continue. For oversized hunks use node + detail=patch and concatenate diff fragments. Returns IDs for ff_rollback. Filters combine; narrow project/path if content scanning is truncated.',
     parameters: {
+      operationId: { type: 'string', description: 'Query a recorded mutation in this session/workspace; exclusive with history filters. Unknown outcomes must be inspected before retrying.' },
       batch: { type: 'integer', description: 'Positive batch ID from a previous call: return its nodes\' snapshot diffs, not a listing.' },
       node: { type: 'string', description: 'One node address, e.g. b12:n0: return just that node\'s diff. Mutually exclusive with batch.' },
       detail: { type: 'string', enum: ['hunks', 'patch', 'record', 'receipt'], description: 'Default hunks. patch requires node; record reads full batch JSON; receipt reads an archived edit reply by receiptRef, even when nothing was written. Concatenate fragment strings.' },
@@ -1093,11 +1087,13 @@ export function createHistoryTool() {
             },
           },
           page: { type: 'object', additionalProperties: false, properties: DIFF_PAGE_FIELDS },
+          operation: OPERATION_SCHEMA,
           checksNote: { type: 'string' },
           note: { type: 'string' },
         },
       },
-      render: (_args: unknown, value: { items: Array<{ batch: number; ts: string; kind: string; actor: string; reason: string; files: string[]; diffs?: DiffPage['diffs']; checks?: Array<{ id: string; recorded: string; applicable: boolean; effective: string; provenance: string; finishedAt: string; drifted?: string[]; detail?: string }> }>; note?: string; checksNote?: string; page?: Omit<DiffPage, 'diffs'> }) => {
+      render: (_args: unknown, value: { items: Array<{ batch: number; ts: string; kind: string; actor: string; reason: string; files: string[]; diffs?: DiffPage['diffs']; checks?: Array<{ id: string; recorded: string; applicable: boolean; effective: string; provenance: string; finishedAt: string; drifted?: string[]; detail?: string }> }>; operation?: OperationReceipt; note?: string; checksNote?: string; page?: Omit<DiffPage, 'diffs'> }) => {
+        if (value.operation) return text(JSON.stringify(value.operation))
         if (value.items.length === 0) return text(value.page?.record !== undefined
           ? renderDiffPage({ diffs: [], ...value.page }).join('\n') : 'no ledger entries matched')
         const lines = value.items.map((b) => {
@@ -1118,6 +1114,11 @@ export function createHistoryTool() {
     },
     isConcurrencySafe: () => true,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
+      if (args.operationId !== undefined) {
+        if (Object.keys(args).some(k => k !== 'operationId')) return failure('operationId is exclusive with history filters')
+        try { return { items: [], operation: queryOperation(args.operationId, exec) } }
+        catch (cause) { return failure(causeMessage(cause)) }
+      }
       const allowed = new Set(['detail', 'cursor', 'receiptRef', 'batch', 'node', 'pathContains', 'keyword', 'actor', 'kind', 'content', 'limit', 'checks', 'projectId', 'taskId', 'file', 'unassigned'])
       for (const key of Object.keys(args)) if (!allowed.has(key)) return failure(`${key} is not a parameter of ff_history`)
       for (const key of ['node', 'pathContains', 'keyword', 'actor', 'content']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
@@ -1138,7 +1139,8 @@ export function createHistoryTool() {
         if (args.batch !== undefined && (!Number.isSafeInteger(args.batch) || Number(args.batch) < 1)) return failure('batch must be a positive integer')
         try {
           const archived = readOutputReceipt(store, args.receiptRef as string), parsed = JSON.parse(archived)
-          if (!['applied', 'ticket'].includes(parsed.status) || (args.batch !== undefined && parsed.batch !== args.batch)) throw new Error('receiptRef does not identify a receipt for this batch')
+          const toolReceipt = parsed.version === 1 && parsed.kind === 'tool-receipt' && ['ff_edit', 'ff_file', 'ff_rollback', 'ff_project'].includes(parsed.tool) && parsed.value && typeof parsed.value === 'object'
+          if ((!toolReceipt && !['applied', 'ticket'].includes(parsed.status)) || (args.batch !== undefined && (toolReceipt ? parsed.value.newBatch ?? parsed.value.batch : parsed.batch) !== args.batch)) throw new Error('receiptRef does not identify a receipt for this batch')
           const { diffs: _diffs, ...page } = historyDiffOutput.record(archived,
             JSON.stringify([store.root, args.batch ?? null, 'receipt', args.receiptRef]), args.cursor as string | undefined)
           return { items: [], page }
@@ -1268,6 +1270,9 @@ interface RollbackPlanItem {
 }
 
 export function createRollbackTool(pool: FinderPool) {
+  return operationTool(rollbackToolDefinition(pool), args => args.dryRun === false)
+}
+function rollbackToolDefinition(pool: FinderPool) {
   return {
     name: 'ff_rollback',
     description:

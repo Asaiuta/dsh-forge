@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
-import { storeFor, ensureWorkspaceMeta, putBlob, getBlob, gcStoreBlobs, recoverStore, readLedgerTail, pruneOrphanedStores, workspaceKey } from '../src/ledger.ts'
+import { storeFor, ensureWorkspaceMeta, putBlob, getBlob, gcStoreBlobs, recoverStore, readLedgerTail, pruneOrphanedStores } from '../src/ledger.ts'
 import { withFileLock } from '../src/core.ts'
 import { createStatusCommand } from '../src/status.ts'
 import { createEditTool } from '../src/tools-edit.ts'
@@ -111,31 +111,29 @@ test('recovery precedes baseline validation: restored-state baseline permits edi
   assert.equal(readFileSync(f.file, 'utf8'), 'new\n')
 })
 
-test('ticket final commit retains verify checks and the decision execution workspace', async () => {
+test('ticket final commit applies the chosen candidate in the decision execution workspace', async () => {
   const f = fixture('const oldA = 1;\nconst oldA = 1;\n')
-  const first = await edit.execute({ path: f.file, find: 'const oldA = 1;', replaceWith: 'const newA = 1;', reason: 'ticket verification', verify: ['syntax'] }, f.exec)
+  const first = await edit.execute({ path: f.file, find: 'const oldA = 1;', replaceWith: 'const newA = 1;', reason: 'ticket commit' }, f.exec)
   assert.ok(first.ticket, JSON.stringify(first))
-  assert.equal(first.verification.status, 'not_run')
+  // Ambiguity writes nothing and archives nothing.
+  assert.equal(listRecords(f.store).records.length, 0)
   const result = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
   assert.equal(result.status, 'applied', JSON.stringify(result))
-  assert.equal(result.verification?.persisted, true, JSON.stringify(result))
-  assert.equal(listRecords(f.store).records.length, 1)
+  assert.equal(result.archived, undefined, 'a clean commit archives nothing')
+  assert.equal(listRecords(f.store).records.length, 0)
 })
 
-test('verify checks persist across subsequent ambiguities before final commit', async () => {
+test('successive ambiguities keep one batch and commit only after the last decision', async () => {
   const f = fixture('let alpha = 1;\nlet alpha = 1;\nlet beta = 2;\nlet beta = 2;\n')
-  const first = await edit.execute({ path: f.file, steps: [{ find: 'let alpha = 1;', replaceWith: 'let alpha2 = 1;' }, { find: 'let beta = 2;', replaceWith: 'let beta2 = 2;' }], reason: 'successive decisions', verify: ['syntax', 'syntax'] }, f.exec)
+  const first = await edit.execute({ path: f.file, steps: [{ find: 'let alpha = 1;', replaceWith: 'let alpha2 = 1;' }, { find: 'let beta = 2;', replaceWith: 'let beta2 = 2;' }], reason: 'successive decisions' }, f.exec)
   assert.ok(first.ticket, JSON.stringify(first))
-  assert.deepEqual(loadTicket(first.ticket).verify, ['syntax'])
   const second = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
   assert.ok(second.ticket, JSON.stringify(second))
   assert.notEqual(second.ticket, first.ticket)
-  assert.deepEqual(loadTicket(second.ticket).verify, ['syntax'])
-  assert.equal(readLedgerTail(f.store).length, 0)
+  assert.equal(readLedgerTail(f.store).length, 0, 'neither decision wrote a batch yet')
   const result = await edit.execute({ ticket: second.ticket, choice: '0' }, f.exec)
   assert.equal(result.status, 'applied', JSON.stringify(result))
-  assert.equal(result.verification?.persisted, true, JSON.stringify(result))
-  assert.equal(listRecords(f.store).records.length, 1)
+  assert.equal(readFileSync(f.file, 'utf8'), 'let alpha2 = 1;\nlet alpha = 1;\nlet beta2 = 2;\nlet beta = 2;\n')
 })
 
 test('ticket source hash is checked after recovery and never commits a stale decision', async () => {
@@ -149,17 +147,6 @@ test('ticket source hash is checked after recovery and never commits a stale dec
   assert.equal(readLedgerTail(f.store).length, 0)
 })
 
-test('persisted ticket rejects invalid verify selectors before writing', async () => {
-  const f = fixture('old\nold\n', 'a.txt')
-  const first = await edit.execute({ path: f.file, find: 'old', replaceWith: 'new', reason: 'invalid ticket checks' }, f.exec)
-  const ticket = loadTicket(first.ticket)
-  const ticketPath = path.join(process.env.DSH_FORGE_DATA_DIR, 'tickets', `${ticket.id}.json`)
-  writeFileSync(ticketPath, JSON.stringify({ ...ticket, verify: ['shell'] }))
-  const result = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
-  assert.ok(result.error, JSON.stringify(result))
-  assert.equal(readFileSync(f.file, 'utf8'), 'old\nold\n')
-})
-
 
 test('orphan cleanup preserves a store whose workspace vanished with pending recovery', () => {
   const f = fixture()
@@ -170,39 +157,14 @@ test('orphan cleanup preserves a store whose workspace vanished with pending rec
   assert.ok(existsSync(path.join(f.store.dir, 'transaction.json')))
 })
 
-test('stale ticket re-planning preserves verify across a new decision', async () => {
-  const f = fixture('let alpha = 1;\nlet alpha = 1;\n')
-  const first = await edit.execute({ path: f.file, find: 'let alpha = 1;', replaceWith: 'let alpha2 = 1;', reason: 'stale continuation', verify: ['syntax'] }, f.exec)
-  writeFileSync(f.file, '// external change\nlet alpha = 1;\nlet alpha = 1;\n')
-  const replanned = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
-  assert.ok(replanned.ticket, JSON.stringify(replanned))
-  assert.deepEqual(loadTicket(replanned.ticket).verify, ['syntax'])
-  assert.equal(replanned.verification.status, 'not_run')
-  const result = await edit.execute({ ticket: replanned.ticket, choice: '0' }, f.exec)
-  assert.equal(result.status, 'applied', JSON.stringify(result))
-  assert.equal(result.verification?.persisted, true, JSON.stringify(result))
-  const { records } = listRecords(f.store)
-  assert.equal(records.length, 1)
-  assert.equal(records[0].workspaceId, workspaceKey(f.root))
-  assert.deepEqual(records[0].checks.map(check => check.kind), ['syntax'])
-})
-
-test('legacy ticket without verify retains backward-compatible commit semantics', async () => {
+test('persisted ticket with a corrupt payload is rejected before writing', async () => {
   const f = fixture('old\nold\n', 'a.txt')
-  const first = await edit.execute({ path: f.file, find: 'old', replaceWith: 'new', reason: 'legacy ticket' }, f.exec)
-  assert.equal(loadTicket(first.ticket).verify, undefined)
+  const first = await edit.execute({ path: f.file, find: 'old', replaceWith: 'new', reason: 'corrupt ticket' }, f.exec)
+  const ticket = loadTicket(first.ticket)
+  const ticketPath = path.join(process.env.DSH_FORGE_DATA_DIR, 'tickets', `${ticket.id}.json`)
+  // `steps` is the batch itself: a ticket missing it cannot name a target.
+  writeFileSync(ticketPath, JSON.stringify({ ...ticket, steps: 'not-an-array' }))
   const result = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
-  assert.equal(result.status, 'applied', JSON.stringify(result))
-  assert.equal(result.verification, undefined)
-  assert.equal(listRecords(f.store).records.length, 0)
-})
-
-test('ticket no-op retains requested verification as not_run without inventing a record', async () => {
-  const f = fixture('let same = 1;\nlet same = 1;\n')
-  const first = await edit.execute({ path: f.file, find: 'let same = 1;', replaceWith: 'let same = 1;', reason: 'no-op decision', verify: ['syntax'] }, f.exec)
-  assert.ok(first.ticket, JSON.stringify(first))
-  const result = await edit.execute({ ticket: first.ticket, choice: '0' }, f.exec)
-  assert.equal(result.verification?.status, 'not_run', JSON.stringify(result))
-  assert.equal(listRecords(f.store).records.length, 0)
-  assert.equal(readLedgerTail(f.store).length, 0)
+  assert.ok(result.error, JSON.stringify(result))
+  assert.equal(readFileSync(f.file, 'utf8'), 'old\nold\n')
 })

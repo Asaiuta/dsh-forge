@@ -140,8 +140,8 @@ async function main() {
 
   // Floor 4: determinism — two identical calls return identical item arrays.
   {
-    const a = await literal('putBlob', { context: 1 })
-    const b = await literal('putBlob', { context: 1 })
+    const a = await literal('putBlob', { beforeContext: 1, afterContext: 1 })
+    const b = await literal('putBlob', { beforeContext: 1, afterContext: 1 })
     assert.deepEqual(a.items, b.items, 'repeated call must be byte-identical')
   }
   floor('grep-determinism', 'identical calls → identical output')
@@ -226,7 +226,7 @@ async function main() {
   // Floor 9: context lines carry the true neighbor content.
   {
     const wantLine = truth.storePutBlob
-    const result = await grep.execute({ pattern: 'putBlob', limit: 200, context: 2 }, exec)
+    const result = await grep.execute({ pattern: 'putBlob', limit: 200, beforeContext: 2, afterContext: 2 }, exec)
     const hit = result.items.find((i) => i.file === 'src/store.js' && i.line === wantLine)
     assert.ok(hit, 'hit present')
     assert.ok(hit.context && hit.context.length === 4, `context=2 must yield 4 lines, got ${hit.context?.length}`)

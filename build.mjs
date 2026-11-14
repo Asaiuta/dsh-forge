@@ -29,6 +29,7 @@ const result = await build({
   // finder, and they are the part that can silently disagree with the engine.
   entryPoints: [
     'src/index.ts',
+    'src/harnessmm-plugin.ts',
     'src/http-plugin.ts',
     'src/config-api.ts',
     'src/core.ts',
@@ -71,7 +72,6 @@ const result = await build({
     'src/bridge-check.ts',
     'src/bridge-scan.ts',
     'src/check-record.ts',
-    'src/check-static.ts',
     'src/verification.ts',
     'src/types-check.ts',
   ],

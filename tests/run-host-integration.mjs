@@ -62,7 +62,7 @@ if (!modules || !fs.existsSync(path.join(modules, 'dsh-fs-sandbox/lib/index.js')
   const put = (file, text = 'function One() { return 1; }\n') => fs.writeFileSync(path.join(root, file), text)
   try {
     const activation = new Context(), scope = new Context(), globalDefinitions = [], sections = []
-    // The scope's `read` is the host built-in: the file#Symbol line follows it.
+    // Full Forge provides batch/symbol reads; built-in read still handles plain files.
     activation.provide('tools', { register(definition) { globalDefinitions.push(definition); return () => {} },
       get(name, gotScope) { return globalDefinitions.find(d=>d.name===name) ?? (gotScope === scope && name === 'read' ? { name: 'read' } : undefined) } })
     activation.provide('commands', { register() { return () => {} } })
@@ -73,20 +73,24 @@ if (!modules || !fs.existsSync(path.join(modules, 'dsh-fs-sandbox/lib/index.js')
     // Augmentation registers no built-in name. The indexed specialist rows
     // remain global because their fuzzy/multi-pattern modes have no host
     // equivalent; the full Forge surface includes verification and project tools.
-    assert.equal(globalDefinitions.length,10)
+    assert.equal(globalDefinitions.length,11)
     assert.ok(!globalDefinitions.some(tool => ['read','grep','glob'].includes(tool.name)))
+    // ff_read replaces the built-in reader without taking its name; a rename
+    // would trip the line above and re-create the dsh-ops collision.
+    assert.ok(globalDefinitions.some(tool => tool.name === 'ff_read'))
     // Per-tool schema shape (mode enums, parameter sets) is anchored in
     // run-registration; this test only proves the loader activated the surface.
     assert.ok(!globalDefinitions.some(tool => tool.name === 'ffcheck' || tool.name === 'ff_cards'), 'retired rows must not come back')
     assert.equal(sections.length,1)
     const activationGuidance = sections[0].text({scope})
     assert.match(activationGuidance,/ff_symbols view=outline/)
-    assert.match(activationGuidance,/read with file_path=<file>#<Symbol>/)
+    assert.match(activationGuidance,/Symbol known.*ff_file action=read.*no outline first/)
     // This host provides only a built-in `read`, so the augmentation answers
     // read alone and the routing lines must not send the model to a built-in
     // grep/glob that is not there. The "built-in grep for plain/regex" wording
     // belongs to a host that also exposes them (run-mount covers that shape).
-    assert.match(activationGuidance, /Find files → ff_find: fuzzy names and typos/)
+    assert.match(activationGuidance, /- List files → ff_glob pattern=/)
+    assert.match(activationGuidance, /Misspelled or fuzzy name → ff_find/)
     assert.match(activationGuidance, /Search contents → ff_grep: fuzzy by default/)
     assert.doesNotMatch(activationGuidance, /built-in (glob|grep) for/)
     mounted.dispose(); await new Promise(resolve=>setImmediate(resolve))
@@ -128,21 +132,28 @@ if (!modules || !fs.existsSync(path.join(modules, 'dsh-fs-sandbox/lib/index.js')
     ok('every registered read tool success contract, including ticket resolution, immutable diff and rollback, materialize in the actual SDK')
 
     put('sdk-check.js', 'const value = 1\n')
-    const checkedEdit = await call('ff_edit', {path:'sdk-check.js',find:'value = 1',replaceWith:'value = 2',reason:'installed SDK verification',verify:['syntax']}, exec)
-    assert.equal(checkedEdit.status, 'applied')
-    assert.equal(checkedEdit.verification.status, 'passed')
-    assert.equal(checkedEdit.verification.persisted, true)
-    const checkedHistory = await call('ff_history', {batch:checkedEdit.batch,checks:true}, exec)
+    // The archive is unconditional and self-triggering: no parameter asks for
+    // it. What it does NOT do is record a pass, so the only way to see a record
+    // is to write something that broke.
+    const cleanEdit = await call('ff_edit', {path:'sdk-check.js',find:'const value = 1',replaceWith:'const value = 2',reason:'installed SDK clean edit'}, exec)
+    assert.equal(cleanEdit.status, 'applied')
+    assert.equal(cleanEdit.archived, undefined, 'a clean edit must not spend a history record')
+
+    const brokenEdit = await call('ff_edit', {path:'sdk-check.js',find:'const value = 2',replaceWith:'const value = {{{',reason:'installed SDK verification'}, exec)
+    assert.equal(brokenEdit.status, 'applied')
+    assert.equal(brokenEdit.syntaxWarning !== undefined, true)
+    assert.equal(brokenEdit.archived.persisted, true, 'a broken write archives itself without being asked')
+    const checkedHistory = await call('ff_history', {batch:brokenEdit.batch,checks:true}, exec)
     assert.ok(checkedHistory.items.length > 0)
     assert.ok(checkedHistory.items[0].diffs.length > 0)
-    assert.ok(checkedHistory.items[0].checks.some(record => checkedEdit.verification.id.startsWith(record.id)))
-    // A verdict asked for on a call that wrote nothing has no batch to speak
-    // for; it must say so rather than return a silent pass.
-    const noChange = await call('ff_edit', {path:'sdk-check.js',find:'value = 2',replaceWith:'value = 2',reason:'no-op with a verdict request',verify:['syntax']}, exec)
-    assert.equal(noChange.verification.status, 'not_run')
+    assert.ok(checkedHistory.items[0].checks.some(record => brokenEdit.archived.id.startsWith(record.id)))
+    assert.equal(checkedHistory.items[0].checks.find(record => brokenEdit.archived.id.startsWith(record.id)).effective, 'failed')
+    // A call that wrote nothing has no batch to speak for, so it archives nothing.
+    const noChange = await call('ff_edit', {path:'sdk-check.js',find:'const value = {{{',replaceWith:'const value = {{{',reason:'no-op'}, exec)
+    assert.equal(noChange.archived, undefined)
     const checkedDelete = await call('ff_file', {action:'remove',path:'sdk-check.js',reason:'installed SDK removed input'}, exec)
     assert.equal(typeof checkedDelete.batch, 'number')
-    ok('installed SDK materializes the ffedit verify verdict and its history record, and refuses to invent one for a call that wrote nothing')
+    ok('installed SDK materializes the automatic archive for a broken write and keeps clean edits out of history')
 
 
     // Race and symlink-observation regressions exercised ff_read's own read

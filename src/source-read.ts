@@ -6,10 +6,10 @@ import { findSymbol, normalizeText, parseFile, type ParsedFile, type AstSymbol }
 
 export const SOURCE_BYTES = 2 * 1024 * 1024
 export const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
-export async function sourceRead(file: string, exec?: ForgeExec) {
+export async function sourceRead(file: string, exec?: ForgeExec, maxBytes: number = SOURCE_BYTES) {
   return observedRead(exec, file, native => {
     exec?.signal?.throwIfAborted()
-    const bytes = readBoundedFile(native, SOURCE_BYTES)
+    const bytes = readBoundedFile(native, maxBytes)
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
     if (decoded.includes('\0')) throw new Error('binary text is unsupported')
     return { file, native, text: normalizeText(decoded), snapshot: sha256(bytes), bytes: bytes.length }

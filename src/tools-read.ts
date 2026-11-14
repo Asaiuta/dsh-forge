@@ -3,10 +3,11 @@ import { findDefinitions, outlineOf } from './tools-symbol.ts'
 import type { AstWorkerPool } from './ast-pool.ts'
 import { clampInt, type ForgeExec, type ToolFailure } from './core.ts'
 import { OutlineOutput, outlineQuery, type OutlinePage } from './outline-output.ts'
+import { createReferenceReader } from './symbol-references.ts'
 
 const DEFINITIONS_LIMIT_DEFAULT = 50
 const DEFINITIONS_LIMIT_MAX = 200
-const VIEWS = ['outline', 'definitions'] as const
+const VIEWS = ['outline', 'definitions', 'references'] as const
 type ReadView = (typeof VIEWS)[number]
 
 const SYMBOL_ITEM_SCHEMA = {
@@ -23,6 +24,7 @@ const SYMBOL_ITEM_SCHEMA = {
     file: { type: 'string' },
     occurrence: { type: 'integer' },
     signature: { type: 'string' },
+    column: { type: 'integer' }, evidence: { type: 'string' }, preview: { type: 'string' }, previewTruncated: { type: 'boolean' },
   },
 } as const
 
@@ -37,7 +39,7 @@ function text(value: string): Array<{ type: 'text'; text: string }> {
 function argumentProblem(args: Record<string, unknown>, view: ReadView): string | undefined {
   const allowed = view === 'outline'
     ? ['view', 'path', 'depth', 'kind', 'scope', 'limit', 'cursor']
-    : ['view', 'path', 'symbol', 'glob', 'kind', 'limit']
+    : view === 'references' ? ['view', 'path', 'symbol', 'glob', 'limit', 'cursor'] : ['view', 'path', 'symbol', 'glob', 'kind', 'limit']
   const unknown = Object.keys(args).find((key) => !allowed.includes(key))
   return unknown === undefined ? undefined : `parameter "${unknown}" is not used by view=${view}`
 }
@@ -45,19 +47,20 @@ function argumentProblem(args: Record<string, unknown>, view: ReadView): string 
 /** `ff_read` handles structure; built-in `read` handles source text. */
 export function createReadTool(workers?: AstWorkerPool) {
   const outline = new OutlineOutput()
+  const references = createReferenceReader()
   return {
     name: 'ff_symbols',
-    description: 'Browse declarations and container members or locate exact symbol definitions. Outline pages stop below function/method bodies by default; changed source invalidates cursors. When the file and symbol are known, read the definition directly without outlining first.',
+    description: 'Browse declarations, locate definitions, or inspect reference candidates ranked by import binding, lexical code, dispatch key and non-code evidence. References are not rename/type safety proof. Outline stops below function bodies; changed sources invalidate cursors. Read known definitions directly.',
     parameters: {
-      view: { type: 'string', enum: VIEWS, required: true, description: 'outline for one file, definitions to find a symbol.' },
-      path: { type: 'string', description: 'outline: required file. definitions: optional search root; a file narrows the search to that file.' },
-      symbol: { type: 'string', description: 'definitions: exact symbol name to find; Rust paths may use ::.' },
-      glob: { type: 'string', description: 'definitions: optional file filter under the search root.' },
+      view: { type: 'string', enum: VIEWS, required: true, description: 'outline for one file; definitions to locate; references requires definition path+symbol and scans the workspace.' },
+      path: { type: 'string', description: 'outline/references: required source file. definitions: optional search root or file.' },
+      symbol: { type: 'string', description: 'definitions/references: exact symbol; Rust paths may use ::.' },
+      glob: { type: 'string', description: 'definitions/references: optional file filter; narrow it when scanning is incomplete.' },
       depth: { type: 'integer', description: 'outline: maximum nesting depth; 1 lists top-level definitions.' },
       kind: { type: 'string', description: 'Comma-separated kinds, e.g. function,method. In outline implies scope=all unless scope is explicit.' },
       scope: { type: 'string', enum: ['declarations', 'all'], description: 'outline: default declarations stops below functions/methods; all traverses every extracted symbol.' },
       limit: { type: 'integer', description: `outline rows per page; definitions maximum results. Default ${DEFINITIONS_LIMIT_DEFAULT}, max ${DEFINITIONS_LIMIT_MAX}; outline byte budget may return fewer.` },
-      cursor: { type: 'string', description: 'outline: same path/filters; limit must match or be omitted. Content-bound cursor expires after 30 minutes.' },
+      cursor: { type: 'string', description: 'outline/references: same path/filters; limit must match or be omitted. Content-bound cursor expires after 30 minutes.' },
     },
     output: {
       schema: {
@@ -68,6 +71,7 @@ export function createReadTool(workers?: AstWorkerPool) {
           lang: { type: 'string' },
           stats: { type: 'string' },
           note: { type: 'string' },
+          references: { type: 'object', additionalProperties: true },
           page: {
             type: 'object', additionalProperties: false,
             properties: {
@@ -81,7 +85,8 @@ export function createReadTool(workers?: AstWorkerPool) {
           },
         },
       },
-      render: (args: { view?: string }, value: { items: Array<Record<string, unknown>>; lang?: string; stats?: string; note?: string; page?: OutlinePage }) => {
+      render: (args: { view?: string }, value: { items: Array<Record<string, unknown>>; lang?: string; stats?: string; note?: string; page?: OutlinePage; references?: Record<string, unknown> }) => {
+        if (value.references) return text([...value.items.map(item => `${item.file}:${item.startLine}:${item.column} [${item.evidence}] ${item.preview}`), JSON.stringify(value.references)].join('\n'))
         if (args.view === 'outline') {
           const lines = value.items.map((item) => {
             const pad = '  '.repeat(Math.min(20, Math.max(0, Number(item.level ?? 1) - 1)))
@@ -109,7 +114,7 @@ export function createReadTool(workers?: AstWorkerPool) {
     // 值是什么都不改变这一点；视图里根本没有的名字仍由 argumentProblem 拒绝。
     hygiene: {
       modeField: 'view',
-      onlyIn: { symbol: ['definitions'], glob: ['definitions'], depth: ['outline'], scope: ['outline'], cursor: ['outline'] },
+      onlyIn: { symbol: ['definitions', 'references'], glob: ['definitions', 'references'], depth: ['outline'], scope: ['outline'], cursor: ['outline', 'references'] },
     },
     isConcurrencySafe: () => true,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
@@ -117,10 +122,14 @@ export function createReadTool(workers?: AstWorkerPool) {
       // 「视图里根本没有这个名字」的拒绝。
       const view = args.view
       if (typeof view !== 'string' || !(VIEWS as readonly string[]).includes(view)) {
-        return failure('view must be outline or definitions')
+        return failure('view must be outline, definitions or references')
       }
       const invalid = argumentProblem(args, view as ReadView)
       if (invalid) return failure(invalid)
+      if (view === 'references') {
+        try { return await references(args, exec) }
+        catch (cause) { return failure(cause instanceof Error ? cause.message : String(cause)) }
+      }
 
       if (view === 'outline') {
         try {

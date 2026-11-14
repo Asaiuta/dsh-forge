@@ -6,6 +6,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createEditTool } from '../lib/tools-edit.js'
 import { createFileTool } from '../lib/tools-files.js'
+import { createReadFileTool } from '../lib/tools-read-file.js'
 // host.ts is intentionally not a build entry; source boundary uses the same SDK definition contract.
 import { defineForgeTool } from '../src/host.ts'
 const modules = process.env.DSH_FORGE_DSH_MODULES
@@ -25,6 +26,7 @@ assert.ok(ctx.get('subprocess')); assert.ok(ctx.get('sandbox'))
 let mode = 'danger-full-access'
 const services = { get: name => name === 'sandboxPolicy' ? { resolve: () => ({ mode, workspaceRoot: workspace }) } : ctx.get(name) }
 const factory = createEditTool({}, services), edit = defineForgeTool(factory), file = defineForgeTool(createFileTool())
+const readTool = defineForgeTool(createReadFileTool())
 const pipeline = Object.create(ToolExecutionPipeline.prototype); pipeline.canonicalResults = new WeakMap(); pipeline.concludingExecutions = new WeakSet()
 const exec = { agent: { session: { header: { cwd: workspace, id: 'installed-eval' } } } }
 let passed = 0
@@ -43,7 +45,7 @@ async function detail(r, stored = false) {
 }
 try {
   fs.writeFileSync(path.join(workspace, 'fixture.mjs'), "import fs from 'node:fs';\nimport {spawn} from 'node:child_process';\nexport function sum(a,b) { return a+b }\nexport function write(file) { fs.writeFileSync(file,'fixture'); return 'written' }\nexport function hang() { while(true){} }\nexport function descendant(file) { const child=spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:'ignore',windowsHide:true}); fs.writeFileSync(file,String(child.pid)); return child.pid }\n")
-  const read = await call(file, { action: 'read', files: [{ path: 'fixture.mjs', symbol: 'sum' }, { path: 'fixture.mjs', symbol: 'write' }] }); assert.equal(read.read.complete, true)
+  const read = await call(readTool, { files: [{ path: 'fixture.mjs', symbol: 'sum' }, { path: 'fixture.mjs', symbol: 'write' }] }); assert.equal(read.complete, true)
   console.log('PASS installed SDK native/PTC batch read'); passed++
   const sum = await evaluate('sum', '[3,4]'); assert.equal(sum.status, 'returned', JSON.stringify(await detail(sum))); assert.equal((await detail(sum)).value.value, 7)
   assert.equal(sum.resultComplete, true); assert.equal(sum.result.value.value, 7)

@@ -3,16 +3,13 @@
  *
  * ## What this page is, and what it is not
  *
- * It edits `surface` and `hideBuiltinWrites`, leaving other row fields intact.
+ * Tool settings use Save. HarnessMM controls save independently to their own host row.
  *
  * ## Why the page owns its own form
  *
- * Every control here is a shape the shared form model cannot express — a two-value
- * enum. `SettingsFormModel` takes
- * `{ format, parse }` specs over a *string*, so a form built on it would ask the
- * user to type the value. The page therefore draws the host's own
- * `SegmentedControl` and stages the value itself,
- * and the host side (`src/http-plugin.ts`) persists them through
+ * The page reuses native controls while owning two persistence boundaries:
+ * staged tool settings and immediately saved scheduler fields.
+ * The host side (`src/http-plugin.ts`) persists them through
  * `configEditor.edit()`, which remounts the plugin row so the new tool surface
  * really is the registered one.
  *
@@ -32,9 +29,9 @@
  * @module dsh-forge/client
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconInfoOutlineRegular, SegmentedControl, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS, en, zh, type ForgeKey } from './locales.ts'
 import { mountStyles } from './styles.ts'
 import { LedgerTab, type LedgerTabProps } from './ledger-tab.tsx'
@@ -69,7 +66,15 @@ const BUILTIN_GIT_TAB = 'git'
 /** Route served by `src/http-plugin.ts`. */
 const CONFIG_PATH = '/forge-config'
 
-interface Settings { surface: 'retrieval' | 'full'; hideBuiltinWrites: boolean }
+interface Settings {
+  surface: 'retrieval' | 'full'; hideBuiltinTools: boolean
+  harnessmmEnabled: boolean; harnessmmSelector: 'abstain' | 'model'
+  harnessmmAvailable: boolean; harnessmmActive: boolean
+}
+const harnessFields = (state: Settings) => ({ harnessmmEnabled: state.harnessmmEnabled,
+  harnessmmSelector: state.harnessmmSelector,
+  harnessmmAvailable: state.harnessmmAvailable, harnessmmActive: state.harnessmmActive })
+type HarnessChange = { harnessmmEnabled: boolean } | { harnessmmSelector: Settings['harnessmmSelector'] }
 
 type Translate = (key: ForgeKey) => string
 
@@ -160,7 +165,7 @@ async function request(init?: RequestInit): Promise<Settings> {
 function signature(settings: Settings): string {
   return JSON.stringify({
     surface: settings.surface,
-    hideBuiltinWrites: settings.hideBuiltinWrites,
+    hideBuiltinTools: settings.hideBuiltinTools,
   })
 }
 
@@ -168,13 +173,14 @@ function signature(settings: Settings): string {
  * The page. Hooks are declared before the `summary` early return because the
  * plugin manager asks the same component for a one-liner.
  */
-function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => void }) {
+export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => void }) {
   const { t } = props
   const [saved, setSaved] = useState<Settings | null>(null)
   const [draft, setDraft] = useState<Settings | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const togglePending = useRef(false)
 
   const load = useCallback(async () => {
     setBusy(true)
@@ -216,7 +222,7 @@ function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => v
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           surface: draft.surface,
-          hideBuiltinWrites: draft.hideBuiltinWrites,
+          hideBuiltinTools: draft.hideBuiltinTools,
         }),
       })
       setSaved(state)
@@ -228,6 +234,40 @@ function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => v
       setBusy(false)
     }
   }, [draft, t])
+
+  const saveHarness = useCallback(async (change: HarnessChange) => {
+    if (busy || togglePending.current || !saved?.harnessmmAvailable) return
+    togglePending.current = true
+    setBusy(true); setError(null); setNotice(null)
+    try {
+      const state = await request({ method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(change) })
+      setSaved(current => current && { ...current, ...harnessFields(state) })
+      setDraft(current => current && { ...current, ...harnessFields(state) })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally { togglePending.current = false; setBusy(false) }
+  }, [busy, saved, t])
+
+  // A persisted setting is not proof of a mounted plugin. Only poll local HTTP
+  // while a Loader transition is outstanding, preserving unsaved tool settings.
+  useEffect(() => {
+    if (busy || !saved?.harnessmmAvailable || saved.harnessmmEnabled === saved.harnessmmActive) return
+    let cancelled = false, attempts = 0, timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      try {
+        const state = await request()
+        if (cancelled) return
+        setSaved(current => current && { ...current, ...harnessFields(state) })
+        setDraft(current => current && { ...current, ...harnessFields(state) })
+        if (state.harnessmmEnabled === state.harnessmmActive) return
+        if (++attempts < 10) timer = setTimeout(() => { void refresh() }, 300)
+        else setError(t('harnessmmPendingError'))
+      } catch (cause) { if (!cancelled) setError(cause instanceof Error ? cause.message : String(cause)) }
+    }
+    timer = setTimeout(() => { void refresh() }, 300)
+    return () => { cancelled = true; clearTimeout(timer) }
+  }, [busy, saved?.harnessmmAvailable, saved?.harnessmmEnabled, saved?.harnessmmActive, t])
 
   if (props.view === 'summary') return <>{t('summary')}</>
 
@@ -266,11 +306,11 @@ function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => v
         </div>
 
         <div className="dfg-field">
-          <label className="dfg-label" htmlFor="dfg-hide-writes">
-            <input id="dfg-hide-writes" type="checkbox" checked={draft.hideBuiltinWrites}
-              disabled={busy || draft.surface !== 'full'}
-              onChange={(event) => { patch({ hideBuiltinWrites: event.target.checked }) }} />
-            {t('hideBuiltinWrites')}
+          <label className="dfg-label" htmlFor="dfg-hide-tools">
+            <input id="dfg-hide-tools" type="checkbox" checked={draft.hideBuiltinTools}
+              disabled={busy}
+              onChange={(event) => { patch({ hideBuiltinTools: event.target.checked }) }} />
+            {t('hideBuiltinTools')}
           </label>
         </div>
 
@@ -281,12 +321,51 @@ function ForgeSettingsPage(props: { view?: string; t: Translate; close?: () => v
           <Button disabled={busy || !dirty} onClick={() => { setDraft(saved); setError(null); setNotice(null) }}>
             {t('discard')}
           </Button>
-          {error !== null
-            ? <p className="dfg-error">{error}</p>
-            : notice !== null
-              ? <p className="dfg-status">{notice}</p>
-              : null}
         </div>
+
+        <div className="dfg-harness">
+          <div className="dfg-setting-row">
+            <label className="dfg-label dfg-toggle" htmlFor="dfg-harnessmm">
+              <input id="dfg-harnessmm" type="checkbox" role="switch" checked={saved.harnessmmEnabled}
+                aria-checked={saved.harnessmmEnabled} aria-describedby="dfg-harnessmm-status"
+                disabled={busy || !saved.harnessmmAvailable}
+                onChange={(event) => { void saveHarness({ harnessmmEnabled: event.target.checked }) }} />
+              {t('harnessmm')}
+            </label>
+            <Tooltip label={t('harnessmmHint')} openOnClick portal side="bottom" maxWidth={320}>
+              <button type="button" className="dfg-info" aria-label={t('harnessmmInfo')}>
+                <IconInfoOutlineRegular size={14} />
+              </button>
+            </Tooltip>
+          </div>
+          <p id="dfg-harnessmm-status" role="status"
+            className={!saved.harnessmmAvailable || saved.harnessmmEnabled !== saved.harnessmmActive ? 'dfg-status' : 'dfg-sr-only'}>
+            {t(!saved.harnessmmAvailable ? 'harnessmmUnavailable'
+              : saved.harnessmmEnabled !== saved.harnessmmActive ? 'harnessmmPending'
+                : saved.harnessmmActive ? 'harnessmmOn' : 'harnessmmOff')}
+          </p>
+          <div className="dfg-setting-row dfg-selector-row">
+            <div className="dfg-setting-label">
+              <label className="dfg-label" htmlFor="dfg-harnessmm-selector">{t('harnessmmSelector')}</label>
+              <Tooltip label={t('harnessmmSelectorHint')} openOnClick portal side="bottom" maxWidth={320}>
+                <button type="button" className="dfg-info" aria-label={t('harnessmmSelectorInfo')}>
+                  <IconInfoOutlineRegular size={14} />
+                </button>
+              </Tooltip>
+            </div>
+            <select id="dfg-harnessmm-selector" className="dfg-select" value={saved.harnessmmSelector}
+              disabled={busy || !saved.harnessmmAvailable}
+              onChange={(event) => { void saveHarness({ harnessmmSelector: event.target.value as Settings['harnessmmSelector'] }) }}>
+              <option value="abstain">{t('harnessmmSelectorAbstain')}</option>
+              <option value="model">{t('harnessmmSelectorModel')}</option>
+            </select>
+          </div>
+        </div>
+        {error !== null
+          ? <p className="dfg-error" role="alert">{error}</p>
+          : notice !== null
+            ? <p className="dfg-status" role="status">{notice}</p>
+            : null}
       </section>
     </div>
   )

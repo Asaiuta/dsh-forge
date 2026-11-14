@@ -110,8 +110,8 @@ export function parsePorcelainV2(text: string): { branch: GitBranch; entries: Gi
     if (kind === '#') {
       const [, key, ...rest] = record.split(' ')
       const value = rest.join(' ')
-      if (key === 'branch.oid') branch.oid = value
-      else if (key === 'branch.head') { branch.head = value; branch.detached = value === '(detached)'; branch.initial = value === '(initial)' }
+      if (key === 'branch.oid') { branch.oid = value; branch.initial = value === '(initial)' }
+      else if (key === 'branch.head') { branch.head = value; branch.detached = value === '(detached)' }
       else if (key === 'branch.upstream') branch.upstream = value
       else if (key === 'branch.ab') {
         const match = /^\+(\d+) -(\d+)$/.exec(value)
@@ -149,12 +149,16 @@ export function parsePorcelainV2(text: string): { branch: GitBranch; entries: Gi
  */
 export function parseNumstat(text: string): Map<string, { added: number; removed: number } | null> {
   const counts = new Map<string, { added: number; removed: number } | null>()
-  for (const record of String(text ?? '').split('\0')) {
+  const records = String(text ?? '').split('\0')
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!
     if (!record) continue
     const first = record.indexOf('\t')
     const second = record.indexOf('\t', first + 1)
     if (first === -1 || second === -1) continue
-    const added = record.slice(0, first), removed = record.slice(first + 1, second), file = record.slice(second + 1)
+    const added = record.slice(0, first), removed = record.slice(first + 1, second)
+    let file = record.slice(second + 1)
+    if (!file && i + 2 < records.length) { file = records[i + 2]!; i += 2 }
     if (!file) continue
     counts.set(file, added === '-' || removed === '-' ? null : { added: Number(added), removed: Number(removed) })
   }
@@ -167,8 +171,8 @@ export function groupEntries(entries: GitEntry[]): { staged: GitEntry[]; changes
   for (const entry of entries) {
     if (entry.kind === 'unmerged') { conflicts.push(entry); continue }
     if (entry.kind === 'untracked') { changes.push(entry); continue }
-    if (entry.x !== '.') staged.push(entry)
-    if (entry.y !== '.') changes.push(entry)
+    if (entry.x !== '.') staged.push({ ...entry, status: entry.x })
+    if (entry.y !== '.') changes.push({ ...entry, status: entry.y, origPath: entry.y === 'R' ? entry.origPath : null })
   }
   const byPath = (a: GitEntry, b: GitEntry) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0
   staged.sort(byPath); changes.sort(byPath); conflicts.sort(byPath)
@@ -192,20 +196,24 @@ export async function readGitStatus(workspace: string, run: GitRun): Promise<Git
   if (found.exitCode !== 0) throw new GitReadError(`git rev-parse 失败：${found.stderr.trim() || found.exitCode}`)
   const toplevel = path.resolve(found.stdout.trim())
   const prefix = path.relative(toplevel, root).replaceAll('\\', '/')
-  const [statusResult, countsResult, remotesResult] = await Promise.all([
+  const [statusResult, countsResult, stagedCountsResult, remotesResult] = await Promise.all([
     run(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'], { cwd: toplevel }),
-    run(['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff'], { cwd: toplevel }),
+    run(['diff', '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv'], { cwd: toplevel }),
+    run(['diff', '--cached', '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv'], { cwd: toplevel }),
     run(['remote'], { cwd: toplevel }),
   ])
   if (statusResult.exitCode !== 0) throw new GitReadError(`git status 失败：${statusResult.stderr.trim() || statusResult.exitCode}`)
   const { branch, entries } = parsePorcelainV2(statusResult.stdout)
   const counts = countsResult.exitCode === 0 ? parseNumstat(countsResult.stdout) : new Map<string, { added: number; removed: number } | null>()
-  for (const entry of entries) {
-    const counted = counts.get(entry.path)
-    if (counted) { entry.added = counted.added; entry.removed = counted.removed }
-    else if (counted === null) entry.binary = true
-  }
   const grouped = groupEntries(entries)
+  const stagedCounts = stagedCountsResult.exitCode === 0 ? parseNumstat(stagedCountsResult.stdout) : new Map()
+  for (const [list, statistics] of [[grouped.staged, stagedCounts], [grouped.changes, counts]] as const) {
+    for (const entry of list) {
+      const counted = statistics.get(entry.path)
+      if (counted) { entry.added = counted.added; entry.removed = counted.removed }
+      else if (counted === null) entry.binary = true
+    }
+  }
   return {
     isRepo: true, root, toplevel, prefix,
     branch, remotes: remotesResult.exitCode === 0 ? remotesResult.stdout.split('\n').map(line => line.trim()).filter(Boolean) : [],

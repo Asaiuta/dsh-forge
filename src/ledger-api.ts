@@ -32,6 +32,7 @@ import { snapshot, snapshotDiff } from './history.ts'
 import { applicabilityOf, listRecords, readRevision } from './verification.ts'
 import { getProject, listProjects, projectBatchMembership } from './projects.ts'
 import { readNode } from './history.ts'
+import { addLineStats, emptyLineStats, nodeLineStats, type LineStats } from './line-stats.ts'
 
 /** Requests are bounded here as well as in the route, so a caller cannot page forever. */
 const MAX_BATCHES = 200
@@ -72,6 +73,7 @@ export interface LedgerBatchRow {
   attribution?: LedgerBatch['attribution']
   membership?: 'direct' | 'linked'
   files: LedgerFileRow[]
+  lineChanges?: LineStats
   check?: LedgerCheckRow
 }
 
@@ -96,6 +98,8 @@ export interface LedgerListView {
   returned: number
   nextCursor?: string
   verification: { revision: number; records: number; updatedAt?: string }
+  summary: { changes: number; files: number; lastActivity: number; lineChanges: LineStats }
+  actors: string[]
 }
 
 export interface LedgerBatchView {
@@ -189,6 +193,13 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
     && (!filters.kind || batch.kind === filters.kind)
     && (!filters.pathContains || batch.nodes.some(node => node.file.toLowerCase().includes(filters.pathContains)))
     && (!filters.keyword || [batch.reason, batch.actor, batch.kind, ...batch.nodes.map(node => node.file)].join('\n').toLowerCase().includes(filters.keyword))).reverse()
+  const lineChanges = emptyLineStats(), files = new Set<string>(), deltas = new Map<number, LineStats>()
+  let changes = 0
+  for (const batch of matchingSnapshot) {
+    const delta = emptyLineStats()
+    for (const node of batch.nodes) { changes++; files.add(node.file); addLineStats(delta, nodeLineStats(store, node)) }
+    addLineStats(lineChanges, delta); deltas.set(batch.id, delta)
+  }
   const matches = matchingSnapshot.filter(batch => batch.id < before)
   const batches = matches.slice(0, count)
   let nextCursor: string | undefined
@@ -198,7 +209,10 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
     cursors.set(nextCursor, { workspace: store.root, filter, anchor, before: batches.at(-1)!.id, fingerprint, expires: now + CURSOR_TTL })
   }
   const checks = checksByBatch(store, batches.map(batch => batch.id))
-  return { workspace: store.root, batches: batches.map(batch => ({ ...toRow(batch, checks.get(batch.id)), ...(project ? { membership: projectBatchMembership(project, batch, input.taskId) } : {}) })), total: matchingSnapshot.length, returned: batches.length, verification: readRevision(store), ...(nextCursor ? { nextCursor } : {}) }
+  return { workspace: store.root, batches: batches.map(batch => ({ ...toRow(batch, checks.get(batch.id)), lineChanges: deltas.get(batch.id), ...(project ? { membership: projectBatchMembership(project, batch, input.taskId) } : {}) })), total: matchingSnapshot.length, returned: batches.length,
+    summary: { changes, files: files.size, lastActivity: matchingSnapshot.reduce((ts, batch) => Math.max(ts, batch.ts), 0), lineChanges },
+    actors: [...new Set(all.filter(batch => batch.id <= anchor && matchesScope(batch)).map(batch => batch.actor))].sort(),
+    verification: readRevision(store), ...(nextCursor ? { nextCursor } : {}) }
 }
 
 /**

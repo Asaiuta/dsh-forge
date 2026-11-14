@@ -45,10 +45,12 @@ await test('transfer source and anchor require exact qualified names, not suffix
   for (const args of [{ sourceSymbol: 'ethod', after: 0 }, { sourceSymbol: 'Outer.method', afterSymbol: 'nchor' }]) assert.ok((await call({ action: 'copy_code', path: 'source.js', destination: 'dest.js', ...args })).error)
   assert.deepEqual(get('dest.js'), before)
 })
-await test('symbol edit uses shared commit/audit/verify and preserves exact BOM CRLF', async () => {
+await test('symbol edit uses shared commit and audit and preserves exact BOM CRLF', async () => {
   put('inline.js', '\uFEFFclass C { run() { return 1; } other() {} }\r\n')
-  const result = await change({ path: 'inline.js', sourceSymbol: 'C.run', edit: 'replace', content: 'run() { return 2; }', verify: ['syntax'] })
-  assert.ok(result.batch, JSON.stringify(result)); assert.ok(result.audit); assert.equal(result.verification.status, 'passed'); assert.equal(result.verification.persisted, true)
+  const result = await change({ path: 'inline.js', sourceSymbol: 'C.run', edit: 'replace', content: 'run() { return 2; }' })
+  assert.ok(result.batch, JSON.stringify(result)); assert.ok(result.audit)
+  // A clean symbol edit archives nothing: history is for damage, not proof of health.
+  assert.equal(result.archived, undefined)
   assert.equal(get('inline.js').toString(), '\uFEFFclass C { run() { return 2; } other() {} }\r\n')
 })
 await test('symbol protections reject invalid syntax, shared declaration, list delete and mixed intents', async () => {
@@ -71,20 +73,20 @@ await test('history pathContains filters and rejects legacy path; rollback integ
   for (const args of [{ batch: 'last' }, { batch: '1' }, { latest: 'true' }, { batch: 1, latest: true }, { latest: false }, { batch: 1, dryRun: 'false' }]) assert.ok((await r.execute({ reason: 'test', ...args }, exec)).error, JSON.stringify(args))
   assert.equal((await r.execute({ latest: true, reason: 'test' }, exec)).status, 'plan')
 })
-await test('independent verify persists batch and file checks without code writes or ledger batches', async () => {
-  const verify = { execute: async ({ checks, ...args }, exec) => { const r = await edit.execute({ action: 'verify', ...args, ...(checks ? { verify: checks } : {}) }, exec); return r.check ?? r } }
-  const before = get('inline.js'), batches = readLedgerTail(storeFor(root)).length
-  const batch = (await createHistoryTool().execute({ pathContains: 'inline' }, exec)).items[0].batch
-  const result = await verify.execute({ batch, checks: ['syntax'] }, exec); assert.equal(result.status, 'passed'); assert.equal(result.verification.persisted, true)
-  const defaultPath = await verify.execute({ path: 'inline.js' }, exec)
-  assert.equal(defaultPath.status, 'passed'); assert.deepEqual(defaultPath.checks.map(c=>c.kind), ['syntax'])
-  const defaultBatch = await verify.execute({ batch }, exec)
-  assert.deepEqual(defaultBatch.checks, ['bridge', 'syntax'])
-  const byPath = await verify.execute({ path: 'inline.js', checks: ['syntax', 'bridge', 'ipc'] }, exec); assert.notEqual(byPath.status, 'passed'); assert.equal(byPath.verification.persisted, true)
-  assert.ok(byPath.checks.filter(c=>c.kind!=='syntax').every(c=>c.status==='not_run' && c.reason.includes('no_baseline')))
-  assert.ok(listRecords(storeFor(root), { limit: 20 }).records.some(r => r.batchIds.length === 0))
-  assert.deepEqual(get('inline.js'), before); assert.equal(readLedgerTail(storeFor(root)).length, batches)
-  for (const args of [{ batch: String(batch) }, { batch, path: 'inline.js' }, { path: '../outside.js' }, { path: 'inline.js', checks: ['tests'] }, {}]) assert.ok((await verify.execute(args, exec)).error)
+await test('a broken batch archives itself with no parameter; a clean batch stays out of history', async () => {
+  put('arch.js', 'const a = 1\n')
+  const clean = await change({ path: 'arch.js', find: 'const a = 1', replaceWith: 'const a = 2' })
+  assert.ok(clean.batch, JSON.stringify(clean))
+  assert.equal(clean.archived, undefined, 'a clean edit must not spend a history record')
+
+  const broken = await change({ path: 'arch.js', find: 'const a = 2', replaceWith: 'const a = {{{' })
+  assert.ok(broken.batch, JSON.stringify(broken))
+  assert.ok(broken.syntaxWarning, 'the write path already parsed the file, so the failure is known for free')
+  assert.equal(broken.archived.persisted, true, 'a broken write archives itself, with no verify argument')
+  const record = listRecords(storeFor(root), { limit: 20 }).records.find(r => r.id === broken.archived.id)
+  assert.ok(record, 'the archived id reads back from the store')
+  assert.deepEqual(record.batchIds, [broken.batch])
+  assert.deepEqual(record.checks.map(c => [c.kind, c.status]), [['syntax', 'failed']])
 })
 await test('canonical transfers preserve comments by default and omit them explicitly', async () => {
   put('transfer.js', '/** selected */\r\nfunction selected() {}\r\n'); put('full.js', '\uFEFF// destination\r\n'); put('bare.js', '')
@@ -102,12 +104,13 @@ await test('literal edits, tickets and symbol insertion/deletion use shared edit
 })
 await test('factory schemas and actual outputs validate in the host SDK', async () => {
   const runtime = Object.create(ToolRuntime.prototype); runtime.canonicalResults = new WeakMap(); runtime.concludingExecutions = new WeakSet()
-  for (const [tool, args] of [[file, { action: 'create', path: 'sdk.txt', content: 'sdk', reason: 'SDK test' }], [edit, { path: 'sdk.txt', find: 'sdk', replaceWith: 'valid', reason: 'SDK test' }], [createHistoryTool(), { pathContains: 'sdk' }], [createRollbackTool(pool), { latest: true, reason: 'SDK plan' }], [edit, { action: 'verify', path: 'comments.js', verify: ['syntax'] }]]) {
+  for (const [tool, args] of [[file, { action: 'create', path: 'sdk.txt', content: 'sdk', reason: 'SDK test' }], [edit, { path: 'sdk.txt', find: 'sdk', replaceWith: 'valid', reason: 'SDK test' }], [createHistoryTool(), { pathContains: 'sdk' }], [createRollbackTool(pool), { latest: true, reason: 'SDK plan' }]]) {
     const result = await tool.execute(args, exec); assert.ok(!result.error, JSON.stringify(result)); runtime.createSuccessResult(exec, defineTool(tool), result)
   }
 })
-await test('verify rejects nonexistent batch instead of implying existing scope', async () => {
-  const result = await edit.execute({ action: 'verify', batch: 999999, verify: ['syntax'] }, exec); assert.ok(result.error, JSON.stringify(result))
+await test('verify no longer exists as a tool surface; the archive is automatic', async () => {
+  assert.ok(!('verify' in edit.parameters), 'the verify parameter is gone')
+  assert.ok(!('batch' in edit.parameters), 'the batch parameter went with it')
 })
 await test('inline destination symbol anchors refuse scope-changing whole-line insertion without writes', async () => {
   put('anchor-source.js', 'function inserted() {}\n')

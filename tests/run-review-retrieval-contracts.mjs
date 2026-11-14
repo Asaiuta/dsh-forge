@@ -26,7 +26,7 @@ try {
     assert.deepEqual(hits.map(hit => [hit.line, hit.text]), [[1, 'needle other'], [2, 'UPPER']])
   })
   await test('live single and multi hits obey the requested directory scope', async () => {
-    for (const args of [{ pattern: 'needle', context: 1 }, { patterns: ['needle', 'other'] }]) {
+    for (const args of [{ pattern: 'needle', beforeContext: 1, afterContext: 1 }, { patterns: ['needle', 'other'] }]) {
       clearOverlay()
       markWritten(path.join(root, 'outside.ts'), 'needle\n')
       markWritten(path.join(root, 'src/live.ts'), 'needle\n')
@@ -44,7 +44,7 @@ try {
     assert.equal(out.items[0].text, 'needle new')
   })
   await test('single and multi pagination retain overflow with no duplicate live hits', async () => {
-    for (const args of [{ pattern: 'needle', context: 1 }, { patterns: ['needle', 'other'] }]) {
+    for (const args of [{ pattern: 'needle', beforeContext: 1, afterContext: 1 }, { patterns: ['needle', 'other'] }]) {
       clearOverlay()
       markWritten(path.join(root, 'src/live.ts'), 'needle live1\nneedle live2\n')
       const { pool } = harness([hit('src/index.ts', 1), hit('src/index.ts', 2), hit('src/index.ts', 3)])

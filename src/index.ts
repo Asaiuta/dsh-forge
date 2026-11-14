@@ -19,6 +19,8 @@
  */
 
 import { defineForgeTool } from './host.ts'
+import { createReadFileTool } from './tools-read-file.ts'
+import { createGlobTool } from './tools-glob.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { FinderPool } from './core.ts'
 import { createFindTool, createGrepTool } from './tools.ts'
@@ -119,6 +121,11 @@ export function* apply(ctx: Context, rawConfig?: unknown): Generator<unknown, vo
   if (augmentation !== undefined) yield () => augmentation.dispose()
   yield installTodoProjects(host as unknown as TodoProjectHost)
   const rows: ForgeRow[] = [
+    // Retrieval, not full: source reading is the most frequent call in a session,
+    // and another plugin's deny of the built-in `read` would otherwise leave a
+    // retrieval scope with no way to open a file at all.
+    { forge: 'ff_read', surface: 'retrieval', build: () => defineForgeTool(createReadFileTool(), guard, integration) },
+    { forge: 'ff_glob', surface: 'retrieval', build: () => defineForgeTool(createGlobTool(pool), guard, integration) },
     { forge: 'ff_find', surface: 'retrieval', build: () => defineForgeTool(createFindTool(pool), guard, integration) },
     { forge: 'ff_grep', surface: 'retrieval', build: () => defineForgeTool(createGrepTool(pool), guard, integration) },
     { forge: 'ff_symbols', surface: 'retrieval', build: () => defineForgeTool(createReadTool(workers), guard, integration) },

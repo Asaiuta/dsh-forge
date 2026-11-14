@@ -21,13 +21,13 @@ export interface BuiltinWritesHost {
   tools: Registry
   on?(event: string, listener: (...args: any[]) => unknown, options?: { global?: boolean; prepend?: boolean }): (() => void) | void
 }
-const replacements = { edit: 'ff_edit', write: 'ff_file' } as const
+const replacements = { edit: 'ff_edit', write: 'ff_file', read: 'ff_read', glob: 'ff_glob', grep: 'ff_grep' } as const
 type Name = keyof typeof replacements
 interface Mask { lift: () => void }
 interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string> }
 
 /** Diagnostics share masking readiness; never create an index or write files. */
-function providerReason(agent: Agent): string | undefined {
+function providerReason(agent: Agent, mutates: boolean): string | undefined {
   if (!agent.ctx) return 'agent services unavailable'
   const fs = agent.ctx.get('fs') as ForgeFileSystem | undefined
   if (!fs || !['resolve', 'processPath', 'processPathFromHostPath', 'stat'].every(key => typeof fs[key as keyof ForgeFileSystem] === 'function')) return 'shared-local filesystem unavailable'
@@ -39,7 +39,9 @@ function providerReason(agent: Agent): string | undefined {
     if (!policy || !fs.checkedTarget || !fs.withLock) return 'sandbox mutation fence unavailable'
     // Forge honors the standing policy but does not yet request per-call grants.
     // Keep the host entry in confined sessions, so its approval path remains reachable.
-    if (policy.resolve({ session: agent.session }).mode !== 'danger-full-access') return 'built-in sandbox escalation retained'
+    // Only a mutating replacement can need a grant: reading is never approved,
+    // so the duplicate read schema is dead weight in every session mode.
+    if (mutates && policy.resolve({ session: agent.session }).mode !== 'danger-full-access') return 'built-in sandbox escalation retained'
   }
   return undefined
 }
@@ -48,22 +50,33 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: ForgeConfi
   const entries = new Map<Agent, Entry>()
   const listeners: Array<() => void> = []
   let stopped = false, reconciling = false
-  const enabled = config.hideBuiltinWrites && config.surface === 'full'
+  // Retrieval masks too: read, glob and grep are mounted on both surfaces, so a
+  // retrieval scope that left their built-ins visible paid for two schemas and
+  // answered every question twice.
+  const maskedNames = (surface: string): Name[] => surface === 'full'
+    ? Object.keys(replacements) as Name[]
+    : (Object.keys(replacements) as Name[]).filter((name) => name === 'read' || name === 'glob' || name === 'grep')
+  const enabled = config.hideBuiltinTools
   const release = (entry: Entry, name: Name) => {
     const mask = entry.masks.get(name)
     if (mask) { mask.lift(); entry.masks.delete(name) }
   }
   const reconcile = (agent: Agent) => {
-    if (!enabled || stopped || reconciling || !agent?.ctx) return
+    // A partial agent object (no service lookup) is "not ready", never a throw:
+    // this runs inside a host lifecycle listener, where an exception is a crash.
+    if (!enabled || stopped || reconciling || typeof agent?.ctx?.get !== 'function') return
     reconciling = true
     const entry = entries.get(agent) ?? { masks: new Map<Name, Mask>(), reasons: new Map<Name, string>() }
     entries.set(agent, entry)
     try {
       const scoped = agent.ctx.get('tools') as Registry | undefined
-      let common: string | undefined
-      try { common = providerReason(agent) } catch { common = 'filesystem readiness unavailable' }
+      const mutates: Record<Name, boolean> = { edit: true, write: true, read: false, glob: false, grep: false }
+      const common = new Map<Name, string | undefined>()
       for (const name of Object.keys(replacements) as Name[]) {
-        let reason = common
+        try { common.set(name, providerReason(agent, mutates[name])) } catch { common.set(name, 'filesystem readiness unavailable') }
+      }
+      for (const name of maskedNames(config.surface)) {
+        let reason = common.get(name)
         try {
           const view = host.tools.view?.(agent)
           const replacement = replacements[name]
@@ -115,13 +128,12 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: ForgeConfi
   }
   return {
     status(agent?: Agent): string {
-      if (!config.hideBuiltinWrites) return '内置写工具隐藏：关闭'
-      if (config.surface !== 'full') return '内置写工具隐藏：仅 full 工具面启用'
-      if (!host.on) return '内置写工具隐藏：宿主缺少生命周期事件，保留内置工具'
+      if (!config.hideBuiltinTools) return '内置工具隐藏：关闭'
+      if (!host.on) return '内置工具隐藏：宿主缺少生命周期事件，保留内置工具'
       if (agent) reconcile(agent)
       const entry = agent && entries.get(agent)
-      if (!entry) return '内置写工具隐藏：等待代理作用域'
-      return `内置写工具隐藏：${(Object.keys(replacements) as Name[]).map(name => `${name}: ${entry.reasons.get(name) ?? 'retained'}`).join('；')}`
+      if (!entry) return '内置工具隐藏：等待代理作用域'
+      return `内置工具隐藏（${config.surface}）：${maskedNames(config.surface).map(name => `${name}: ${entry.reasons.get(name) ?? 'retained'}`).join('；')}`
     },
     dispose() {
       stopped = true

@@ -17,7 +17,9 @@ test('guidance covers independent verification and project governance', () => {
   assert.equal(FORGE_TOOLS.project, 'ff_project')
   const text = forgeGuidance(Object.keys(FORGE_TOOLS))
   for (const name of Object.values(FORGE_TOOLS)) assert.ok(text.includes(name), name)
-  assert.ok(!/\b(?:fffind|ffgrep|ff_read|fftrace|ffedit|ffhistory|ffrollback)\b/.test(text))
+  // `ff_read` is live again (source reading, not the retired outline/definitions
+  // half — that is ff_symbols); `ff_read_many` is what stays retired.
+  assert.ok(!/\b(?:fffind|ffgrep|ff_read_many|fftrace|ffedit|ffhistory|ffrollback)\b/.test(text))
 })
 test('removed duplicate symbol trace rejects before scanning', async () => {
   const out = await createTraceTool().execute({ target: 'symbol:Foo', capture: true })

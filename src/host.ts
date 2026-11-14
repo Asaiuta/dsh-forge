@@ -4,6 +4,7 @@ import { workdirOf, type ForgeExec } from './core.ts'
 import { cleanArgs, type ArgHygiene } from './param-hygiene.ts'
 import { freezePresentation, type ForgePresentation } from './presentation.ts'
 import type { ForgeFileSystem, ForgeFsEvents } from './execution.ts'
+import { compactionEvidence, type EvidenceValue } from './compaction-evidence.ts'
 
 /**
  * Marks a definition as forge's own. `defineForgeTool` stamps it, so code that
@@ -57,6 +58,7 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
   // lifetime, including parent calls whose SDK skips presentationMeta. No UI
   // source bytes or correlation tokens enter the canonical tool value/schema.
   const presentations = new WeakMap<object, Map<string, ForgePresentation>>()
+  const evidence = new WeakMap<object, Map<string, Record<string, EvidenceValue>>>()
   const coordinate = (value: Record<string, unknown>) => JSON.stringify([value.workspace ?? null, value.newBatch ?? value.batch])
   const definition = compile({
     name: factory.name,
@@ -74,14 +76,25 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
         throw new Error(value.error)
       }
       assertJson(value)
+      const resultEvidence = compactionEvidence(factory.name, args, value,
+        typeof (value as Record<string, unknown>)?.workspace === 'string' ? (value as Record<string, string>).workspace
+          : factory.name === 'ff_project' && typeof args.workspace === 'string' ? args.workspace : workdirOf(guarded))
       let presentation
       try { presentation = await freezePresentation(factory.name, args, value as Record<string, unknown>, guarded ?? {}, integration?.fs, integration?.events) }
       catch { /* committed operations must remain visible as success */ }
-      if (presentation) {
+      if (presentation || resultEvidence) {
         const result = { ...(value as Record<string, Json>), workspace: (value as Record<string, Json>).workspace ?? workdirOf(guarded) }
-        const entries = presentations.get(input) ?? new Map<string, ForgePresentation>()
-        entries.set(coordinate(result), presentation)
-        presentations.set(input, entries)
+        if (resultEvidence) {
+          result.workspace = resultEvidence.workspace as string
+          const entries = evidence.get(input) ?? new Map<string, Record<string, EvidenceValue>>()
+          entries.set(JSON.stringify(result), resultEvidence)
+          evidence.set(input, entries)
+        }
+        if (presentation) {
+          const entries = presentations.get(input) ?? new Map<string, ForgePresentation>()
+          entries.set(coordinate(result), presentation)
+          presentations.set(input, entries)
+        }
         return result
       }
       return value
@@ -90,8 +103,12 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
   // Stamped so code that meets a definition by name can tell forge's own apart
   // from a host built-in (see FORGE_DEFINITION_TAG).
   ;(definition as unknown as Record<string, unknown>)[FORGE_DEFINITION_TAG] = factory.name
-  definition.output.presentationMeta = (args, value) => typeof args === 'object' && args !== null && typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? presentations.get(args)?.get(coordinate(value)) as unknown as Json ?? null : null
+  definition.output.presentationMeta = (args, value) => {
+    if (typeof args !== 'object' || args === null || typeof value !== 'object' || value === null || Array.isArray(value)) return null
+    const presentation = presentations.get(args)?.get(coordinate(value))
+    const forgeEvidence = evidence.get(args)?.get(JSON.stringify(value))
+    return presentation || forgeEvidence ? { ...presentation, ...(forgeEvidence ? { forgeEvidence } : {}) } as unknown as Json : null
+  }
   definition.presentResult = (_args, result) => {
     const meta = result.meta
     if (result.isError || !meta || typeof meta !== 'object' || Array.isArray(meta) || !Array.isArray(meta.diffs) || meta.diffs.length === 0) return

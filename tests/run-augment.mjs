@@ -32,6 +32,8 @@ const NATIVE = {
   grep: { name: 'grep', description: 'Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to 250 matches.', output: { schema: { type: 'object', properties: { matches: { type: 'array' } } } } },
   read: { name: 'read', description: 'Read a UTF-8 text file and return line-numbered content.', output: { schema: { type: 'object', properties: { path: {}, offset: {}, lines: {}, totalLines: {} } } } },
 }
+// Structural fixtures must implement the same rendering seam as a real definition.
+for (const definition of Object.values(NATIVE)) definition.output.render = (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
 
 /** A file provider with the built-in decode rules (strict UTF-8, NUL sniff). */
 function localFs(base) {
@@ -152,6 +154,17 @@ async function main() {
     assert.ok(stats.served.glob >= 10, JSON.stringify(stats))
     assert.ok(stats.declined.glob['native-search-unavailable'] >= 2 && stats.declined.glob['invalid-arguments'] === 1, JSON.stringify(stats.declined.glob))
     ok('glob declines exactly where the built-in has something else to say')
+
+    for (const render of [undefined, () => [], () => { throw new Error('render failed') }]) {
+      const unrenderable = world({ workdir: ws, tools: { get: () => ({ ...NATIVE.glob, output: { ...NATIVE.glob.output, render } }) } })
+      const fallback = { isError: false, value: { root: '.', paths: [] }, content: [], additionalContexts: [{ kind: 'notice' }] }
+      const result = await unrenderable.call('glob', { pattern: '*.txt' }, { next: async () => fallback })
+      assert.equal(result.nextCalls, 1)
+      assert.equal(result.result, fallback, 'fallback results retain identity and contexts')
+      assert.equal(unrenderable.augmentation.stats().served.glob, 0, 'failed rendering is not a served search')
+    }
+    assert.ok((await call('glob', { pattern: '*.txt' })).result.content[0].text.includes('Alpha'))
+    ok('authored results carry rendered content; unavailable renderers defer exactly once')
 
     const previousSearch = process.env.DSH_FORGE_SEARCH_NATIVE
     process.env.DSH_FORGE_SEARCH_NATIVE = '0'

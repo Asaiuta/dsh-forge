@@ -39,15 +39,14 @@ const run = async (tool, args) => {
 const edit = define(createEditTool(pool))
 const files = define(createFileTool())
 const symbols = define(createReadTool())
-const verify = edit
 const trace = define(createTraceTool())
 const rollback = define(createRollbackTool(pool))
 
-/** 上游 strict 化后，模型对 ff_edit 的实际形状：16 个字段一个不少。 */
+/** 上游 strict 化后，模型对 ff_edit 的实际形状：字段一个不少。 */
 const paddedEdit = args => ({
   choice: '', content: '', edit: 'replace', find: '', includeLeadingComment: true,
   path: '', projectId: '', reason: '', replaceWith: '', revertOnSyntaxError: true,
-  snapshotId: '', sourceSymbol: '', steps: [], taskId: '', ticket: '', verify: [],
+  snapshotId: '', sourceSymbol: '', steps: [], taskId: '', ticket: '',
   match: 'block', replaceAll: false,
   ...args,
 })
@@ -70,7 +69,7 @@ async function main() {
   const padded = await run(edit, paddedEdit({ path: 'a.txt', find: 'foo', replaceWith: 'bar', reason: 'rename foo' }), exec)
   assert.ok(padded.batch, `padded ff_edit should commit: ${JSON.stringify(padded).slice(0, 160)}`)
   assert.equal(fs.readFileSync(file('a.txt'), 'utf8'), 'one\nbar\nthree\n')
-  ok('ff_edit 接收全字段补齐的形状并落盘（choice/content/steps/verify 空值归一）')
+  ok('ff_edit 接收全字段补齐的形状并落盘（choice/content/steps 空值归一）')
 
   // H1：空 choice 不再冒充 ticket 回复。
   const choiceEmpty = await run(edit, paddedEdit({ path: 'a.txt', find: 'bar', replaceWith: 'baz', reason: 'rename bar', choice: '' }), exec)
@@ -79,7 +78,7 @@ async function main() {
 
   // H1 + H3：steps 有真实内容、find/replaceWith 是空串 → 走 steps，空串不当作 shorthand。
   const stepsOnly = await run(edit, paddedEdit({
-    path: 'a.txt', reason: 'insert line', steps: [{ op: 'insert', after: 0, text: 'zero' }],
+    path: 'a.txt', reason: 'insert line', steps: [{ after: 0, text: 'zero' }],
   }), exec)
   assert.ok(stepsOnly.batch, `steps path should win over empty find: ${JSON.stringify(stepsOnly).slice(0, 160)}`)
   assert.equal(fs.readFileSync(file('a.txt'), 'utf8'), 'zero\none\nbaz\nthree\n')
@@ -158,11 +157,6 @@ async function main() {
   const misspelled = await run(symbols, { view: 'outline', path: 'sym.js', symbl: 'alpha' }, exec)
   assert.match(String(misspelled.error), /not used by view=outline/, `unknown key must still refuse: ${JSON.stringify(misspelled)}`)
   ok('ff_symbols 仍拒绝视图里不存在的参数名')
-
-  // ff_edit action=verify：batch 补成 0、checks 补成 []，只给了 path → 必须按 path 走。
-  const verified = await run(verify, { action: 'verify', batch: 0, path: 'sym.js', verify: [] }, exec)
-  assert.ok(!verified.error, `path-only verify must not trip the exclusive check: ${JSON.stringify(verified).slice(0, 160)}`)
-  ok('ff_edit action=verify 的 batch:0 / checks:[] 视为未提供，path 单独成立')
 
   // ff_trace：空串的 path 类字段与可分页字段要被归一；枚举字段的空串止步于
   // SDK 的参数校验（defineTool 先校验后调 execute），forge 不会把它吞掉。

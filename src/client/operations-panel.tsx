@@ -1,0 +1,82 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { jsonRequest } from './project-http'
+import { InfoTip } from './info-tip'
+
+interface Operation { id: string; tool: string; state: string; actor: string; startedAt: number; finishedAt?: number; batches: number[]; note?: string; active: boolean; cancellable: boolean; cancelRequestedAt?: number }
+interface Page { items: Operation[]; total: number; snapshot: string; nextCursor?: string }
+interface Detail { operation: Operation; digest: string; receipt: { snapshot: string; text: string; offset: number; total: number; complete: boolean; nextOffset?: number } }
+const states: Record<string, string> = { running: '进行中', completed: '已完成', committed: '已提交', rejected: '已拒绝', unknown: '待核对' }
+const names: Record<string, string> = { ff_project: '项目', ff_edit: '编辑', ff_file: '文件', ff_rollback: '回退' }
+export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { workspace: string; projectId?: string; initialId?: string; onBatch(batch: number): void }) {
+  const [page, setPage] = useState<Page | null>(null), [detail, setDetail] = useState<Detail | null>(null), [query, setQuery] = useState(initialId ?? '')
+  const [listBusy, setListBusy] = useState(false), [detailBusy, setDetailBusy] = useState(false), [cancelBusy, setCancelBusy] = useState(false)
+  const [error, setError] = useState(''), [confirmCancel, setConfirmCancel] = useState(false)
+  const busy = listBusy || detailBusy || cancelBusy
+  const epoch = useRef(0), selected = useRef(''), listRequest = useRef(0), detailRequest = useRef(0)
+  const params = (extra: Record<string, string> = {}) => new URLSearchParams({ workspace, ...(projectId ? { projectId } : {}), ...extra }).toString()
+  async function list(more = false) {
+    const generation = epoch.current, request = ++listRequest.current; setListBusy(true); setError('')
+    try {
+      const value = await jsonRequest<Page>('/forge-operations', params(more && page?.nextCursor ? { cursor: page.nextCursor } : {}))
+      if (generation === epoch.current && request === listRequest.current) setPage(prior => more && prior ? { ...value, items: [...prior.items, ...value.items] } : value)
+    } catch (cause) { if (generation === epoch.current && request === listRequest.current) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally { if (generation === epoch.current && request === listRequest.current) setListBusy(false) }
+  }
+  async function inspect(id: string, more = false) {
+    const generation = epoch.current, request = ++detailRequest.current; selected.current = id; setDetailBusy(true); setError(''); setConfirmCancel(false)
+    if (detail?.operation.id !== id) setDetail(null)
+    try {
+      const value = await jsonRequest<Detail>('/forge-operations', params({ operationId: id, ...(more && detail?.receipt.nextOffset ? { offset: String(detail.receipt.nextOffset), snapshot: detail.receipt.snapshot } : {}) }))
+      if (generation !== epoch.current || selected.current !== id || request !== detailRequest.current) return
+      setDetail(prior => more && prior?.operation.id === id && prior.receipt.snapshot === value.receipt.snapshot ? { ...value, receipt: { ...value.receipt, offset: 0, text: prior.receipt.text + value.receipt.text } } : value)
+      setPage(prior => prior ? { ...prior, items: prior.items.map(item => item.id === id ? value.operation : item) } : prior)
+      if (detail?.operation.active && !value.operation.active) void list()
+    } catch (cause) { if (generation === epoch.current && request === detailRequest.current && selected.current === id) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally { if (generation === epoch.current && request === detailRequest.current) setDetailBusy(false) }
+  }
+  useEffect(() => {
+    epoch.current++; selected.current = ''; setDetail(null); setPage(null); setQuery(initialId ?? ''); setConfirmCancel(false); setDetailBusy(false); setCancelBusy(false)
+    void list(); if (initialId) void inspect(initialId)
+    return () => { epoch.current++ }
+  }, [workspace, projectId, initialId])
+  useEffect(() => {
+    if (!detail?.operation.active) return
+    const timer = setInterval(() => { if (!busy && !confirmCancel) void inspect(detail.operation.id) }, 2000)
+    return () => clearInterval(timer)
+  }, [detail?.operation.id, detail?.operation.active, busy, confirmCancel])
+  async function cancel() {
+    if (!detail) return
+    const generation = epoch.current; setCancelBusy(true); setError('')
+    try {
+      await jsonRequest('/forge-operations', '', { action: 'cancel', workspace, operationId: detail.operation.id })
+      if (generation === epoch.current) { setConfirmCancel(false); await inspect(detail.operation.id) }
+    } catch (cause) { if (generation === epoch.current) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally { if (generation === epoch.current) setCancelBusy(false) }
+  }
+  return <section className="dfg-operations" aria-label="操作记录" aria-busy={busy}>
+    <form className="dfg-operation-search" onSubmit={e => { e.preventDefault(); if (query.trim()) void inspect(query.trim()) }}>
+      <label>操作 ID<Input value={query} onChange={e => setQuery(e.target.value)} maxLength={80} /></label>
+      <Button type="submit" disabled={busy || !query.trim()}>查询</Button><Button type="button" disabled={busy} onClick={() => void list()}>刷新记录</Button>
+      <InfoTip label="操作记录范围">记录带 operationId 的请求。普通施工批次在“变更”中查看。</InfoTip>
+    </form>
+    {error ? <p role="alert" className="dfg-error">{error}</p> : null}
+    {!detail ? <><div className="dfg-operation-list">{page?.items.map(operation => <button type="button" key={operation.id} className="dfg-operation-row" disabled={busy} onClick={() => { setQuery(operation.id); void inspect(operation.id) }}>
+      <span className="dfg-operation-name"><strong>{names[operation.tool] ?? operation.tool}</strong><span className={`dfg-op-state dfg-op-${operation.state}`}>{states[operation.state] ?? operation.state}</span></span>
+      <span className="dfg-operation-id">{operation.id}</span><time>{new Date(operation.startedAt).toLocaleString()}</time>
+    </button>)}</div>
+    {page?.items.length === 0 ? <p className="dfg-empty">暂无操作记录</p> : null}
+    {page?.nextCursor ? <Button disabled={busy} onClick={() => void list(true)}>加载更多记录</Button> : null}</> : null}
+    {detail ? <section className="dfg-operation-detail" aria-label={`操作详情 ${detail.operation.id}`}>
+      <div className="dfg-section-bar"><h4>{names[detail.operation.tool] ?? detail.operation.tool}</h4><span className={`dfg-op-state dfg-op-${detail.operation.state}`}>{states[detail.operation.state] ?? detail.operation.state}</span>
+        <Button size="sm" disabled={busy} onClick={() => { selected.current = ''; setDetail(null); setConfirmCancel(false) }}>返回操作记录</Button></div>
+      <dl className="dfg-record-fields"><dt>操作 ID</dt><dd>{detail.operation.id}</dd><dt>发起者</dt><dd>{detail.operation.actor === 'forge-projects-http' ? '管理界面' : detail.operation.actor}</dd><dt>开始</dt><dd>{new Date(detail.operation.startedAt).toLocaleString()}</dd>
+        {detail.operation.finishedAt ? <><dt>结束</dt><dd>{new Date(detail.operation.finishedAt).toLocaleString()}</dd></> : null}</dl>
+      {detail.operation.state === 'unknown' ? <p role="status" className="dfg-consequence">结果未确认。先核对文件与批次，不要换操作 ID 重复提交。</p> : null}
+      {detail.operation.note && detail.operation.state !== 'unknown' ? <p className="dfg-error dfg-break">{detail.operation.note}</p> : null}
+      {detail.operation.batches.length ? <div className="dfg-actions">{detail.operation.batches.map(batch => <Button key={batch} onClick={() => onBatch(batch)}>查看批次 #{batch}</Button>)}</div> : null}
+      {detail.operation.cancelRequestedAt ? <p role="status">已请求取消 · 以最终状态为准</p> : detail.operation.cancellable ? confirmCancel ? <div className="dfg-cancel-confirm"><p className="dfg-consequence">取消只停止后续执行，已提交的修改会保留。</p><div className="dfg-actions"><Button disabled={busy} onClick={() => void cancel()}>确认请求取消</Button><Button disabled={busy} onClick={() => setConfirmCancel(false)}>继续等待</Button></div></div> : <Button disabled={busy} onClick={() => setConfirmCancel(true)}>请求取消</Button> : null}
+      <details><summary>回执{detail.receipt.complete ? '' : ' · 未载完'}</summary><pre className="dfg-diff dfg-wrap">{detail.receipt.text}</pre>{!detail.receipt.complete ? <Button disabled={busy} onClick={() => void inspect(detail.operation.id, true)}>载入后续回执</Button> : null}<Button disabled={busy} onClick={() => void inspect(detail.operation.id)}>重新读取回执</Button></details>
+    </section> : null}
+  </section>
+}

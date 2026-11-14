@@ -116,12 +116,12 @@ async function main() {
     // whose surrounding lines were silently dropped. It also pins the second
     // effect — the literal match is exact, so `getBlob` no longer rides along
     // as a fuzzy near-miss of `putBlob`.
-    const result = await grep.execute({ pattern: 'putBlob', context: 2 }, exec)
+    const result = await grep.execute({ pattern: 'putBlob', beforeContext: 2, afterContext: 2 }, exec)
     assert.ok(!result.error)
     const hit = result.items.find((i) => i.file === 'src/store.js')
     assert.ok(hit, 'definition must match')
     assert.equal(hit.line, truth.storePutBlob)
-    assert.equal(hit.context?.length, 4, `context=2 must attach 4 lines, got ${hit.context?.length}`)
+    assert.equal(hit.context?.length, 4, `2 before + 2 after must attach 4 lines, got ${hit.context?.length}`)
     assert.ok(!result.items.some((i) => i.file === 'src/store.js' && i.line === truth.storeGetBlob),
       'context request must not drag the fuzzy getBlob near-miss in')
     ok('ff_grep context: implies literal match and attaches neighbor lines')
@@ -262,11 +262,15 @@ async function main() {
     ok('ff_grep defaults a single pattern to fuzzy search')
   }
   {
+    // These two modes used to be refused so the built-in owned them. ff_grep now
+    // answers for that tool, so they have to work here.
     const plain = await grep.execute({ pattern: 'putBlob', mode: 'plain' }, exec)
-    assert.match(plain.error, /no mode/)
-    const regex = await grep.execute({ pattern: 'putBlob', mode: 'regex' }, exec)
-    assert.match(regex.error, /no mode/)
-    ok('ff_grep refuses plain and regex: those belong to the built-in grep')
+    assert.ok(!plain.error, `plain failed: ${plain.error}`)
+    assert.ok(plain.items.length > 0, 'a literal match must find the identifier')
+    const regex = await grep.execute({ pattern: 'put(Blob)', mode: 'regex' }, exec)
+    assert.ok(!regex.error, `regex failed: ${regex.error}`)
+    assert.ok(regex.items.length > 0, 'a regex with a group must match')
+    ok('ff_grep answers plain and regex, which the hidden built-in grep used to own')
   }
   {
     const result = await grep.execute({ patterns: ['putBlob', 'getBlob'] }, exec)
@@ -406,8 +410,8 @@ async function main() {
     const none = await multi.execute({}, exec)
     assert.match(none.error, /pattern is required/)
     const withMode = await multi.execute({ patterns: ['a', 'b'], mode: 'regex' }, exec)
-    assert.match(withMode.error, /no mode/)
-    ok('ff_grep: pattern/patterns are mutually exclusive and pattern-only params are refused')
+    assert.match(withMode.error, /drop mode/)
+    ok('ff_grep: pattern/patterns are mutually exclusive, and mode is refused beside patterns')
   }
 
   // --- /forge-status -------------------------------------------------------

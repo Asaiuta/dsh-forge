@@ -14,13 +14,13 @@ export const FORGE_GUIDANCE_ORDER = 130
 export const FORGE_GUIDANCE_SECTION = 'plugin:dsh-forge'
 
 export const FORGE_CAPABILITIES = [
-  'find', 'grep', 'read', 'edit', 'file', 'history', 'rollback', 'trace', 'project',
+  'source', 'glob', 'find', 'grep', 'read', 'edit', 'file', 'history', 'rollback', 'trace', 'project',
 ] as const
 export type ForgeCapability = (typeof FORGE_CAPABILITIES)[number]
 
 /** The forge tool serving each capability. */
 export const FORGE_TOOLS: Record<ForgeCapability, string> = {
-  find: 'ff_find', grep: 'ff_grep', read: 'ff_symbols', edit: 'ff_edit', file: 'ff_file',
+  source: 'ff_read', glob: 'ff_glob', find: 'ff_find', grep: 'ff_grep', read: 'ff_symbols', edit: 'ff_edit', file: 'ff_file',
   history: 'ff_history', rollback: 'ff_rollback', trace: 'ff_trace', project: 'ff_project',
 }
 export const FORGE_TOOL_NAMES = FORGE_CAPABILITIES.map((capability) => FORGE_TOOLS[capability])
@@ -40,7 +40,7 @@ export interface AugmentedSurface {
 }
 
 /** Render only available capabilities, with no references to hidden tools. */
-const RETRIEVAL_CAPABILITIES: readonly ForgeCapability[] = ['find', 'grep', 'read']
+const RETRIEVAL_CAPABILITIES: readonly ForgeCapability[] = ['source', 'glob', 'find', 'grep', 'read']
 
 export function forgeGuidance(visible: readonly ForgeCapability[] = RETRIEVAL_CAPABILITIES, augmented: AugmentedSurface = {}): string {
   const has = (cap: ForgeCapability): boolean => visible.includes(cap)
@@ -52,12 +52,18 @@ export function forgeGuidance(visible: readonly ForgeCapability[] = RETRIEVAL_CA
   const builtinGrep = augmented.builtinGrep !== false
   if (!visible.length && !augmented.symbolRead) return ''
   const n = FORGE_TOOLS
+  // Single-file source reading: forge's own reader when it is mounted, the
+  // augmented built-in when only that is. With neither, the built-in's own
+  // prompt section already covers it and no line is owed.
+  const reader = has('source') ? n.source : 'read'
   return [
     // Known definitions precede outline discovery. Full scopes expose a symbol
     // field directly; missing/hidden ff_file falls back to augmented read.
     ...(has('file') ? [
-      `- Symbol known → ${n.file} action=read, files=[{path:"src/service.ts",symbol:"Service.start"}]; no outline first. Also batches known files/ranges. Plain single-file reads → read.`,
+      `- Symbol known → ${n.file} action=read, files=[{path:"src/service.ts",symbol:"Service.start"}]; no outline first. Also batches known files/ranges. Plain single-file reads → ${reader}.`,
       ...(has('read') ? [`- Need names → ${n.read} view=outline; every definition of one name → view=definitions. Request further pages only when needed.`] : []),
+    ] : has('source') ? [
+      `- Symbol known → ${n.source} path=<file> symbol=<name>: that definition only, no outline first.${has('read') ? ` Need the names → ${n.read} view=outline.` : ''}`,
     ] : has('read') && augmented.symbolRead ? [
       `- Symbol known → read with file_path=<file>#<Symbol> (no offset/limit): that definition only, no outline first. Need the names → ${n.read} view=outline; every definition of one name → view=definitions. Request further outline pages only when needed.`,
     ] : has('read') ? [
@@ -66,7 +72,15 @@ export function forgeGuidance(visible: readonly ForgeCapability[] = RETRIEVAL_CA
       '- Read one definition → read with file_path=<file>#<Symbol> (no offset/limit): only that definition\'s lines come back, numbered like any read.',
     ] : []),
     // Only the routing is left: which tool for the question, not how to call it.
-    ...(has('find') ? [builtinGlob
+    // One call, one window: the reason ff_read exists is the round count, so
+    // the batch form belongs next to the single-file one.
+    ...(has('source') ? [
+      `- Read source → ${n.source} path=<file>; offset=<line> continues an incomplete page. Several files in one call → files=[{path}].`,
+    ] : []),
+    ...(has('glob') ? [
+      `- List files → ${n.glob} pattern=["**/*.ts","!**/*.test.ts"]; outputMode=details adds size and modified.`,
+      ...(has('find') ? [`- Misspelled or fuzzy name → ${n.find}; it also reaches directories outside the workspace.`] : []),
+    ] : has('find') ? [builtinGlob
       ? `- Find files → built-in glob for path patterns; ${n.find} only for fuzzy names or typos.`
       : `- Find files → ${n.find}: fuzzy names and typos, any directory.`] : []),
     ...(has('grep') ? [builtinGrep

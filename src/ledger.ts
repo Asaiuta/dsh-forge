@@ -35,6 +35,7 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import { dataDir, withNativeWrite, type ForgeExec } from './core.ts'
+import { operationFor, type OperationIdentity } from './operation-context.ts'
 import { markWritten } from './overlay.ts'
 import { isSymbolicLink } from './fs-paths.ts'
 
@@ -175,6 +176,7 @@ export interface LedgerBatch {
   reverted?: number
   transaction?: string
   attribution?: BatchAttribution
+  operation?: OperationIdentity
   nodes: LedgerNode[]
 }
 
@@ -236,7 +238,8 @@ export function recordBatch(
     ledgerViews.delete(store.ledgerFile)
     view = ledgerView(store)
   }
-  const line = JSON.stringify({ t: 'b', id: (view.records.at(-1)?.id ?? 0) + 1, ts: Date.now(), ...batch }) + '\n'
+  const operation = operationFor(store.root)
+  const line = JSON.stringify({ t: 'b', id: (view.records.at(-1)?.id ?? 0) + 1, ts: Date.now(), ...batch, ...(operation ? { operation } : {}) }) + '\n'
   const full = JSON.parse(line) as LedgerBatch
   validateRecord(full, view.records.at(-1)?.id ?? 0, view.records.length + 1)
   if (isSymbolicLink(store.ledgerFile)) throw new Error('ledger append refuses a symbolic link target')
@@ -339,6 +342,7 @@ function validateRecord(rec: LedgerBatch, previousId: number, line: number): voi
       || typeof rec.attribution.projectId !== 'string' || !rec.attribution.projectId.trim()
       || rec.attribution.taskId !== undefined && (typeof rec.attribution.taskId !== 'string' || !rec.attribution.taskId.trim())
       || Object.keys(rec.attribution).some(key => !['projectId', 'taskId'].includes(key)))
+    || rec.operation !== undefined && (!rec.operation || typeof rec.operation.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(rec.operation.id) || typeof rec.operation.digest !== 'string' || !/^[a-f0-9]{64}$/.test(rec.operation.digest))
     || rec.nodes.some(node => !node || typeof node.file !== 'string' || !['update', 'create', 'delete', 'external'].includes(node.op)
       || ![node.before, node.after].every(hash => hash === null || typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))
       || !Number.isSafeInteger(node.bytes) || node.bytes < 0 || !['LF', 'CRLF', 'CR'].includes(node.eol) || typeof node.bom !== 'boolean')

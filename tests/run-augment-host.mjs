@@ -5,12 +5,12 @@
 // This is the only suite that can prove "the augmented answer IS the built-in
 // answer" — every other suite compares against forge's reading of the
 // built-in. It needs the host's packages on disk (DSH ships them inside
-// app.asar), so it is machine-local and skips without them:
+// app.asar), so it is machine-local and fails when they are unavailable:
 //
 //   python tools/asar-closure.py "<DSH>/resources/app.asar" <dir> \
 //     @deepseek-ai/cordis @deepseek-ai/dsh-tools @deepseek-ai/dsh-tool-fs \
 //     @deepseek-ai/dsh-tool-fs-search @deepseek-ai/dsh-fs-local \
-//     @deepseek-ai/dsh-subprocess-local @vscode/ripgrep
+//     @deepseek-ai/dsh-subprocess-local @deepseek-ai/dsh-tool-executor-native @vscode/ripgrep
 //   copy <DSH>/resources/app.asar.unpacked/node_modules/{@vscode/ripgrep-*,koffi}
 //     into <dir>/node_modules/
 //   DSH_FORGE_HOST_MODULES=<dir>/node_modules
@@ -20,7 +20,7 @@
 // augmented, and the value, the rendered text and the presentation meta must be
 // identical — for grep, except that over-budget lines are excerpted.
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -30,13 +30,16 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 const modules = localEnv('DSH_FORGE_HOST_MODULES')
 if (!modules || !existsSync(path.join(modules, '@deepseek-ai', 'dsh-tool-fs-search', 'lib', 'index.js'))) {
-  console.log('run-augment-host: installed host packages unavailable; SKIPPED (set DSH_FORGE_HOST_MODULES)')
-  process.exit(0)
+  throw new Error('Set DSH_FORGE_HOST_MODULES to the current installed SDK dependency closure; this suite never silently skips')
 }
+const version = JSON.parse(readFileSync(path.join(modules, '@deepseek-ai/dsh-tools/package.json'), 'utf8')).version
+assert.equal(version, '0.2.2-rc.1', 'This fixture targets the current batch executor contract, not an older extracted SDK')
+console.log(`installed SDK: ${version}; modules: ${modules}`)
 
 const load = (name) => import(pathToFileURL(path.join(modules, ...name.split('/'), 'lib', 'index.js')).href)
 const { Context } = await load('@deepseek-ai/cordis')
 const { ToolRuntime } = await load('@deepseek-ai/dsh-tools')
+const { NativeToolExecutor } = await load('@deepseek-ai/dsh-tool-executor-native')
 const fsSearch = await load('@deepseek-ai/dsh-tool-fs-search')
 const toolFs = await load('@deepseek-ai/dsh-tool-fs')
 const { LocalFileSystem } = await load('@deepseek-ai/dsh-fs-local')
@@ -61,6 +64,7 @@ root.plugin(fsSearch, { sampleOverCapGlobResults: false })
 root.plugin(toolFs, {})
 await settle()
 const registry = root.get('tools')
+registry.setExecutor(new NativeToolExecutor(root))
 for (const name of ['read', 'grep', 'glob']) assert.ok(registry.get(name), `installed built-in ${name} did not register`)
 
 const augmentHost = {
@@ -76,7 +80,9 @@ let call = 0
 async function run(name, args, cwd) {
   const agent = { session: { header: { cwd, id: 'augment-host' } } }
   const start = performance.now()
-  const result = await registry.execute({ callId: `c${++call}`, name, agent, arguments: args, signal: new AbortController().signal })
+  const batch = await registry.execute({ calls: [{ type: 'tool-call', id: `c${++call}`, name, arguments: JSON.stringify(args) }], agent, signal: new AbortController().signal })
+  assert.equal(batch.results.length, 1)
+  const result = batch.results[0].result
   return { result, ms: performance.now() - start }
 }
 
@@ -149,6 +155,42 @@ for (const corpus of corpora) {
   assert.equal(augmented.result.meta.files[0].matches[0].lineNumber, 1, 'the search card still validates')
   rmSync(dir, { recursive: true, force: true })
   ok(`grep on a minified line: complete canonical value preserved; installed preview unchanged (${after.length} chars)`)
+}
+
+// --- regression: an upstream tools/execute listener sees `content` ----------
+// The desktop logger is registered before forge, so it receives forge's return
+// value inside the same waterfall, upstream of normalizeDispatchResult. It
+// reads result.content.length; a bare { isError, value } throws there and the
+// search result is lost.
+{
+  const dir = path.resolve(HERE, '.augment-host-regression')
+  assert.equal(path.dirname(dir), HERE)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(path.join(dir, 'sample.txt'), 'needle_for_logger_regression\n')
+  const widths = []
+  const logger = async (exec, next) => {
+    const result = await next()
+    // The exact desktop read at logging-*.js:296.
+    widths.push(result.content.length)
+    return result
+  }
+  const off = root.on('tools/execute', logger)
+  const augmentation = installAugmentation(augmentHost, { names: ['grep'] })
+  try {
+    const { result } = await run('grep', { pattern: 'needle_for_logger_regression' }, dir)
+    assert.equal(result.isError, false, JSON.stringify(result.content))
+    assert.ok(result.content.length > 0, 'the result keeps real rendered content')
+    assert.ok(result.value.matches.length > 0, 'the matches themselves survive')
+    assert.ok(result.content[0].text.includes('needle_for_logger_regression'), 'content is the built-in render of the real matches')
+    assert.equal(augmentation.stats().served.grep, 1, 'the logger sees the augmentation result, not a builtin fallback')
+    assert.deepEqual(augmentation.stats().declined.grep, {})
+    assert.deepEqual(widths, [result.content.length], 'the upstream listener saw the same content')
+  } finally {
+    augmentation.dispose()
+    off?.()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  ok('grep: an upstream tools/execute listener reads content, not a bare value')
 }
 
 // --- read: plain reads untouched, file#Symbol in the built-in envelope -------

@@ -59,7 +59,7 @@ export function gitEnvironment(): Record<string, string> {
  * @param options - timeout override, for one slow repository.
  * @returns a runner that never throws for a non-zero exit; the reader classifies.
  */
-export function createGitRun(service: SubprocessLike, options: { timeoutMs?: number } = {}): GitRun {
+export function createGitRun(service: SubprocessLike, options: { timeoutMs?: number; signal?: AbortSignal } = {}): GitRun {
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS
   return async (args: string[], runOptions: { cwd?: string } = {}): Promise<GitRunResult> => {
     const timeout = AbortSignal.timeout(timeoutMs)
@@ -68,7 +68,7 @@ export function createGitRun(service: SubprocessLike, options: { timeoutMs?: num
       ...(runOptions.cwd === undefined ? {} : { cwd: runOptions.cwd }),
       stdio: { stdin: 'ignore', stdout: { maxBytes: OUTPUT_MAX_BYTES }, stderr: { maxBytes: STDERR_MAX_BYTES } },
       graceMs: TERMINATE_GRACE_MS,
-      signal: timeout,
+      signal: options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
       env: gitEnvironment(),
     })
     let outcome: { exitCode: number | null }

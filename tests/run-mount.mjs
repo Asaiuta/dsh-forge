@@ -59,11 +59,11 @@ const plugin = ctx.plugin(apply, { surface: 'full' })
 // Services were provided before mount; activation should be immediate.
 await new Promise((resolve) => setImmediate(resolve))
 
-assert.equal(registeredTools.length, 9, `expected 9 tools, got ${registeredTools.length}`)
+assert.equal(registeredTools.length, 11, `expected 11 tools, got ${registeredTools.length}`)
 assert.equal(registeredCommands.length, 1, 'expected 1 command')
 assert.deepEqual(
   registeredTools.map((d) => d.name),
-  ['ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_rollback', 'ff_file', 'ff_trace', 'ff_project'],
+  ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_rollback', 'ff_file', 'ff_trace', 'ff_project'],
   'tool registration order changed',
 )
 assert.equal(registeredCommands[0].name, 'forge-status')
@@ -89,7 +89,9 @@ reachable = new Set(registeredTools.map(d => d.name))
 const bareHost = section.text({})
 assert.match(bareHost, /Search contents → ff_grep: fuzzy by default/,
   'a host without a built-in grep must be pointed at ff_grep, not at a tool it lacks')
-assert.match(bareHost, /Find files → ff_find: fuzzy names and typos/)
+assert.match(bareHost, /- List files → ff_glob pattern=/,
+  'ff_glob answers path patterns itself, so no built-in has to exist')
+assert.match(bareHost, /Misspelled or fuzzy name → ff_find/)
 assert.doesNotMatch(bareHost, /built-in (glob|grep) for/, 'no built-in may be advertised when the scope has none')
 reachable = new Set([...registeredTools.map(d => d.name), 'grep', 'glob'])
 const rendered = section.text({})
@@ -111,7 +113,8 @@ assert.match(rendered, /Symbol known → ff_file action=read.*symbol:.*no outlin
 reachable.delete('ff_file')
 const noFile = section.text({})
 assert.doesNotMatch(noFile, /ff_file/)
-assert.match(noFile, /built-in read using the returned file and line range/, 'without ff_file or augmentation use the supported line reader')
+assert.match(noFile, /Symbol known → ff_read path=<file> symbol=<name>/, 'without ff_file the reader still answers a known symbol directly')
+assert.match(noFile, /Read source → ff_read path=<file>/, 'without ff_file the scope still routes plain source reads to a reader that exists')
 reachable.add('ff_file')
 // The target enum and the edgeMode mechanics are the parameter descriptions
 // verbatim, so the guidance no longer repeats them (see the dedup note in
@@ -138,7 +141,6 @@ const REBILLED = [
   ['ff_trace target enum', /impact:|ffi:<name>/, /ffi:<name>/],
   ['ff_trace edgeMode mechanics', /edgeMode/, /certain excludes them/],
   ['ff_edit ticket protocol', /ticket, choice/, /ticket\+choice/],
-  ['ff_edit verify whitelist', /verify=\[bridge/, /static checks over it/],
   ['ff_history checks semantics', /checks=true/, /CURRENT applicability/],
   ['ff_file read-before-write', /read before chang/i, /Read before writing/],
   ['host-path re-rooting', /Pass path at any/, /re-roots onto it/],

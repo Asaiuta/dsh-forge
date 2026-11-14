@@ -11,7 +11,7 @@
  * directory, and (because the built-ins moved into agent presets) the per-call
  * fallback to the built-in as well. Here none of that is touched: a listener
  * either calls `next()` — which IS the built-in — or returns `{ isError: false,
- * value }` in the built-in's own value shape, which the registry normalizes
+ * value, content }` using the built-in's renderer, which the registry normalizes
  * through the owning definition ("an around-dispatch wrapper's authored
  * result", `ToolRuntime.normalizeDispatchResult`): same schema check, same
  * render, same presentation meta, same post-execute spill.
@@ -177,9 +177,14 @@ export function installAugmentation(host: AugmentHost, options: AugmentOptions):
     const nextOnce = (): Promise<DispatchResult> => nextResult ??= Promise.resolve().then(next)
     // `served` is counted by the handlers themselves: a transform that leaves
     // the built-in result unchanged is not a served call.
-    const call: Call = { host, exec, next: nextOnce, served: () => { stats.served[name]++ } }
+    let served = false
+    const call: Call = { host, exec, next: nextOnce, served: () => { served = true } }
     try {
-      return await handlers[name](call)
+      const result = await handlers[name](call)
+      // Built-in results (especially completed writes) pass through by identity.
+      const visible = nextResult === undefined ? visibleResult(host, exec, result) : result
+      if (served) stats.served[name]++
+      return visible
     } catch (cause) {
       if (nextResult !== undefined) return nextResult
       if (cause instanceof Decline) {
@@ -200,6 +205,49 @@ export function installAugmentation(host: AugmentHost, options: AugmentOptions):
     stats: () => stats,
     nativeSearchEnabled: indexerSearchWanted,
   }
+}
+
+/** The part of a built-in definition that turns a value into the rendered answer. */
+interface AuthoredOutput {
+  render?(args: Record<string, unknown>, value: unknown): unknown
+  presentationMeta?(args: Record<string, unknown>, value: unknown): unknown
+}
+
+interface AuthoredDefinition { output?: AuthoredOutput }
+
+/**
+ * A presentation-complete authored result.
+ *
+ * `tools/execute` is a waterfall: a listener registered before this one (the
+ * desktop logger is) receives exactly what this listener returns, and only
+ * after the whole waterfall does `normalizeDispatchResult` render a bare
+ * `{ isError, value }`. Such a sibling reads `result.content.length` and throws
+ * on a value-only success, losing the search result. Render through the owning
+ * definition's own `output.render` / `presentationMeta` — the same two functions
+ * the registry calls — so every listener sees the built-in's real content. The
+ * content is never synthesized: an unrenderable definition declines, and the
+ * built-in answers.
+ */
+function visibleResult(host: AugmentHost, exec: ToolExecution, result: DispatchResult): DispatchResult {
+  if (result.isError !== false || !('value' in result)) return result
+  const content = (result as { content?: unknown }).content
+  if (Array.isArray(content) && content.length > 0) return result
+  const get = host.tools?.get
+  let definition: AuthoredDefinition | undefined
+  try {
+    definition = typeof get === 'function'
+      ? get.call(host.tools, exec.name, exec.agent) as AuthoredDefinition
+      : undefined
+  } catch {
+    definition = undefined
+  }
+  const output = definition?.output
+  if (typeof output?.render !== 'function') throw new Decline('unrenderable-builtin')
+  const args = exec.arguments ?? {}
+  const rendered = output.render(args, result.value)
+  if (!Array.isArray(rendered) || rendered.length === 0) throw new Decline('unrenderable-builtin')
+  const meta = typeof output.presentationMeta === 'function' ? output.presentationMeta(args, result.value) : undefined
+  return { ...result, content: rendered, ...(meta !== undefined ? { meta } : {}) }
 }
 
 /** Everything one augmented call needs; `next` is the built-in. */

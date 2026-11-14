@@ -25,6 +25,11 @@ jobs:
 
       - run: pnpm run typecheck
 
+      # The controller contracts are platform independent and require no DSH installation.
+      - run: pnpm run test:harnessmm
+
+      - run: pnpm run test:settings
+
       # The integration suites are intentionally not wired in yet. 49 of their
       # assertions branch on win32/posix paths, and none of them has been run on
       # Linux, so a red matrix here would say nothing about the code. Probe with

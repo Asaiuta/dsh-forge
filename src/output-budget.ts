@@ -35,6 +35,29 @@ export function outputFragment(source: string, offset: number, maxBytes = OUTPUT
  if (end === offset && offset < source.length) throw new Error('output fragment budget cannot fit one code point')
  return { text: source.slice(offset, end), end }
 }
+/**
+ * Largest prefix of `items` whose rendered form fits `budget` bytes.
+ *
+ * A hit count does not bound a page: with `beforeContext`/`afterContext` a single
+ * hit carries up to 41 lines, so `limit: 200` can render hundreds of kilobytes.
+ * The caller keeps whatever did not fit and hands it to its cursor, exactly as a
+ * count overflow would.
+ *
+ * @param items - candidate rows, in output order.
+ * @param render - the same renderer the caller will use, so grouping costs count.
+ * @param budget - rendered-text ceiling.
+ * @returns how many leading rows fit; 0 when even one row exceeds the budget.
+ */
+export function outputFit<T>(items: readonly T[], render: (slice: readonly T[]) => string, budget = OUTPUT_CONTENT_BYTES): number {
+ let low = 0, high = items.length
+ while (low < high) {
+  const middle = Math.ceil((low + high) / 2)
+  if (Buffer.byteLength(render(items.slice(0, middle)), 'utf8') <= budget) low = middle
+  else high = middle - 1
+ }
+ return low
+}
+
 /** Display fields only. Callers must name truncated fields and expose full records. */
 export function outputPreview(source: string, chars = 240, maxBytes = 1600): string {
  let end = Math.min(source.length, chars)

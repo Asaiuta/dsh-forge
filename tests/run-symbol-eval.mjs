@@ -110,5 +110,20 @@ try {
       const r = await call({ path: 'src/lib.rs', sourceSymbol: symbol, timeoutMs: 60000 }); assert.equal(r.status, expected, JSON.stringify(await details(r)))
     }
   })
+  await test('Rust feature and package selection run gated tests and retain the selected configuration', async () => {
+    put('Cargo.toml', '[package]\nname="forge_eval_fixture"\nversion="0.1.0"\nedition="2021"\n[workspace]\n[features]\nspecial=[]\n')
+    put('src/lib.rs', '#[cfg(all(test,feature="special"))]\nmod tests {\n #[test]\n fn gated() { assert!(cfg!(feature="special")); }\n}\n')
+    const absent = await call({ path: 'src/lib.rs', sourceSymbol: 'tests::gated', timeoutMs: 60000 })
+    assert.equal(absent.status, 'not_executed')
+    const result = await call({ path: 'src/lib.rs', sourceSymbol: 'tests::gated', package: 'forge_eval_fixture', features: ['special'], timeoutMs: 60000 })
+    const full = await details(result); assert.equal(result.status, 'passed', JSON.stringify(full))
+    assert.deepEqual(full.selection.features, ['special']); assert.equal(full.selection.package, 'forge_eval_fixture')
+    const before = subprocess.launches
+    await assert.rejects(call({ path: 'functions.mjs', sourceSymbol: 'add', features: ['special'] }), /Rust-only/)
+    await assert.rejects(call({ path: 'src/lib.rs', sourceSymbol: 'tests::gated', features: ['--config=evil'] }), /feature names/)
+    assert.equal(subprocess.launches, before)
+    const wrong = await call({ path: 'src/lib.rs', sourceSymbol: 'tests::gated', package: 'another_package', timeoutMs: 60000 })
+    assert.notEqual(wrong.status, 'passed')
+  })
   console.log(`${passed} symbol-eval groups passed (local test subprocess adapter)`)
 } finally { factory.dispose(); fs.rmSync(root, { recursive: true, force: true }) }

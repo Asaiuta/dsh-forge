@@ -33,6 +33,8 @@ try {
    const result=runtime.createSuccessResult(entry.exec,tool,entry.value)
    assert.notEqual(result.value,entry.value);assert.deepEqual(result.value,{status:'applied',batch:1,workspace:roots[i]})
    assert.equal(result.meta.diffs[0].oldText,`old ${i}\n`);assert.equal(result.meta.diffs[0].newText,`new ${i}\n`)
+   assert.equal(result.meta.forgeEvidence.workspace,roots[i])
+   assert.equal(result.meta.forgeEvidence.committed,true)
    assert.ok(!JSON.stringify(tool.output.schema).includes('forgePresentation'))
    const saved=JSON.parse(JSON.stringify(result));fs.writeFileSync(path.join(roots[i],'file.txt'),'changed live\n')
    const replay=tool.presentResult(entry.args,saved);assert.equal(replay.diffs[0].newText,`new ${i}\n`)

@@ -124,6 +124,17 @@ export function normalizeText(raw: string): string {
   return noBom.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
 }
 
+/** Inspect one transient syntax tree; callers retain only their plain result. */
+export async function inspectSyntax<T>(file: string, text: string, inspect: (root: import('web-tree-sitter').Node) => T): Promise<{ value: T; partial: boolean } | undefined> {
+  const language = detectLanguage(file)
+  if (!language) return undefined
+  if (Buffer.byteLength(text) > 2 * 1024 * 1024) throw new Error('syntax inspection exceeds 2 MiB')
+  const tree = (await getParser(language)).parse(text)
+  if (!tree) throw new Error('syntax parser returned no tree')
+  try { return { value: inspect(tree.rootNode), partial: tree.rootNode.hasError } }
+  finally { tree.delete() }
+}
+
 // ---------------------------------------------------------------------------
 // Symbol extraction
 // ---------------------------------------------------------------------------

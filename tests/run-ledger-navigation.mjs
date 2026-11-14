@@ -11,7 +11,7 @@ const React = {
 const pending=[]
 const fetch=(url,options={})=>new Promise(resolve=>pending.push({url,options,resolve:body=>resolve({ok:body.ok!==false,status:body.ok===false?409:200,text:async()=>JSON.stringify(body)})}))
 const output=await build({entryPoints:['src/client/ledger-tab.tsx'],bundle:true,write:false,format:'cjs',jsx:'transform',plugins:[{name:'react-test',setup(b){b.onResolve({filter:/^@deepseek-ai\/dsh-client-ui-primitives$/},()=>({path:process.cwd()+'/tests/native-ui-fixture.cjs'}));b.onResolve({filter:/^react$/},()=>({path:'react',namespace:'test'}));b.onLoad({filter:/.*/,namespace:'test'},()=>({contents:'module.exports=globalThis.__React',loader:'js'}))}}]})
-const context={module:{exports:{}},exports:{},__React:React,React,fetch,AbortController,URLSearchParams,URL,Date,console,setTimeout,clearTimeout};context.exports=context.module.exports;vm.runInNewContext(output.outputFiles[0].text,context)
+const context={module:{exports:{}},exports:{},__React:React,React,fetch,AbortController,URLSearchParams,URL,Date,crypto:globalThis.crypto,structuredClone,console,setTimeout,clearTimeout};context.exports=context.module.exports;vm.runInNewContext(output.outputFiles[0].text,context)
 function mount(component,props){const instances=new Map();const h={props};function expand(node,key){if(!node||typeof node!=='object')return node;if(typeof node.type==='function'){key+=':'+(node.props.key??node.type.name);let inst=instances.get(key);if(!inst){inst={state:[],effects:[],i:0};instances.set(key,inst)}inst.i=0;active=inst;const value=node.type(node.props);inst.effects.splice(0).forEach(f=>f());return expand(value,key)}return {...node,props:{...node.props,children:(node.props?.children??[]).map((n,i)=>expand(n,key+'.'+i))}}}h.render=()=>{h.tree=expand(React.createElement(component,h.props),'root')};h.render();return h}
 function nodes(t){return !t||typeof t!=='object'?[]:[t,...(t.props?.children??[]).flatMap(nodes)]}
 function control(h,label){const n=nodes(h.tree).find(n=>n.props?.['aria-label']===label||(n.type==='button'&&n.props.children.join('')===label));assert.ok(n,'control '+label);return n}
@@ -31,7 +31,8 @@ const h=mount(context.module.exports.LedgerTab,{scope:{cwd:'/w'},visible:true,op
 assert.ok(nodes(h.tree).some(n => n.props?.['aria-label'] === '工程索引'), 'project index exists outside an accordion')
 for (const value of ['plan','timeline','files','detail','git']) assert.ok(nodes(h.tree).some(n => n.props?.id === `forge-panel-${value}`), `panel ${value} exists`)
 assert.ok(nodes(h.tree).some(n => n.props?.['data-native-tabs'] === '工程视图'), 'host SegmentedTabs owns navigation')
-assert.deepEqual(nodes(h.tree).filter(n=>n.props?.role==='tab').map(n=>n.props.children.join('')), ['计划','施工线','改动文件','详情','Git'])
+const nodeText = n => typeof n === 'string' || typeof n === 'number' ? String(n) : (n?.props?.children??[]).map(nodeText).join('')
+assert.deepEqual(nodes(h.tree).filter(n=>n.props?.role==='tab').map(n=>nodeText(n).replace(/\d+$/,'')), ['计划','施工线','文件','详情','Git'])
 for (const value of ['plan','timeline','files','detail','git','timeline']) {
  const tab=nodes(h.tree).find(n=>n.props?.id===`forge-tab-${value}`); tab.props.onClick(); await flush(h)
  const visible=nodes(h.tree).filter(n=>n.props?.role==='tabpanel'&&!n.props.hidden)
@@ -52,7 +53,11 @@ let req=take('/forge-ledger');assert.equal(new URL(req.url,'http://test').search
 for(const r of pending.splice(0))if(!r.options.signal?.aborted)r.resolve({ok:true,project,overview});await flush(h)
 assert.equal(control(h,'引用的 Todo 快照').props.children.length,1,'plan references Todo snapshot')
 assert.ok(nodes(h.tree).some(n=>n.type==='p'&&n.props.children.join('').includes('session-todo')),'Todo source session is visible')
-control(h,'任务备注 Inspect').props.onChange({target:{value:'unsaved task draft'}}); h.render()
+assert.equal(control(h,'查看任务 Inspect').props['aria-expanded'],false,'task actions start collapsed')
+control(h,'查看任务 Inspect').props.onClick();h.render();assert.equal(control(h,'查看任务 Inspect').props['aria-expanded'],true)
+assert.equal(control(h,'任务完成进度').props.max,1);assert.equal(control(h,'任务完成进度').props.value,0)
+assert.deepEqual(nodes(h.tree).filter(n=>n.props?.role==='tab').slice(0,3).map(nodeText),['计划1','施工线1','文件1'])
+control(h,'编辑').props.onClick({currentTarget:{focus(){}}}); h.render(); control(h,'任务备注 Inspect').props.onChange({target:{value:'unsaved task draft'}}); h.render()
 for(const value of ['detail','files','plan']) { nodes(h.tree).find(n=>n.props?.id===`forge-tab-${value}`).props.onClick(); await flush(h) }
 assert.equal(control(h,'任务备注 Inspect').props.value,'unsaved task draft','task draft survives page switching')
 nodes(h.tree).find(n=>n.props?.id==='forge-tab-detail').props.onClick(); await flush(h)
@@ -60,7 +65,7 @@ control(h,'报告结论').props.onChange({target:{value:'unsaved report draft'}}
 for(const value of ['plan','detail']) { nodes(h.tree).find(n=>n.props?.id===`forge-tab-${value}`).props.onClick(); await flush(h) }
 assert.equal(control(h,'报告结论').props.value,'unsaved report draft','report draft survives page switching')
 assert.ok(!pending.some(p=>p.options.body),'editing drafts and navigating never submit them')
-control(h,'查看任务施工 Inspect').props.onClick();await flush(h);req=take('/forge-ledger');assert.match(req.url,/taskId=t1/);assert.match(req.url,/projectId=p1/);req.resolve({ok:true,batches:[batch],total:1});await flush(h)
+control(h,'更多操作 Inspect').props.onChange({target:{value:'history'}});await flush(h);req=take('/forge-ledger');assert.match(req.url,/taskId=t1/);assert.match(req.url,/projectId=p1/);req.resolve({ok:true,batches:[batch],total:1});await flush(h)
 control(h,'查看文件历史 src/x.ts').props.onClick();await flush(h);req=take('/forge-ledger');assert.match(req.url,/file=src%2Fx.ts/);assert.doesNotMatch(req.url,/taskId=/);req.resolve({ok:true,batches:[batch],total:1});await flush(h)
 control(h,'查看批次 #8').props.onClick();await flush(h);take('/forge-ledger').resolve({ok:true,batch,nodes:[{node:'b8:n0',file:'src/x.ts',op:'update',diff:'+new',truncated:true}]});await flush(h)
 control(h,'恢复节点 b8:n0 完成后版本').props.onClick();await flush(h);control(h,'回退理由').props.onChange({target:{value:'restore after'}});h.render();control(h,'预览回退').props.onClick();await flush(h);req=take('/forge-ledger');assert.equal(JSON.parse(req.options.body).selection.version,'after');assert.equal(JSON.parse(req.options.body).selection.node,'b8:n0');req.resolve({ok:true,token:'t',expiresAt:new Date(Date.now()+60000).toISOString(),preview:{status:'plan',items:[]}});await flush(h)
@@ -69,59 +74,45 @@ for(const side of ['before','after']){req=take('/forge-ledger');assert.match(req
 control(h,'after 快照下一页').props.onClick();await flush(h);req=take('/forge-ledger');assert.match(req.url,/offset=32768/)
 req.resolve({ok:true,snapshot:{node:'b8:n0',file:'src/x.ts',side:'after',status:'text',hash:'after',bytes:70000,total:70000,offset:32768,nextOffset:65536,text:'next'}});await flush(h)
 control(h,'← 返回台账').props.onClick();await flush(h);control(h,'仅看未归属批次').props.onChange({target:{checked:true}});await flush(h);req=take('/forge-ledger');assert.match(req.url,/unassigned=true/);assert.doesNotMatch(req.url,/projectId=/);req.resolve({ok:true,batches:[],total:0});await flush(h)
-// --- Git page: the door to better-sidebar's own Git tab, with a read-only fallback ---
-// Regression for the crash: better-sidebar's openTab reduces its store
-// SYNCHRONOUSLY, which re-renders us. If the opener is re-created on every
-// render (as `openBuiltinGitTab(sidebar)` was, inline in the tab factory), the
-// effect's dependency changes each pass and the open recurs forever until React
-// aborts with "Maximum update depth exceeded".
-openCalls=[]
-{
- const fresh=()=>()=>{openCalls.push('git');return true}
- const looping=mount(context.module.exports.LedgerTab,{scope:{cwd:'/w'},visible:true,openGitTab:fresh()})
- nodes(looping.tree).find(n=>n.props?.id==='forge-tab-git').props.onClick(); await flush(looping)
- const afterFirst=openCalls.length
- for(let i=0;i<5;i++){ looping.props={...looping.props,openGitTab:fresh()}; looping.render(); await flush(looping) }
- assert.equal(openCalls.length,afterFirst,'a re-created opener must not re-open on every render')
- assert.equal(afterFirst,1,'entering the Git page opens it exactly once')
-}
+// Git is local by default; delegation happens only on explicit user action.
 openCalls=[]
 nodes(h.tree).find(n=>n.props?.id==='forge-tab-git').props.onClick(); await flush(h)
-assert.equal(openCalls.length,1,'arriving on the Git page asks better-sidebar for its Git tab')
-assert.equal(openCalls[0],'git','the requested tab is the builtin git tab, not our own page')
-assert.ok(nodes(h.tree).some(n=>n.props?.['aria-label']==='Git 委派'),'the page reports the delegation')
-assert.ok(!pending.some(p=>p.url.includes('/forge-git')),'delegation does not also fetch our read-only data')
-
-const fallback=mount(context.module.exports.LedgerTab,{scope:{cwd:'/w'},visible:true,openGitTab:fakeOpenGit(false)})
-nodes(fallback.tree).find(n=>n.props?.id==='forge-tab-git').props.onClick(); await flush(fallback)
-assert.ok(nodes(fallback.tree).some(n=>n.props?.['aria-label']==='Git 委派'),'a refused open keeps the page')
-assert.ok(nodes(fallback.tree).some(n=>n.type==='button'&&[...(n.props.children??[])].join('').includes('再试一次')),'and offers a retry')
-assert.ok(!pending.some(p=>p.url.includes('/forge-git')),'a refused open does not silently take the fallback')
-
-control(fallback,'改用插件的只读 Git 视图').props.onClick(); await flush(fallback)
-const gitReq=take('/forge-git'); assert.match(gitReq.url,/workspace=/,'the fallback reads the read-only route')
-gitReq.resolve({ok:true,repo:{isRepo:true,toplevel:'/w',prefix:'',branch:{head:'master',upstream:'origin/master',ahead:2,behind:0,detached:false,initial:false},remotes:['origin'],staged:[{path:'src/a.ts',origPath:null,status:'M',added:3,removed:1,binary:false}],changes:[{path:'src/b.ts',origPath:null,status:'U',added:null,removed:null,binary:false}],conflicts:[],total:2}}); await flush(fallback)
-const f=label=>control(fallback,label), has=pred=>nodes(fallback.tree).some(pred)
-assert.ok(has(n=>n.props?.children?.join('')==='master'),'branch is visible')
-assert.ok(has(n=>n.props?.children?.join('')==='↑2 ↓0'),'ahead/behind is visible')
-assert.ok(f('查看差异 src/a.ts'),'staged entry is listed')
-assert.ok(f('查看差异 src/b.ts'),'working-tree entry is listed')
-f('收起目录 src').props.onClick(); fallback.render()
-assert.ok(!has(n=>n.props?.['aria-label']==='查看差异 src/a.ts'),'a collapsed directory hides its files')
-assert.ok(has(n=>n.props?.['aria-label']==='展开目录 src'),'the row now offers to expand')
-f('展开目录 src').props.onClick(); fallback.render()
-assert.ok(f('查看差异 src/a.ts'),'expanding brings the file back')
-for(const verb of ['暂存','提交','推送','丢弃','stage','commit','push','discard'])
- assert.ok(!has(n=>n.type==='button'&&[...(n.props.children??[])].join('')===verb),`read-only view offers no ${verb} action`)
-f('查看差异 src/a.ts').props.onClick(); await flush(fallback)
-const diffReq=take('/forge-git'); assert.match(diffReq.url,/file=src%2Fa.ts/)
-diffReq.resolve({ok:true,diff:{path:'src/a.ts',before:{exists:true,binary:false,oversized:false,text:'const a = 1;',bytes:20},after:{exists:true,binary:false,oversized:false,text:'const a = 2;',bytes:20}}}); await flush(fallback)
-const rowsAll=nodes(fallback.tree).filter(n=>n.props?.role==='row')
-assert.equal(rowsAll.length,1,'one aligned row, not two raw panes')
-assert.equal(rowsAll[0].props['data-kind'],'mod','a one-for-one rewrite is a mod row')
-const marks=nodes(fallback.tree).filter(n=>n.type==='mark')
-assert.equal(marks.length,1,'exactly one intraline span is marked')
-assert.equal(marks[0].props.children.join(''),'2','only the changed character is marked')
-assert.ok(!pending.some(p=>p.options.body),'the Git surfaces never post a body')
-
-console.log('run-ledger-navigation: 7 navigation scenarios + 2 page-structure groups + Git delegation passed; 0 failed (real TSX; mocked native controls/HTTP; no browser layout claims)')
+assert.equal(openCalls.length,0,'entering Git never changes host tabs')
+const gitReq=take('/forge-git')
+const gitRepo={isRepo:true,toplevel:'/w',branch:{head:'feature/audio',upstream:'origin/main',ahead:2,behind:0},staged:[{path:'src/a.ts',origPath:null,status:'M',added:1,removed:1,binary:false}],changes:[{path:'src/a.ts',origPath:null,status:'M',added:1,removed:1,binary:false},{path:'new.ts',origPath:null,status:'U',kind:'untracked',added:null,removed:null,binary:false}],conflicts:[],total:2}
+gitReq.resolve({ok:true,repo:gitRepo});await flush(h)
+control(h,'查看已暂存差异 src/a.ts').props.onClick();await flush(h)
+let reviewReq=take('/forge-git');assert.match(reviewReq.url,/scope=staged/);assert.match(reviewReq.url,/view=review/)
+const patch='diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n'
+// A newly loaded client can reach a still-running legacy HTTP plugin.
+reviewReq.resolve({ok:true,diff:{path:'src/a.ts',before:{text:'old'},after:{text:'new'}}});await flush(h)
+assert.ok(nodes(h.tree).some(n=>n.props?.role==='alert'&&n.props.children.join('').includes('重载 dsh-forge')),'legacy response explains that the backend must reload')
+assert.ok(!nodes(h.tree).some(n=>n.props?.['aria-label']==='统一差异'),'legacy index/worktree data must not be misrepresented as staged review')
+control(h,'重试').props.onClick();await flush(h);reviewReq=take('/forge-git')
+reviewReq.resolve({ok:true,review:{path:'src/a.ts',scope:'staged',context:'changes',patch:null,identity:'broken',complete:true}});await flush(h)
+assert.ok(nodes(h.tree).some(n=>n.props?.role==='alert'&&n.props.children.join('').includes('格式不完整')),'malformed patches fail before entering the cache')
+control(h,'重试').props.onClick();await flush(h);reviewReq=take('/forge-git')
+reviewReq.resolve({ok:true,review:{path:'src/a.ts',scope:'staged',context:'changes',patch,identity:'one',complete:true}});await flush(h)
+assert.ok(!nodes(h.tree).some(n=>n.props?.role==='alert'),'a valid retry clears the error without refreshing the page')
+assert.ok(nodes(h.tree).some(n=>n.type==='code'),'patch text is rendered')
+control(h,'展开上下文').props.onClick();await flush(h);reviewReq=take('/forge-git');assert.match(reviewReq.url,/context=all/)
+reviewReq.resolve({ok:true,review:{path:'src/a.ts',scope:'staged',context:'all',patch,identity:'two',complete:true}});await flush(h)
+control(h,'仅看变更').props.onClick();await flush(h)
+assert.ok(!pending.some(p=>p.url.includes('/forge-git')&&!p.options.signal?.aborted),'the same snapshot and scope reuse the bounded cache')
+control(h,'查看工作区差异 src/a.ts').props.onClick();await flush(h);reviewReq=take('/forge-git');assert.match(reviewReq.url,/scope=worktree/)
+reviewReq.resolve({ok:true});await flush(h)
+assert.ok(nodes(h.tree).some(n=>n.props?.role==='alert'&&n.props.children.join('').includes('格式不完整')))
+control(h,'查看工作区差异 new.ts').props.onClick();await flush(h)
+take('/forge-git').resolve({ok:true,review:{path:'new.ts',scope:'worktree',context:'changes',patch,identity:'new-file',complete:true}});await flush(h)
+assert.ok(!nodes(h.tree).some(n=>n.props?.role==='alert'),'one failed file must not poison the cache for another file')
+control(h,'查看工作区差异 src/a.ts').props.onClick();await flush(h);reviewReq=take('/forge-git')
+nodes(h.tree).find(n=>n.props?.id==='forge-tab-plan').props.onClick();await flush(h)
+assert.equal(reviewReq.options.signal.aborted,true,'hiding Git cancels the pending diff')
+reviewReq.resolve({ok:true,review:{path:'src/a.ts',scope:'worktree',context:'changes',patch,identity:'late',complete:true}});await flush(h)
+nodes(h.tree).find(n=>n.props?.id==='forge-tab-git').props.onClick();await flush(h)
+take('/forge-git').resolve({ok:true,repo:gitRepo});await flush(h)
+assert.equal(openCalls.length,0,'returning to Git also stays local')
+const hostButton=nodes(h.tree).find(n=>n.type==='button'&&n.props.className==='dfg-git-host')
+hostButton.props.onClick();await flush(h);assert.equal(openCalls.length,1,'the explicit host button delegates once')
+assert.ok(!pending.some(p=>p.options.body),'review does not mutate the repository')
+console.log('run-ledger-navigation: project navigation + Git local review, scope, context, cache isolation, legacy/malformed response retries, cancellation and explicit delegation passed')

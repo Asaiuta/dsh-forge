@@ -53,7 +53,7 @@ const createAgent = (id, mode = 'danger-full-access', parent = preset, fsProvide
 const a = createAgent('a'), b = createAgent('b', 'workspace-write')
 const remote = { ...provider, resolve: provider.resolve, processPath: provider.processPath, processPathFromHostPath: () => undefined, stat: provider.stat }
 const c = createAgent('remote', 'danger-full-access', preset, remote)
-let plugin = ctx.plugin(forgePlugin, { surface: 'full', hideBuiltinWrites: true }); forks.push(plugin)
+let plugin = ctx.plugin(forgePlugin, { surface: 'full', hideBuiltinTools: true }); forks.push(plugin)
 await new Promise(resolve => setImmediate(resolve))
 let passed = 0
 const ok = text => console.log(`ok ${++passed} - ${text}`)
@@ -186,15 +186,15 @@ try {
 
   plugin.dispose(); await new Promise(resolve => setImmediate(resolve))
   assert.ok(visible(a, 'edit') && visible(a, 'write')); assert.ok(!visible(a, 'ff_edit'))
-  plugin = ctx.plugin(forgePlugin, { surface: 'retrieval', hideBuiltinWrites: true }); forks.push(plugin)
+  plugin = ctx.plugin(forgePlugin, { surface: 'retrieval', hideBuiltinTools: true }); forks.push(plugin)
   await new Promise(resolve => setImmediate(resolve))
   assert.ok(visible(a, 'edit') && visible(a, 'write'))
   plugin.dispose(); await new Promise(resolve => setImmediate(resolve))
-  plugin = ctx.plugin(forgePlugin, { surface: 'full', hideBuiltinWrites: false }); forks.push(plugin)
+  plugin = ctx.plugin(forgePlugin, { surface: 'full', hideBuiltinTools: false }); forks.push(plugin)
   await new Promise(resolve => setImmediate(resolve))
   assert.ok(visible(a, 'edit') && visible(a, 'write'))
   ok('unload, retrieval mode and disabled option restore both original definitions')
-  const fallback = installBuiltinWrites({ tools: {}, on: () => () => {} }, { surface: 'full', hideBuiltinWrites: true }, new Map())
+  const fallback = installBuiltinWrites({ tools: {}, on: () => () => {} }, { surface: 'full', hideBuiltinTools: true }, new Map())
   assert.match(fallback.status(a), /restriction API unavailable/)
   assert.ok(visible(a, 'edit') && visible(a, 'write')); fallback.dispose()
   ok('hosts without a scoped restriction API retain built-ins and report the limitation')

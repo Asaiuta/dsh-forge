@@ -35,14 +35,20 @@ import {
   CONFIG_PATH,
   ConfigEditError,
   FORGE_ROW_ID,
+  HARNESSMM_ROW_ID,
   nextConfig,
+  nextHarnessConfig,
   readSettings,
+  readHarnessSettings,
 } from './config-api.ts'
 import { ledgerBatchDetail, ledgerList, ledgerNodeSnapshot, LedgerApiError } from './ledger-api.ts'
 import { createLedgerRollbackService, type LedgerRollbackOptions } from './ledger-rollback.ts'
 import { createExecutionGuard, type ForgeFileSystem, type ForgePolicyService } from './execution.ts'
-import { getProject, listProjects, projectAction, projectOverview } from './projects.ts'
+import { getProject, listProjects, projectAction, projectPanelOverview, projectPanelTaskAction, type Project } from './projects.ts'
+import { cancelOperation, inspectOperation, listOperationRecords, runOperation } from './operations.ts'
+import { canonicalWorkspace } from './fs-paths.ts'
 import { GitReadError, readGitDiff, readGitStatus } from './git-reader.ts'
+import { readGitReview } from './git-review.ts'
 import { createGitRun, DIFF_SIDE_MAX_BYTES, readWorktreeText, type SubprocessLike } from './git-subprocess.ts'
 
 export const name = 'dsh-forge-http'
@@ -187,7 +193,7 @@ function findEntry(editor: ConfigEditorService): ProfileEntryLike {
  * @param editor - reads the host's config editor from the live context.
  * @returns the request handler.
  */
-export function createConfigHandler(editor: () => ConfigEditorService | undefined) {
+export function createConfigHandler(editor: () => ConfigEditorService | undefined, harnessActive: () => boolean = () => false) {
   return async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const current = editor()
@@ -196,7 +202,9 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
         return
       }
       if (request.method === 'GET') {
-        send(response, 200, { ok: true, state: readSettings(findEntry(current).options.config) })
+        const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge/harnessmm')
+        send(response, 200, { ok: true, state: { ...readSettings(findEntry(current).options.config),
+          ...readHarnessSettings(harness?.options.config, harness !== undefined, harnessActive()) } })
         return
       }
       if (request.method !== 'POST') {
@@ -206,15 +214,20 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
 
       const body = await readJson(request)
       const entry = findEntry(current)
+      const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge/harnessmm')
+      const schedulerEdit = body !== null && typeof body === 'object'
+        && (Object.hasOwn(body, 'harnessmmEnabled') || Object.hasOwn(body, 'harnessmmSelector'))
+      if (schedulerEdit && !harness) throw new ConfigEditError('请先更新并重新加载 Forge 插件，缺少 HarnessMM 配置条目')
       let written: Record<string, unknown> = {}
-      await current.edit(entry, (config) => {
-        written = nextConfig(config, body)
+      await current.edit(schedulerEdit ? harness! : entry, (config) => {
+        written = schedulerEdit ? nextHarnessConfig(config, body) : nextConfig(config, body)
         return written
       })
       // The write remounts this row; the new state is read back from what was
       // persisted rather than from the editor, so the page and the file agree
       // even if the remount is still in flight.
-      send(response, 200, { ok: true, state: readSettings(written) })
+      send(response, 200, { ok: true, state: { ...readSettings(schedulerEdit ? entry.options.config : written),
+        ...readHarnessSettings(schedulerEdit ? written : harness?.options.config, harness !== undefined, harnessActive()) } })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       // A rejected value is the user's to fix; anything else is ours.
@@ -305,6 +318,10 @@ export function createLedgerHandler(options: LedgerRollbackOptions = {}) {
  */
 export function createGitHandler(service: () => SubprocessLike | undefined) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    const controller = new AbortController()
+    const disconnect = () => { if (!response.writableEnded) controller.abort() }
+    request.once?.('aborted', disconnect)
+    response.once?.('close', disconnect)
     try {
       if (request.method !== 'GET') { send(response, 405, { ok: false, error: 'Git 页只读，仅支持 GET' }); return }
       const url = new URL(request.url ?? '/', 'http://localhost')
@@ -312,10 +329,17 @@ export function createGitHandler(service: () => SubprocessLike | undefined) {
       if (!path.isAbsolute(workspace)) throw new LedgerApiError('workspace 必须是绝对路径')
       const subprocess = service()
       if (!subprocess) throw new LedgerApiError('宿主未提供子进程能力，无法读取 git', 503)
-      const run = createGitRun(subprocess)
+      const run = createGitRun(subprocess, { signal: controller.signal })
       const file = url.searchParams.get('file')
       if (file !== null) {
         if (!file) throw new LedgerApiError('file 不能为空')
+        if (url.searchParams.get('view') === 'review') {
+          const review = await readGitReview(workspace, file, run, {
+            scope: url.searchParams.get('scope') ?? undefined, context: url.searchParams.get('context') ?? undefined,
+            original: url.searchParams.get('original') ?? undefined, untracked: url.searchParams.get('untracked') === 'true',
+          })
+          send(response, 200, { ok: true, review }); return
+        }
         send(response, 200, { ok: true, diff: await readGitDiff(workspace, file, run, readWorktreeText, { maxBytes: DIFF_SIDE_MAX_BYTES }) })
         return
       }
@@ -325,12 +349,29 @@ export function createGitHandler(service: () => SubprocessLike | undefined) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       send(response, error instanceof LedgerApiError ? error.status : error instanceof GitReadError ? 400 : 503, { ok: false, error: message })
+    } finally {
+      request.removeListener?.('aborted', disconnect)
+      response.removeListener?.('close', disconnect)
     }
   }
 }
 
 /** Projects live only in forge's private store; actions retain the shared service validation. */
-export function createProjectsHandler() {
+interface PanelAgent { session?: { header?: { id?: string; cwd?: string; title?: string } } }
+function projectSessions(workspace: string, agents: readonly PanelAgent[]) {
+  const root = canonicalWorkspace(workspace), sessions = new Map<string, { id: string; label: string }>()
+  for (const agent of agents) {
+    const header = agent.session?.header
+    if (!header?.id || !header.cwd) continue
+    try { if (canonicalWorkspace(header.cwd) === root) sessions.set(header.id, { id: header.id, label: header.title || header.id }) } catch { /* stale host workspace */ }
+  }
+  for (const project of listProjects({ workspace: root })) {
+    const ids = [project.todoSource?.sessionId, ...project.tasks.map(t => t.coordination?.owner)]
+    for (const id of ids) if (id && !sessions.has(id)) sessions.set(id, { id, label: id })
+  }
+  return [...sessions.values()].sort((a, b) => a.label.localeCompare(b.label))
+}
+export function createProjectsHandler(agents: () => readonly PanelAgent[] = () => []) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     try {
       if (request.method === 'GET') {
@@ -340,7 +381,7 @@ export function createProjectsHandler() {
         const projectId = url.searchParams.get('projectId')
         if (projectId !== null) {
           if (!workspace) throw new LedgerApiError('workspace 是必需的')
-          send(response, 200, { ok: true, project: getProject(workspace, projectId), overview: projectOverview(workspace, projectId) })
+          send(response, 200, { ok: true, project: getProject(workspace, projectId), overview: projectPanelOverview(workspace, projectId), sessions: projectSessions(workspace, agents()) })
         } else {
           send(response, 200, { ok: true, projects: listProjects({ workspace, query: url.searchParams.get('query') ?? undefined }) })
         }
@@ -350,12 +391,48 @@ export function createProjectsHandler() {
       assertMutationRequest(request)
       const body = await readJson(request)
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new LedgerApiError('请求体必须是 JSON 对象')
-      const result = await projectAction(body, undefined, 'forge-projects-http')
-      const action = (body as Record<string, unknown>).action
+      const { operationId, ...input } = body as Record<string, unknown>, action = input.action
+      const execute = () => action === 'task_manage'
+        ? projectPanelTaskAction({ ...input, action: 'task_update' }, projectSessions(String(input.workspace), agents()).map(s => s.id))
+        : projectAction(input, undefined, 'forge-projects-http')
+      let result
+      if (operationId !== undefined) {
+        if (['list', 'get', 'overview'].includes(String(action))) throw new LedgerApiError('读取不需要 operationId')
+        const exec = { agent: { session: { header: { cwd: String(input.workspace), id: 'forge-projects-http' } } } }
+        const recorded = await runOperation(operationId, 'ff_project', input, exec, async () => {
+          const project = await execute() as Project
+          return { project: { id: project.id, revision: project.revision }, taskId: input.taskId, taskAction: input.taskAction }
+        })
+        result = getProject(String(input.workspace), (recorded.value as { project: { id: string } }).project.id)
+      } else result = await execute()
       send(response, 200, { ok: true, ...(action === 'list' ? { projects: result } : action === 'overview' ? { overview: result } : { project: result }) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       send(response, error instanceof LedgerApiError ? error.status : /revision conflict/i.test(message) ? 409 : 400, { ok: false, error: message })
+    }
+  }
+}
+
+export function createOperationsHandler() {
+  return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    try {
+      if (request.method === 'GET') {
+        const url = new URL(request.url ?? '/', 'http://localhost'), workspace = url.searchParams.get('workspace') ?? ''
+        if (!path.isAbsolute(workspace)) throw new LedgerApiError('workspace 必须是绝对路径')
+        const id = url.searchParams.get('operationId')
+        send(response, 200, { ok: true, ...(id ? inspectOperation(workspace, id, Number(url.searchParams.get('offset') ?? 0), url.searchParams.get('snapshot') ?? undefined)
+          : listOperationRecords(workspace, url.searchParams.get('projectId') ?? undefined, url.searchParams.get('cursor') ?? undefined)) })
+        return
+      }
+      if (request.method !== 'POST') { send(response, 405, { ok: false, error: '只支持 GET 与 POST' }); return }
+      assertMutationRequest(request)
+      const body = await readJson(request) as Record<string, unknown>
+      if (!body || Array.isArray(body) || body.action !== 'cancel' || Object.keys(body).some(k => !['action', 'workspace', 'operationId'].includes(k))
+        || typeof body.workspace !== 'string' || !path.isAbsolute(body.workspace)) throw new LedgerApiError('无效的取消请求')
+      send(response, 200, { ok: true, operation: cancelOperation(body.workspace, body.operationId) })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      send(response, error instanceof LedgerApiError ? error.status : /snapshot changed/.test(message) ? 409 : 400, { ok: false, error: message })
     }
   }
 }
@@ -371,7 +448,7 @@ export function apply(ctx: Context): void {
     yield host.webServer.register({
       kind: 'exact',
       path: CONFIG_PATH,
-      handler: createConfigHandler(() => host.configEditor),
+      handler: createConfigHandler(() => host.configEditor, () => optionalHostService<{ active: boolean }>(host, 'forgeHarnessmm')?.active === true),
     })
     yield host.webServer.register({
       kind: 'exact',
@@ -383,7 +460,8 @@ export function apply(ctx: Context): void {
         return createExecutionGuard(provider, {}, policy)(exec, args, tool)
       } }),
     })
-    yield host.webServer.register({ kind: 'exact', path: '/forge-projects', handler: createProjectsHandler() })
+    yield host.webServer.register({ kind: 'exact', path: '/forge-projects', handler: createProjectsHandler(() => optionalHostService<{ list(): PanelAgent[] }>(host, 'agents')?.list() ?? []) })
+    yield host.webServer.register({ kind: 'exact', path: '/forge-operations', handler: createOperationsHandler() })
     yield host.webServer.register({ kind: 'exact', path: GIT_PATH, handler: createGitHandler(() => optionalHostService<SubprocessLike>(host, 'subprocess')) })
   }, 'dsh-forge: config and ledger routes')
 }

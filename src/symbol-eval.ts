@@ -36,6 +36,8 @@ export function createSymbolEvaluator(host: EvalServices) {
       runtime: { type: 'string', description: 'Optional absolute executable. Defaults to node, workspace .venv Python then python, or cargo.' },
       timeoutMs: { type: 'integer', description: 'Total deadline: default 5000 (Rust 100000), max 110000.' },
       testTarget: { type: 'string', description: 'Rust: disambiguate Cargo target name.' },
+      package: { type: 'string', description: 'Rust: Cargo package name or ID containing the selected source.' },
+      features: { type: 'array', items: { type: 'string' }, description: 'Rust: Cargo features for this run; recorded with the evidence.' },
       resultId: { type: 'string', description: 'Read stored evidence instead of running. Session-scoped; expires after 30 minutes or eviction (16 runs / 16 MiB).' },
       offset: { type: 'integer', description: 'Evidence UTF-16 offset, default 0; use returned nextOffset.' },
     },
@@ -44,7 +46,7 @@ export function createSymbolEvaluator(host: EvalServices) {
     isConcurrencySafe: () => false,
     dispose() { processes.dispose(); records.clear(); retainedBytes = 0 },
     async execute(args: Record<string, unknown>, exec?: ForgeExec): Promise<Record<string, unknown>> {
-      if (Object.keys(args).some(k => !['path', 'symbol', 'line', 'args', 'kwargs', 'setup', 'runtime', 'timeoutMs', 'testTarget', 'resultId', 'offset'].includes(k))) throw new Error('unrelated parameter for action=eval')
+      if (Object.keys(args).some(k => !['path', 'symbol', 'line', 'args', 'kwargs', 'setup', 'runtime', 'timeoutMs', 'testTarget', 'package', 'features', 'resultId', 'offset'].includes(k))) throw new Error('unrelated parameter for action=eval')
       exec?.signal?.throwIfAborted(); prune()
       const scope = scopeOf(exec)
       if (args.resultId !== undefined) {
@@ -69,7 +71,9 @@ export function createSymbolEvaluator(host: EvalServices) {
       if (!['function', 'method', 'variable', 'field'].includes(symbol.kind)) throw new Error('selected symbol is not a callable declaration')
       if (args.setup !== undefined && (typeof args.setup !== 'string' || Buffer.byteLength(args.setup) > 65536 || args.args !== undefined)) throw new Error('setup must be a body <=64 KiB and cannot accompany args')
       if (parsed.lang !== 'python' && args.kwargs !== undefined) throw new Error('kwargs is Python-only')
-      if (parsed.lang !== 'rust' && args.testTarget !== undefined) throw new Error('testTarget is Rust-only')
+      if (parsed.lang !== 'rust' && ['testTarget', 'package', 'features'].some(k => args[k] !== undefined)) throw new Error('testTarget, package and features are Rust-only')
+      for (const key of ['testTarget', 'package']) if (args[key] !== undefined && (typeof args[key] !== 'string' || !String(args[key]).trim() || String(args[key]).length > 512)) throw new Error(`${key} must be a nonempty string of at most 512 characters`)
+      if (args.features !== undefined && (!Array.isArray(args.features) || args.features.length > 64 || args.features.some(f => typeof f !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_./+-]{0,127}$/.test(f)))) throw new Error('features must be at most 64 Cargo feature names')
       if (parsed.lang === 'rust' && ['args', 'kwargs', 'setup'].some(k => args[k] !== undefined)) throw new Error('Rust supports existing tests only, without args/setup')
       const arguments_ = jsonInput(args.args, [], true), kwargs = jsonInput(args.kwargs, {}, false)
       const timeoutMs = args.timeoutMs ?? (parsed.lang === 'rust' ? 100000 : 5000)
@@ -82,7 +86,9 @@ export function createSymbolEvaluator(host: EvalServices) {
       const started = Date.now()
       let details: Record<string, unknown>
       try {
-        if (parsed.lang === 'rust') details = await evalRust(processes, file, symbol.qualifiedName, runtime, cwd, exec, signal, args.testTarget as string | undefined)
+        if (parsed.lang === 'rust') details = await evalRust(processes, file, symbol.qualifiedName, runtime, cwd, exec, signal, {
+          target: args.testTarget as string | undefined, package: args.package as string | undefined, features: args.features as string[] | undefined,
+        })
         else {
           const marker = `FORGE_${randomBytes(18).toString('hex')}:`
           const worker = fileURLToPath(new URL(parsed.lang === 'python' ? './eval-worker.py' : './eval-worker.cjs', import.meta.url))

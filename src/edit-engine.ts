@@ -300,13 +300,15 @@ function inferOp(step: EditStep): EditOp | null {
 
 /** Validate intent before either the line planner or automatic inline matching. */
 function stepShapeError(step: EditStep, op: EditOp): string | null {
+  // These hints are the only place a rejected step is explained, so they must
+  // name the fields the schema actually accepts. `op` is not one of them.
   const shapes = {
-    target: '{find:"old",replaceWith:"new"} (op omitted or target)',
-    replace: '{op:"replace",start:1,text:"new"}',
-    insert: '{op:"insert",after:0,text:"new"}',
-    delete: '{op:"delete",start:1}',
+    target: '{find:"old",replaceWith:"new"}',
+    replace: '{start:1,text:"new"}',
+    insert: '{after:0,text:"new"}',
+    delete: '{start:1}',
   }
-  if (!Object.hasOwn(shapes, op)) return 'op must be target, replace, insert or delete; text matching uses {find,replaceWith}'
+  if (!Object.hasOwn(shapes, op)) return `a step is one of ${Object.values(shapes).join(', ')}`
   const conflicts: Array<keyof EditStep> = op === 'target' ? ['start', 'end', 'after', 'text']
     : op === 'insert' ? ['find', 'replaceWith', 'start', 'end']
     : op === 'delete' ? ['find', 'replaceWith', 'after', 'text'] : ['find', 'replaceWith', 'after']
