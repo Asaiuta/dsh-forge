@@ -401,7 +401,8 @@ scenario('04', '输出四态 content/files/count/summary',
 // --- 5. empty-page absence diagnosis -------------------------------------------
 // The token is assembled at runtime: written verbatim it would live in THIS
 // file, and this file is part of the searched corpus.
-const ABSENT_TOKEN = ['zzqq', 'totally', 'absent', 'token'].join('_')
+const ABSENT_TOKEN = ['zzqq', 'totally', 'absent', 'token', Date.now().toString(36)].join('_')
+  // unique per run: a fixed literal once shipped in rust_indexer test source and the corpus stopped being absent
 scenario('05', '空页缺席诊断',
   async (st) => {
     const exec = execAt(NG_ROOT)

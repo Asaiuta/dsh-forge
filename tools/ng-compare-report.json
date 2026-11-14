@@ -1,11 +1,11 @@
 {
   "meta": {
-    "startedAt": "2026-11-14T10:29:42.318Z",
+    "startedAt": "2026-11-14T10:36:55.409Z",
     "corpusRoot": "D:\\AI\\dsh-plugins\\dsh-forge-ng",
     "exe": "D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe",
     "exePresent": true,
-    "finishedAt": "2026-11-14T10:29:55.578Z",
-    "totalDurationMs": 13239,
+    "finishedAt": "2026-11-14T10:37:05.710Z",
+    "totalDurationMs": 10299,
     "tokenMeter": "js-tiktoken o200k_base",
     "oldSide": "mother repo D:\\AI\\dsh-plugins\\dsh-forge (lib/ + src transform-types for ff_read/ff_glob)",
     "newSide": "forge-core sidecar D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (protocol v2)",
@@ -24,7 +24,7 @@
           "weakAnnotated": true,
           "fuzzyHit": "tools/ng-compare.mjs"
         },
-        "durationMs": 466
+        "durationMs": 324
       },
       "new": {
         "pass": true,
@@ -34,7 +34,7 @@
         "detail": {
           "fuzzyHit": "tools/ng-compare.mjs"
         },
-        "durationMs": 72
+        "durationMs": 27
       },
       "delta": {
         "tokens": -670,
@@ -55,7 +55,7 @@
           "included": 30,
           "withoutExclusion": 31
         },
-        "durationMs": 118
+        "durationMs": 67
       },
       "new": {
         "pass": true,
@@ -65,7 +65,7 @@
         "detail": {
           "included": 30
         },
-        "durationMs": 22
+        "durationMs": 17
       },
       "delta": {
         "tokens": -418,
@@ -88,24 +88,24 @@
           "regex": 28,
           "multi": 30
         },
-        "durationMs": 121
+        "durationMs": 85
       },
       "new": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 19207,
-        "tokens": 5430,
+        "renderedBytes": 13671,
+        "tokens": 3769,
         "detail": {
-          "fuzzy": 50,
+          "fuzzy": 36,
           "plain": 22,
           "regex": 28,
           "multi": 43
         },
-        "durationMs": 176
+        "durationMs": 119
       },
       "delta": {
-        "tokens": 2192,
-        "renderedBytes": 7665,
+        "tokens": 531,
+        "renderedBytes": 2129,
         "calls": 0,
         "passChange": "pass→pass"
       }
@@ -123,22 +123,22 @@
           "counts": 46,
           "totalMatched": 115
         },
-        "durationMs": 282
+        "durationMs": 100
       },
       "new": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 14413,
-        "tokens": 4257,
+        "renderedBytes": 9505,
+        "tokens": 2805,
         "detail": {
-          "files": 57,
-          "totalMatched": 134
+          "files": 44,
+          "totalMatched": 108
         },
-        "durationMs": 187
+        "durationMs": 119
       },
       "delta": {
-        "tokens": 2678,
-        "renderedBytes": 9265,
+        "tokens": 1226,
+        "renderedBytes": 4357,
         "calls": 0,
         "passChange": "pass→pass"
       }
@@ -156,22 +156,24 @@
           "globShapeNote": true,
           "absentNote": true
         },
-        "durationMs": 248
+        "durationMs": 108
       },
       "new": {
-        "pass": false,
-        "calls": 0,
-        "renderedBytes": 0,
-        "tokens": 0,
-        "error": "absent-token diagnosis missing: \nlib-ng/index.js.map:4:   \"sourcesContent\": [\"/** The SDK boundary: failures use its exception channel, successful values are lossless JSON. */\\nimport { defineTool, type ParameterSchemaSpec, type Val",
-        "detail": {},
-        "durationMs": 87
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 24,
+        "tokens": 8,
+        "detail": {
+          "scopeNote": true,
+          "absentNote": true
+        },
+        "durationMs": 51
       },
       "delta": {
-        "tokens": -691,
-        "renderedBytes": -1838,
-        "calls": -3,
-        "passChange": "pass→fail"
+        "tokens": -683,
+        "renderedBytes": -1814,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -186,7 +188,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 1008
+        "durationMs": 300
       },
       "new": {
         "pass": true,
@@ -197,7 +199,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 127
+        "durationMs": 76
       },
       "delta": {
         "tokens": -65,
@@ -218,7 +220,7 @@
           "totalLines": 1483,
           "pages": 2
         },
-        "durationMs": 290
+        "durationMs": 104
       },
       "new": {
         "pass": true,
@@ -229,7 +231,7 @@
           "pages": 2,
           "revision": "bf25ce1b8879"
         },
-        "durationMs": 118
+        "durationMs": 88
       },
       "delta": {
         "tokens": 2,
@@ -249,7 +251,7 @@
         "detail": {
           "symbolLines": "73-120"
         },
-        "durationMs": 184
+        "durationMs": 121
       },
       "new": {
         "pass": true,
@@ -259,7 +261,7 @@
         "detail": {
           "symbol": "createSearchTool"
         },
-        "durationMs": 26
+        "durationMs": 9
       },
       "delta": {
         "tokens": -29,
@@ -280,7 +282,7 @@
           "items": 4,
           "renderedBytes": 3493
         },
-        "durationMs": 18
+        "durationMs": 12
       },
       "new": {
         "pass": true,
@@ -290,7 +292,7 @@
         "detail": {
           "items": 3
         },
-        "durationMs": 9
+        "durationMs": 6
       },
       "delta": {
         "tokens": -555,
@@ -311,7 +313,7 @@
           "batch": 1,
           "applied": 5
         },
-        "durationMs": 219
+        "durationMs": 88
       },
       "new": {
         "pass": true,
@@ -321,7 +323,7 @@
         "detail": {
           "applied": 5
         },
-        "durationMs": 48
+        "durationMs": 32
       },
       "delta": {
         "tokens": -113,
@@ -342,7 +344,7 @@
           "calls": 3,
           "note": "single-file tool: N files cost N rounds"
         },
-        "durationMs": 526
+        "durationMs": 199
       },
       "new": {
         "pass": true,
@@ -353,7 +355,7 @@
           "calls": 1,
           "note": "files+steps batch: 1 round"
         },
-        "durationMs": 77
+        "durationMs": 55
       },
       "delta": {
         "tokens": -187,
@@ -373,7 +375,7 @@
         "detail": {
           "drift": 16
         },
-        "durationMs": 332
+        "durationMs": 125
       },
       "new": {
         "pass": true,
@@ -383,7 +385,7 @@
         "detail": {
           "drift": 16
         },
-        "durationMs": 51
+        "durationMs": 33
       },
       "delta": {
         "tokens": -88,
@@ -399,12 +401,12 @@
         "pass": true,
         "calls": 2,
         "renderedBytes": 539,
-        "tokens": 184,
+        "tokens": 178,
         "detail": {
           "ticket": true,
           "candidates": 2
         },
-        "durationMs": 618
+        "durationMs": 142
       },
       "new": {
         "pass": true,
@@ -414,10 +416,10 @@
         "detail": {
           "ticket": true
         },
-        "durationMs": 90
+        "durationMs": 42
       },
       "delta": {
-        "tokens": -38,
+        "tokens": -32,
         "renderedBytes": -158,
         "calls": 0,
         "passChange": "pass→pass"
@@ -430,12 +432,12 @@
         "pass": true,
         "calls": 4,
         "renderedBytes": 1126,
-        "tokens": 333,
+        "tokens": 338,
         "detail": {
           "rounds": 4,
           "note": "CAS needs a trace capture round (snapshotId), not a read receipt"
         },
-        "durationMs": 490
+        "durationMs": 3782
       },
       "new": {
         "pass": true,
@@ -446,10 +448,10 @@
           "rounds": 3,
           "note": "read receipt carries revision: zero extra rounds"
         },
-        "durationMs": 53
+        "durationMs": 37
       },
       "delta": {
-        "tokens": 32,
+        "tokens": 27,
         "renderedBytes": -103,
         "calls": 0,
         "passChange": "pass→pass"
@@ -466,7 +468,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 73
+        "durationMs": 51
       },
       "new": {
         "pass": true,
@@ -476,7 +478,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 26
+        "durationMs": 34
       },
       "delta": {
         "tokens": 41,
@@ -496,7 +498,7 @@
         "detail": {
           "items": 1
         },
-        "durationMs": 172
+        "durationMs": 86
       },
       "new": {
         "pass": true,
@@ -506,7 +508,7 @@
         "detail": {
           "items": 1
         },
-        "durationMs": 55
+        "durationMs": 43
       },
       "delta": {
         "tokens": -30,
@@ -527,7 +529,7 @@
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 221
+        "durationMs": 121
       },
       "new": {
         "pass": true,
@@ -538,7 +540,7 @@
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 65
+        "durationMs": 51
       },
       "delta": {
         "tokens": 17,
@@ -558,7 +560,7 @@
         "detail": {
           "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（20） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
         },
-        "durationMs": 2455
+        "durationMs": 1312
       },
       "new": {
         "pass": true,
@@ -568,7 +570,7 @@
         "detail": {
           "renderedHead": "rust_indexer/src/main.rs (rust)\n  absence -> rust_indexer/src/absence.rs\n  budget -> rust_indexer/src/budget.rs\n  candidates -> rust_indexer/src/candidates.rs\n "
         },
-        "durationMs": 68
+        "durationMs": 34
       },
       "delta": {
         "tokens": -1250,
@@ -590,7 +592,7 @@
           "hits": 150,
           "page1Bytes": 1307
         },
-        "durationMs": 219
+        "durationMs": 124
       },
       "new": {
         "pass": true,
@@ -601,7 +603,7 @@
           "pages": 5,
           "hits": 150
         },
-        "durationMs": 98
+        "durationMs": 87
       },
       "delta": {
         "tokens": -2,
@@ -633,7 +635,7 @@
             "guidance": 377
           }
         },
-        "durationMs": 2591
+        "durationMs": 1476
       },
       "new": {
         "pass": true,
@@ -647,7 +649,7 @@
           "residentTokens": 2181,
           "residentBytes": 9865
         },
-        "durationMs": 437
+        "durationMs": 221
       },
       "delta": {
         "tokens": -6070,
