@@ -1,7 +1,7 @@
 /** Bounded UTF-8 reads shared by batch source reads and executable targets. */
 import { createHash } from 'node:crypto'
 import { readBoundedFile } from './fs-paths.ts'
-import { observedRead, type ForgeExec } from './core.ts'
+import { observedRead, type ForgeExec } from './write-gates.ts'
 import { findSymbol, normalizeText, parseFile, type ParsedFile, type AstSymbol } from './ast.ts'
 
 export const SOURCE_BYTES = 2 * 1024 * 1024

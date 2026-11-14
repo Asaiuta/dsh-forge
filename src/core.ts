@@ -135,17 +135,7 @@ export { withNativeWrite } from './write-gates.ts'
  * @param read - reader taking the resolved path the host wants read.
  * @returns whatever `read` returned.
  */
-export async function observedRead<T>(
-  exec: ForgeExec | undefined,
-  file: string,
-  read: (path: string) => T | Promise<T>,
-): Promise<T> {
-  if (!exec?.beginNativeRead) return read(file)
-  const observed = await exec.beginNativeRead(file)
-  const value = await read(observed.path)
-  await observed.finish()
-  return value
-}
+export { observedRead } from './write-gates.ts'
 
 /** Same resolution the built-in fs-search tools use. */
 export { workdirOf } from './write-gates.ts'
@@ -612,11 +602,9 @@ export const CONTEXT_MAX = 20
 export const TIME_BUDGET_DEFAULT_MS = 10_000
 export const FILTER_MAX_EXTRA_PAGES = 20
 
-export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
-  const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : Number.NaN
-  if (Number.isNaN(n)) return fallback
-  return Math.min(max, Math.max(min, n))
-}
+export { clampInt } from './grep-shared.ts'
+import { clampInt as _clampInt } from './grep-shared.ts'
+const clampInt = _clampInt
 
 // ---------------------------------------------------------------------------
 // Query→file memory (ledger → fff feedback, the 1+1>2 weld)
@@ -630,23 +618,7 @@ export function clampInt(value: unknown, fallback: number, min: number, max: num
  * so nothing synthetic enters the learning data. Bounded, in-memory, per
  * process.
  */
-const queryMemory = new Map<string, { query: string; ts: number }>()
-const QUERY_MEMORY_MAX = 200
-
-export function noteQueryHit(absPath: string, query: string): void {
-  const key = path.resolve(absPath).toLowerCase()
-  queryMemory.delete(key)
-  queryMemory.set(key, { query, ts: Date.now() })
-  if (queryMemory.size > QUERY_MEMORY_MAX) {
-    const first = queryMemory.keys().next().value
-    if (first !== undefined) queryMemory.delete(first)
-  }
-}
-
-export function takeQueryFor(absPath: string): string | null {
-  const key = path.resolve(absPath).toLowerCase()
-  return queryMemory.get(key)?.query ?? null
-}
+export { noteQueryHit, takeQueryFor } from './query-memory.ts'
 
 // ---------------------------------------------------------------------------
 // Per-file write lock (same-file edit serialization) — implementation lives in

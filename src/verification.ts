@@ -26,7 +26,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
-import { withFileLock } from './core.ts'
+import { withFileLock } from './write-gates.ts'
 import { atomicWrite, storeFor, type StorePaths } from './ledger.ts'
 import { candidateSetDrift } from './trace-candidates.ts'
 

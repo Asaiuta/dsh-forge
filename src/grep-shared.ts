@@ -24,3 +24,9 @@ export interface GrepItem {
   frecency: number
   context?: Array<{ line: number; text: string; before: boolean }>
 }
+
+/** Truncate-to-int clamp with fallback; unspecified or NaN yields the fallback. */
+export function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.trunc(value) : Number.NaN
+  return Number.isNaN(n) ? fallback : Math.min(max, Math.max(min, n))
+}

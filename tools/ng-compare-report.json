@@ -1,15 +1,15 @@
 {
   "meta": {
-    "startedAt": "2026-11-14T10:59:06.891Z",
+    "startedAt": "2026-11-14T11:10:03.386Z",
     "corpusRoot": "D:\\AI\\dsh-plugins\\dsh-forge-ng",
     "exe": "D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe",
     "exePresent": true,
-    "finishedAt": "2026-11-14T10:59:21.625Z",
-    "totalDurationMs": 14719,
+    "finishedAt": "2026-11-14T11:10:19.019Z",
+    "totalDurationMs": 15630,
     "tokenMeter": "js-tiktoken o200k_base",
     "oldSide": "mother repo D:\\AI\\dsh-plugins\\dsh-forge (lib/ + src transform-types for ff_read/ff_glob)",
     "newSide": "forge-core sidecar D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (protocol v2)",
-    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (4055 files) + temp copies for write scenarios"
+    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (4057 files) + temp copies for write scenarios"
   },
   "scenarios": [
     {
@@ -24,7 +24,7 @@
           "weakAnnotated": true,
           "fuzzyHit": "tools/ng-compare-report.json"
         },
-        "durationMs": 546
+        "durationMs": 432
       },
       "new": {
         "pass": true,
@@ -34,7 +34,7 @@
         "detail": {
           "fuzzyHit": "tools/ng-compare.mjs"
         },
-        "durationMs": 85
+        "durationMs": 55
       },
       "delta": {
         "tokens": -627,
@@ -55,7 +55,7 @@
           "included": 30,
           "withoutExclusion": 31
         },
-        "durationMs": 117
+        "durationMs": 191
       },
       "new": {
         "pass": true,
@@ -65,7 +65,7 @@
         "detail": {
           "included": 30
         },
-        "durationMs": 21
+        "durationMs": 22
       },
       "delta": {
         "tokens": -418,
@@ -80,15 +80,15 @@
       "old": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 11438,
-        "tokens": 3199,
+        "renderedBytes": 11370,
+        "tokens": 3179,
         "detail": {
           "fuzzy": 30,
           "plain": 22,
           "regex": 28,
           "multi": 30
         },
-        "durationMs": 107
+        "durationMs": 144
       },
       "new": {
         "pass": true,
@@ -101,11 +101,11 @@
           "regex": 28,
           "multi": 43
         },
-        "durationMs": 201
+        "durationMs": 188
       },
       "delta": {
-        "tokens": 570,
-        "renderedBytes": 2233,
+        "tokens": 590,
+        "renderedBytes": 2301,
         "calls": 0,
         "passChange": "pass→pass"
       }
@@ -116,29 +116,29 @@
       "old": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 5160,
-        "tokens": 1591,
+        "renderedBytes": 5169,
+        "tokens": 1577,
         "detail": {
           "files": 46,
           "counts": 46,
           "totalMatched": 115
         },
-        "durationMs": 130
+        "durationMs": 162
       },
       "new": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 9505,
-        "tokens": 2805,
+        "renderedBytes": 9530,
+        "tokens": 2811,
         "detail": {
           "files": 44,
           "totalMatched": 108
         },
-        "durationMs": 200
+        "durationMs": 209
       },
       "delta": {
-        "tokens": 1214,
-        "renderedBytes": 4345,
+        "tokens": 1234,
+        "renderedBytes": 4361,
         "calls": 0,
         "passChange": "pass→pass"
       }
@@ -149,14 +149,14 @@
       "old": {
         "pass": true,
         "calls": 3,
-        "renderedBytes": 1844,
-        "tokens": 691,
+        "renderedBytes": 1854,
+        "tokens": 694,
         "detail": {
           "scopeNote": true,
           "globShapeNote": true,
           "absentNote": true
         },
-        "durationMs": 135
+        "durationMs": 147
       },
       "new": {
         "pass": true,
@@ -167,11 +167,11 @@
           "scopeNote": true,
           "absentNote": true
         },
-        "durationMs": 82
+        "durationMs": 80
       },
       "delta": {
-        "tokens": -683,
-        "renderedBytes": -1820,
+        "tokens": -686,
+        "renderedBytes": -1830,
         "calls": -1,
         "passChange": "pass→pass"
       }
@@ -188,7 +188,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 365
+        "durationMs": 6206
       },
       "new": {
         "pass": true,
@@ -199,7 +199,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 125
+        "durationMs": 131
       },
       "delta": {
         "tokens": -65,
@@ -214,24 +214,24 @@
       "old": {
         "pass": true,
         "calls": 2,
-        "renderedBytes": 97316,
-        "tokens": 24400,
+        "renderedBytes": 97350,
+        "tokens": 24391,
         "detail": {
-          "totalLines": 1483,
+          "totalLines": 1475,
           "pages": 2
         },
-        "durationMs": 156
+        "durationMs": 145
       },
       "new": {
         "pass": true,
         "calls": 2,
-        "renderedBytes": 97318,
-        "tokens": 24402,
+        "renderedBytes": 97352,
+        "tokens": 24393,
         "detail": {
           "pages": 2,
-          "revision": "bf25ce1b8879"
+          "revision": "06556683fb88"
         },
-        "durationMs": 206
+        "durationMs": 126
       },
       "delta": {
         "tokens": 2,
@@ -251,7 +251,7 @@
         "detail": {
           "symbolLines": "73-120"
         },
-        "durationMs": 116
+        "durationMs": 96
       },
       "new": {
         "pass": true,
@@ -261,7 +261,7 @@
         "detail": {
           "symbol": "createSearchTool"
         },
-        "durationMs": 32
+        "durationMs": 29
       },
       "delta": {
         "tokens": -29,
@@ -276,26 +276,26 @@
       "old": {
         "pass": true,
         "calls": 1,
-        "renderedBytes": 3493,
-        "tokens": 975,
+        "renderedBytes": 3585,
+        "tokens": 1013,
         "detail": {
           "items": 4,
-          "renderedBytes": 3493
+          "renderedBytes": 3585
         },
         "durationMs": 14
       },
       "new": {
         "pass": true,
         "calls": 1,
-        "renderedBytes": 1151,
-        "tokens": 420,
+        "renderedBytes": 1243,
+        "tokens": 456,
         "detail": {
           "items": 3
         },
-        "durationMs": 8
+        "durationMs": 11
       },
       "delta": {
-        "tokens": -555,
+        "tokens": -557,
         "renderedBytes": -2342,
         "calls": 0,
         "passChange": "pass→pass"
@@ -313,7 +313,7 @@
           "batch": 1,
           "applied": 5
         },
-        "durationMs": 124
+        "durationMs": 121
       },
       "new": {
         "pass": true,
@@ -323,7 +323,7 @@
         "detail": {
           "applied": 5
         },
-        "durationMs": 46
+        "durationMs": 74
       },
       "delta": {
         "tokens": -113,
@@ -344,7 +344,7 @@
           "calls": 3,
           "note": "single-file tool: N files cost N rounds"
         },
-        "durationMs": 312
+        "durationMs": 280
       },
       "new": {
         "pass": true,
@@ -355,7 +355,7 @@
           "calls": 1,
           "note": "files+steps batch: 1 round"
         },
-        "durationMs": 71
+        "durationMs": 82
       },
       "delta": {
         "tokens": -187,
@@ -375,7 +375,7 @@
         "detail": {
           "drift": 16
         },
-        "durationMs": 5121
+        "durationMs": 202
       },
       "new": {
         "pass": true,
@@ -385,7 +385,7 @@
         "detail": {
           "drift": 16
         },
-        "durationMs": 42
+        "durationMs": 48
       },
       "delta": {
         "tokens": -87,
@@ -401,25 +401,25 @@
         "pass": true,
         "calls": 2,
         "renderedBytes": 539,
-        "tokens": 182,
+        "tokens": 178,
         "detail": {
           "ticket": true,
           "candidates": 2
         },
-        "durationMs": 162
+        "durationMs": 232
       },
       "new": {
         "pass": true,
         "calls": 2,
         "renderedBytes": 381,
-        "tokens": 149,
+        "tokens": 144,
         "detail": {
           "ticket": true
         },
-        "durationMs": 63
+        "durationMs": 64
       },
       "delta": {
-        "tokens": -33,
+        "tokens": -34,
         "renderedBytes": -158,
         "calls": 0,
         "passChange": "pass→pass"
@@ -432,26 +432,26 @@
         "pass": true,
         "calls": 4,
         "renderedBytes": 1126,
-        "tokens": 337,
+        "tokens": 341,
         "detail": {
           "rounds": 4,
           "note": "CAS needs a trace capture round (snapshotId), not a read receipt"
         },
-        "durationMs": 433
+        "durationMs": 438
       },
       "new": {
         "pass": true,
         "calls": 4,
         "renderedBytes": 1023,
-        "tokens": 369,
+        "tokens": 365,
         "detail": {
           "rounds": 3,
           "note": "read receipt carries revision: zero extra rounds"
         },
-        "durationMs": 47
+        "durationMs": 46
       },
       "delta": {
-        "tokens": 32,
+        "tokens": 24,
         "renderedBytes": -103,
         "calls": 0,
         "passChange": "pass→pass"
@@ -468,7 +468,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 63
+        "durationMs": 62
       },
       "new": {
         "pass": true,
@@ -478,7 +478,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 56
+        "durationMs": 25
       },
       "delta": {
         "tokens": 41,
@@ -498,20 +498,20 @@
         "detail": {
           "items": 1
         },
-        "durationMs": 138
+        "durationMs": 131
       },
       "new": {
         "pass": true,
         "calls": 2,
         "renderedBytes": 240,
-        "tokens": 87,
+        "tokens": 86,
         "detail": {
           "items": 1
         },
-        "durationMs": 55
+        "durationMs": 52
       },
       "delta": {
-        "tokens": -29,
+        "tokens": -30,
         "renderedBytes": -133,
         "calls": 0,
         "passChange": "pass→pass"
@@ -529,21 +529,21 @@
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 193
+        "durationMs": 218
       },
       "new": {
         "pass": true,
         "calls": 3,
         "renderedBytes": 529,
-        "tokens": 163,
+        "tokens": 161,
         "detail": {
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 66
+        "durationMs": 102
       },
       "delta": {
-        "tokens": 19,
+        "tokens": 17,
         "renderedBytes": -8,
         "calls": 0,
         "passChange": "pass→pass"
@@ -560,7 +560,7 @@
         "detail": {
           "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（21） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
         },
-        "durationMs": 1739
+        "durationMs": 1699
       },
       "new": {
         "pass": true,
@@ -570,7 +570,7 @@
         "detail": {
           "renderedHead": "rust_indexer/src/main.rs (rust)\n  absence -> rust_indexer/src/absence.rs\n  budget -> rust_indexer/src/budget.rs\n  candidates -> rust_indexer/src/candidates.rs\n "
         },
-        "durationMs": 65
+        "durationMs": 67
       },
       "delta": {
         "tokens": -1261,
@@ -592,7 +592,7 @@
           "hits": 150,
           "page1Bytes": 1307
         },
-        "durationMs": 148
+        "durationMs": 152
       },
       "new": {
         "pass": true,
@@ -603,7 +603,7 @@
           "pages": 5,
           "hits": 150
         },
-        "durationMs": 81
+        "durationMs": 77
       },
       "delta": {
         "tokens": -2,
@@ -635,7 +635,7 @@
             "guidance": 377
           }
         },
-        "durationMs": 2045
+        "durationMs": 1859
       },
       "new": {
         "pass": true,
@@ -649,7 +649,7 @@
           "residentTokens": 2413,
           "residentBytes": 10985
         },
-        "durationMs": 247
+        "durationMs": 296
       },
       "delta": {
         "tokens": -6070,

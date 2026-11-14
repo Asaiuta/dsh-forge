@@ -31,7 +31,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import { Button, IconInfoOutlineRegular, SegmentedControl, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconInfoOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS, en, zh, type ForgeKey } from './locales.ts'
 import { mountStyles } from './styles.ts'
 import { LedgerTab, type LedgerTabProps } from './ledger-tab.tsx'
@@ -67,7 +67,7 @@ const BUILTIN_GIT_TAB = 'git'
 const CONFIG_PATH = '/forge-config'
 
 interface Settings {
-  surface: 'retrieval' | 'full'; hideBuiltinTools: boolean
+  hideBuiltinTools: boolean; governPack: boolean; statusCommand: boolean
   harnessmmEnabled: boolean; harnessmmSelector: 'abstain' | 'model'
   harnessmmAvailable: boolean; harnessmmActive: boolean
 }
@@ -164,8 +164,9 @@ async function request(init?: RequestInit): Promise<Settings> {
 /** Compare only what this page writes; a reordered array is not an edit. */
 function signature(settings: Settings): string {
   return JSON.stringify({
-    surface: settings.surface,
     hideBuiltinTools: settings.hideBuiltinTools,
+    governPack: settings.governPack,
+    statusCommand: settings.statusCommand,
   })
 }
 
@@ -221,8 +222,9 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          surface: draft.surface,
           hideBuiltinTools: draft.hideBuiltinTools,
+          governPack: draft.governPack,
+          statusCommand: draft.statusCommand,
         }),
       })
       setSaved(state)
@@ -291,26 +293,29 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
       {head}
       <section className="dfg-card">
         <div className="dfg-field">
-          <span className="dfg-label">{t('surface')}</span>
-          <SegmentedControl
-            id="dfg-surface"
-            label={t('surface')}
-            value={draft.surface}
-            options={[
-              { value: 'retrieval', label: t('surfaceRetrieval') },
-              { value: 'full', label: t('surfaceFull') },
-            ]}
-            disabled={busy}
-            onChange={(next: string) => { patch({ surface: next as Settings['surface'] }) }}
-          />
-        </div>
-
-        <div className="dfg-field">
           <label className="dfg-label" htmlFor="dfg-hide-tools">
             <input id="dfg-hide-tools" type="checkbox" checked={draft.hideBuiltinTools}
               disabled={busy}
               onChange={(event) => { patch({ hideBuiltinTools: event.target.checked }) }} />
             {t('hideBuiltinTools')}
+          </label>
+        </div>
+
+        <div className="dfg-field">
+          <label className="dfg-label" htmlFor="dfg-govern-pack">
+            <input id="dfg-govern-pack" type="checkbox" checked={draft.governPack}
+              disabled={busy}
+              onChange={(event) => { patch({ governPack: event.target.checked }) }} />
+            {t('governPack')}
+          </label>
+        </div>
+
+        <div className="dfg-field">
+          <label className="dfg-label" htmlFor="dfg-status-command">
+            <input id="dfg-status-command" type="checkbox" checked={draft.statusCommand}
+              disabled={busy}
+              onChange={(event) => { patch({ statusCommand: event.target.checked }) }} />
+            {t('statusCommand')}
           </label>
         </div>
 

@@ -62,18 +62,10 @@ import type { EvalServices } from './eval-process.ts'
 
 /** The refusal half of {@link resolveBeforeEvidence}: only failures reach the reply. */
 type BeforeRejection = Extract<Awaited<ReturnType<typeof resolveBeforeEvidence>>, { ok: false }>
-import {
-  type FinderPool,
-  type ForgeExec,
-  type ToolFailure,
-  clampInt,
-  takeQueryFor,
-  withFileLock,
-  withFileLocks,
-  observedRead,
-  withNativeWrite,
-  workdirOf,
-} from './core.ts'
+import type { FinderPool } from './core.ts'
+import { clampInt } from './grep-shared.ts'
+import { takeQueryFor } from './query-memory.ts'
+import { withFileLock, withFileLocks, observedRead, withNativeWrite, workdirOf, type ForgeExec, type ToolFailure } from './write-gates.ts'
 
 function failure(error: string): ToolFailure {
   return { error }

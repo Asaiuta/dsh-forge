@@ -22,10 +22,9 @@ const zh = {
   // `dsh-blackhole` does — a slot label that differs from the heading it opens
   // reads as two different pages). `summary` is the row's one-liner, not a name.
   title: 'DSH-Forge',
-  summary: '检索工具与内置工具增强',
-  surface: '工具面',
-  surfaceRetrieval: '检索',
-  surfaceFull: '完整',
+  summary: 'Rust 检索与施工治理（forge-core sidecar）',
+  governPack: '注册治理包（history / rollback / trace / project）',
+  statusCommand: '注册 /forge-ng-status 状态命令',
   hideBuiltinTools: '可替代时隐藏内置 read / glob / grep / edit / write',
   harnessmm: 'HarnessMM',
   harnessmmInfo: 'HarnessMM 信息',
@@ -50,10 +49,9 @@ const zh = {
 
 const en = {
   title: 'DSH-Forge',
-  summary: 'Retrieval tools and built-in augmentation',
-  surface: 'Tool surface',
-  surfaceRetrieval: 'Retrieval',
-  surfaceFull: 'Full',
+  summary: 'Rust retrieval and construction governance (forge-core sidecar)',
+  governPack: 'Register the governance pack (history / rollback / trace / project)',
+  statusCommand: 'Register the /forge-ng-status command',
   hideBuiltinTools: 'Hide built-in read / glob / grep / edit / write when replaceable',
   harnessmm: 'HarnessMM',
   harnessmmInfo: 'HarnessMM information',

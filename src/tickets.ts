@@ -18,7 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { dataDir } from './core.ts'
+import { dataDir } from './data-dir.ts'
 import { atomicWrite, type BatchAttribution } from './ledger.ts'
 import type { EditStep, StepCandidate } from './edit-engine.ts'
 

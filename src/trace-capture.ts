@@ -28,7 +28,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, renameSync } from 'node:fs'
 import path from 'node:path'
-import { dataDir } from './core.ts'
+import { dataDir } from './data-dir.ts'
 import type { TraceFileFacts } from './facts.ts'
 import type { TraceConfigIdentity } from './trace-snapshot.ts'
 
