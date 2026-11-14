@@ -232,9 +232,13 @@ Get-ChildItem -LiteralPath "$env:USERPROFILE\.dsh\forge\harnessmm" -Filter '*.js
 | 参数不可变（作者后冻结；选择器无参数接口；分派前比对） | `frozen(graph)` + beforeDispatch/observe 的 canonical 比对 | ✅ |
 | 依赖尊重执行（完成映射、无环、每节点实例至多一次分派） | `after ⊆ receipts`、拓扑校验、`dispatched`/`consumed` 集合 | ✅ |
 | 选择器约束（省略轨迹/慢理由；非规范观察先弃权；回执哈希绑定） | `selectorPayload` 省略 assistant/tool；未知来源与 >32 KiB 弃权；前驱按 SHA-256 去重 | ✅（见偏差①） |
+| 运行时准入阈值（Eq.3 的运行时化：多候选要求 n − selectorCap > threshold；单候选确定性提交；n=上一真实慢调用 usage，未知放行并记录） | plugin choose 门 + `lastSlowUsage` + `admissionThresholdTokens`（默认 1024） | ✅（对齐官方桌面插件） |
+| 被替换轮次的合成 thinking 块（思考模式端点拒绝无配对 reasoning 的工具调用轮） | `SYNTHETIC_THINKING` reasoning 块 + `synthetic-thinking` 审计事件 | ✅（对齐官方桌面插件） |
+| 选择器路由覆盖（思考网关只收思考请求，需独立 provider/model） | `selectorProvider`/`selectorModel` 配置，空=复用边界请求路由 | ✅（对齐官方桌面插件） |
 | 失效边界（新输入/压缩/取消/换向/卸载/历史回退/surface 变化） | compactionFingerprint + confirmHistory + 全部 invalidate 路径 | ✅ |
 | 宿主权限/动作空间不扩大；证书只证 omission | `available` 取自当前请求工具面；分派走原链并在审批后复核 | ✅ |
 | 选择器单 token 解码 + logprob | 32 token `{"id":...}` JSON 请求 | ⚠️ 偏差① |
+| 提高出图率的作者杠杆 | 协议内含完整可模仿实例；`forge_edit`/`forge_file` 描述各带一行触发规则（常驻面 +79 tok，2,502 total） | ✅ |
 | C_removed > C_introduced / 完整任务记账 / break-even | usage 全记入审计；四臂比较协议已写入本文档 | ⚠️ 待在线四臂 |
 | 20/20/60 划分、McNemar/自助法、机制消融 | 评测方法论，非运行时代码；enabled=false 臂 + ineligible-envelope 回归覆盖部分消融 | ⚠️ 待在线 |
 | RSI 离线自改进循环 | 未实现（作者提示仅人工离线修订一次） | ❌ 有意不做 |

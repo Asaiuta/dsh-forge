@@ -15,7 +15,7 @@ import { fixturePlan, directCall } from '../../experiments/guarded-continuation/
 import { canonical, hash } from '../../src/harnessmm-graph.ts'
 import { createConfigHandler } from '../../lib/http-plugin.js'
 
-export async function runHost({ modules, mode, enabled, scenario = 'success', staged = false, selector = 'abstain', selectorReply = '{"id":"build"}', selectorSupportsOff = true, mountEntry = false, linkedProfile }) {
+export async function runHost({ modules, mode, enabled, scenario = 'success', staged = false, selector = 'abstain', selectorReply = '{"id":"build"}', selectorSupportsOff = true, mountEntry = false, linkedProfile, admissionThresholdTokens }) {
   const load = name => import(pathToFileURL(path.join(modules, name, 'lib/index.js')))
   const [cordis, sdk, tools, prompts, agents, sessions, projections, loops, native, ptc, runtime, subprocess, filesystem, sandbox, policyPlugin] = await Promise.all([
     'cordis', 'dsh-llm', 'dsh-tools', 'dsh-system-prompt', 'dsh-agent', 'dsh-session', 'dsh-session-projection', 'dsh-agent-loop',
@@ -169,7 +169,7 @@ export async function runHost({ modules, mode, enabled, scenario = 'success', st
         harnessTransitions.push({ enabled: desired, active: payload.state.harnessmmActive, authorSections: sections.length })
       }
       await verifySelectorSaves(true)
-    } else if (enabled) disposeHarness = installHarness(host, { enabled, selector }, sdk, () => ({ audit: event => audit.push(event), close() {} }))
+    } else if (enabled) disposeHarness = installHarness(host, { enabled, selector, ...(admissionThresholdTokens !== undefined ? { admissionThresholdTokens } : {}) }, sdk, () => ({ audit: event => audit.push(event), close() {} }))
     assert.equal(prompts.renderPrompt(await host.systemPrompt.assemble()), enabled ? basePrompt + '\n\n' + AUTHOR_INSTRUCTIONS : basePrompt)
     const plan = fixturePlan()
     const rows = plan.nodes.map(n => ({ id: n.id, action: { name: n.tool, args: n.args }, accept: [{ path: ['value', ...n.accept.field], equals: n.accept.equals }], watches: n.watch ?? [] }))

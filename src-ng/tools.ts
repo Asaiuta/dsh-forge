@@ -239,7 +239,7 @@ const EDIT_PARAMETERS: ParameterSchemaSpec = {
 export function createEditTool(sidecar: Sidecar, _execProps: ExecProps) {
   return {
     name: 'forge_edit',
-    description: 'Batch independent edits in ONE call: {path,steps:[...]} or files:[{path,steps}] for 1-10 files. Block matching tolerates indentation; expect re-anchors ±20 lines; ambiguity writes nothing and returns a ticket. revision (from forge_read) makes the write content-bound.',
+    description: 'Batch independent edits in ONE call: {path,steps:[...]} or files:[{path,steps}] for 1-10 files. Block matching tolerates indentation; expect re-anchors ±20 lines; ambiguity writes nothing and returns a ticket. revision (from forge_read) makes the write content-bound. If a later action is already fully determined (a known verification command or follow-up write), also author <forge_edg>{...}</forge_edg> in reply text beside this call per the HarnessMM author protocol.',
     parameters: EDIT_PARAMETERS,
     output: {
       schema: {

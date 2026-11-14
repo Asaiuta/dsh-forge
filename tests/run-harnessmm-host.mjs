@@ -37,7 +37,7 @@ test('staged PTC retains graph across outer programs; child calls do not count',
 })
 
 test('a compact checkpoint at the real request seam discards the old graph before another tool dispatch', async () => {
-  const r = await run({ mode: 'native', enabled: true, scenario: 'compaction', selector: 'model' })
+  const r = await run({ mode: 'native', enabled: true, scenario: 'compaction', selector: 'model', admissionThresholdTokens: 0 })
   assert.match(r.source, /return a\+b/)
   assert.deepEqual(r.checksStarted, [])
   assert.equal(r.certificates, 1)
@@ -56,7 +56,7 @@ for (const mode of ['native', 'ptc']) for (const scenario of ['build-fails', 'te
   })
 }
 test('multiple ready nodes use the actual local selector adapter and charge its call', async () => {
-  const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model' })
+  const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model', admissionThresholdTokens: 0 })
   assert.equal(r.physical.filter(p => p.role === 'selector').length, 1)
   assert.equal(r.audit.filter(e => e.type === 'usage' && e.role === 'selector').length, 1)
   assert.equal(r.certificates, 3)
@@ -74,7 +74,7 @@ test('multiple ready nodes use the actual local selector adapter and charge its 
 })
 
 test('an adapter without explicit off support defers selection before model dispatch', async () => {
-  const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model', selectorSupportsOff: false })
+  const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model', selectorSupportsOff: false, admissionThresholdTokens: 0 })
   assert.equal(r.certificates, 1)
   assert.equal(r.physical.filter(p => p.role === 'selector').length, 0)
   assert.equal(r.audit.find(e => e.type === 'selector-end').finish, 'error')
@@ -82,11 +82,26 @@ test('an adapter without explicit off support defers selection before model disp
 })
 test('selector abstention or malformed action proposal returns to the slow actor', async () => {
   for (const selectorReply of ['{"id":null}', '{"id":"build","args":{"kind":"test"}}']) {
-    const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model', selectorReply })
+    const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model', selectorReply, admissionThresholdTokens: 0 })
     assert.equal(r.certificates, 1)
     assert.equal(r.actions.some(a => a.name === 'pilot_check'), false)
     assert.equal(r.physical.filter(p => p.role === 'slow').length, 2)
   }
+})
+test('admission threshold defers multi-candidate substitution whose saving cannot cover the selector cap', async () => {
+  // Fixture slow usage is 120 tokens; selector cap 32; default threshold 1024 → 120−32 ≤ 1024 → no substitution.
+  const r = await run({ mode: 'native', enabled: true, scenario: 'branch', selector: 'model' })
+  assert.equal(r.physical.filter(p => p.role === 'selector').length, 0)
+  assert.equal(r.audit.filter(e => e.type === 'admission-deferred').length, 1, JSON.stringify(r.audit.filter(e => e.type.startsWith('admission'))))
+  assert.equal(r.audit.find(e => e.type === 'admission-deferred').slowTokens, 120)
+  assert.equal(r.certificates, 1)
+  assert.equal(r.physical.filter(p => p.role === 'slow').length, 2)
+})
+test('synthetic thinking block precedes every substituted tool call', async () => {
+  const r = await run({ mode: 'native', enabled: true })
+  assert.equal(r.certificates, 3)
+  assert.equal(r.audit.filter(e => e.type === 'synthetic-thinking').length, 3)
+  assert.equal(r.physical.length, 2)
 })
 for (const mode of ['native', 'ptc']) test(`${mode}: dispatch rechecks snapshots after policy/approval`, async () => {
   const r = await run({ mode, enabled: true, staged: true, scenario: 'late-drift' })

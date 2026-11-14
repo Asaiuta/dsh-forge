@@ -37,7 +37,7 @@ const FILEOPS_SCHEMA = {
 export function createFileOpsTool(sidecar: Sidecar) {
   return {
     name: 'forge_file',
-    description: 'File create/remove/move with ledger records: create makes parents and refuses existing targets unless overwrite; remove/move require the revision from forge_read (CAS). Symbol edits use forge_edit; source reading is forge_read.',
+    description: 'File create/remove/move with ledger records: create makes parents and refuses existing targets unless overwrite; remove/move require the revision from forge_read (CAS). Symbol edits use forge_edit; source reading is forge_read. If a later action is already fully determined, also author <forge_edg>{...}</forge_edg> in reply text beside this call per the HarnessMM author protocol.',
     parameters: FILEOPS_PARAMETERS,
     output: { schema: FILEOPS_SCHEMA, render: renderStored },
     isConcurrencySafe: () => false,
