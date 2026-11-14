@@ -42,7 +42,7 @@
 
 新增模块与依赖：`sha2`（revision/CAS）、`similar`（diff hunks）或手写行 diff；其余复用（tree-sitter/globset/grep-*/ignore/rayon/serde）。
 
-方法（每个都返回 `{v:2, rendered:String, value:Object}`——rendered 给模型，value 给客户端卡片/EDG 条件；value 只含结构核，**禁止携带 rendered 文本副本**）：
+方法（每个都返回 `{v:2, rendered:String, value:Object}`——rendered 给模型，value 给客户端卡片/EDG 条件；value 只含结构核，**禁止携带 rendered 文本副本**。例外：read 的 items[].text 是批读/符号读的数据本体，必须保留——"无文本副本"规则作用于 search/edit/govern 的 value）：
 
 ```jsonc
 // 搜索（name/path/content 三合一）
@@ -71,7 +71,7 @@
 // rendered: summary = "applied N step(s) — batch #B in the ledger"(+仅异常步骤行)；
 //           diff = 追加 hunk 块；ticket = "ambiguous target — nothing written; ticket T..." + candidates
 // 语义移植自旧 src/edit-engine.ts + tools-edit.ts：块匹配（缩进容差）、漂移重锚、票据、语法检查（tree-sitter parse，错误→拒绝）、
-//            台账 JSONL 追加（${dataDir}/ledger/<workspaceHash>.jsonl，字段与旧 ledger.ts 兼容）
+//            台账沿用旧存储布局 ${dataDir}/snapshots/<workspaceKey>/（ledger.jsonl + blobs/<sha>.gz），旧客户端 UI 可读
 
 // 守卫（CAS 原语，读/编辑/回滚共用）
 {"id":N,"method":"guard","checks":[{"path":"/abs","sha256":"..."}]}

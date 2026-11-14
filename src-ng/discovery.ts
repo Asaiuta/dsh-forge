@@ -50,10 +50,10 @@ export function createGovernTool(sidecar: Sidecar) {
     output: { schema: GOVERN_SCHEMA, render: (_args: unknown, value: { rendered?: string }) => [{ type: 'text' as const, text: value.rendered ?? JSON.stringify(value) }] },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
+      const action = String(args.action ?? 'discover')
       try {
         const { rendered, value } = await sidecar.run({
-          method: args.action === 'discover' ? 'discover' : 'govern',
-          action: args.action,
+          method: action,
           root: workdirOf(exec),
           ...(args.batch !== undefined ? { batch: args.batch } : {}),
           ...(args.pathContains !== undefined ? { pathContains: args.pathContains } : {}),

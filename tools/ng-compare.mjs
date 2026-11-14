@@ -409,7 +409,7 @@ scenario('05', '空页缺席诊断',
     st.detail.absentNote = /no matches/i.test(absent.rendered)
   },
   async (st, client) => {
-    const scoped = await callNew(client, 'search', { what: 'content', pattern: 'markWritten', rel: 'docs', globs: ['*.md'], root: NG_ROOT })
+    const scoped = await callNew(client, 'search', { what: 'content', pattern: 'AstWorkerPool', rel: 'docs', globs: ['*.md'], root: NG_ROOT })
     check(((scoped.value?.items?.length) ?? 0) === 0, 'empty page expected under docs/*.md')
     const notes = (scoped.value?.notes ?? []).join('\n') + '\n' + scoped.rendered
     check(/outside|absent|not found|no match/i.test(notes), `absence diagnosis missing: ${notes.slice(0, 200)}`)
