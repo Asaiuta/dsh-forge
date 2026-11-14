@@ -21,7 +21,7 @@ const zh = {
   // heading and the plugin row (the same string in all three, which is what
   // `dsh-blackhole` does — a slot label that differs from the heading it opens
   // reads as two different pages). `summary` is the row's one-liner, not a name.
-  title: 'DSH-Forge',
+  title: 'DSH-Forge-NG',
   summary: 'Rust 检索与施工治理（forge-core sidecar）',
   governPack: '注册治理包（history / rollback / trace / project）',
   statusCommand: '注册 /forge-ng-status 状态命令',
@@ -48,7 +48,7 @@ const zh = {
 }
 
 const en = {
-  title: 'DSH-Forge',
+  title: 'DSH-Forge-NG',
   summary: 'Rust retrieval and construction governance (forge-core sidecar)',
   governPack: 'Register the governance pack (history / rollback / trace / project)',
   statusCommand: 'Register the /forge-ng-status command',
