@@ -215,3 +215,29 @@ Get-ChildItem -LiteralPath "$env:USERPROFILE\.dsh\forge\harnessmm" -Filter '*.js
 省略回调不等于必然省钱：作者图和后续上下文重放有成本，原本已合并的 PTC 尤其可能没有增益。达到验收条件即可结束，不为获得正收益而增加试验次数。
 
 相关实现：`src/harnessmm-graph.ts`、`src/harnessmm.ts`、`src/harnessmm-audit.ts`、`src/harnessmm-context.ts`、`src/harnessmm-plugin.ts`。论文依据：[EDG/GDR/CCS](https://arxiv.org/html/2610.32813v1#S4.SS1)；[核心与配套优化的区别](https://arxiv.org/html/2610.32813v1#A4.SS5)。此前 `experiments/guarded-continuation/` 的 P0 协议和原始结果保留原样，不能用它替代这里的运行时验证。
+
+## 论文机制覆盖对照（2026-11-14 逐项核对）
+
+| 论文机制（arXiv 2610.32813） | 实现 | 状态 |
+|---|---|---|
+| EDG 有界无环图（≤8 节点、拓扑有序、字面参数、64 KiB） | `harnessmm-graph.ts validateGraph` | ✅ |
+| 公共执行守卫（只消费已观察回执） | `matches` over `state.receipts`（controller.choose/observe） | ✅ |
+| GDR 跨工具转换保留图 | controller state + consumed/receipts 累积；宿主测试 staged PTC 3 证书 | ✅ |
+| CCS 回调替换 + 证书 κ（图哈希/决策 ID/前驱回执/精确参数/工具回执/被省回调 ID） | `observe` 的 certificate 事件 + `choose` 的 substitute 预留 | ✅ |
+| 证书 omission 审计（N_slow 差 ≥1、请求账本比对） | 哈希链 JSONL + `verifyAudit --requests`（requestLedgerCompared） | ✅ |
+| 类型化选择器：唯一就绪节点零 token 直选 | `ready.length === 1 ? ready[0].id : select(...)` | ✅ |
+| 慢路径回退（弃权/空图/守卫不满足/新语义决策） | 全部失效路径 invalidate 后交还 next() | ✅ |
+| 执行算法六步（边界注册→回执摄取→就绪集→选择→执行+证书→回退/再授权） | plugin 事件环 + controller | ✅ |
+| 字面闭合（语法检查 + 候选成员审计）；语义闭合另行评分 | args 字面 JSON + `available.has(name)`；schema 校验留在宿主分派 | ✅ |
+| 参数不可变（作者后冻结；选择器无参数接口；分派前比对） | `frozen(graph)` + beforeDispatch/observe 的 canonical 比对 | ✅ |
+| 依赖尊重执行（完成映射、无环、每节点实例至多一次分派） | `after ⊆ receipts`、拓扑校验、`dispatched`/`consumed` 集合 | ✅ |
+| 选择器约束（省略轨迹/慢理由；非规范观察先弃权；回执哈希绑定） | `selectorPayload` 省略 assistant/tool；未知来源与 >32 KiB 弃权；前驱按 SHA-256 去重 | ✅（见偏差①） |
+| 失效边界（新输入/压缩/取消/换向/卸载/历史回退/surface 变化） | compactionFingerprint + confirmHistory + 全部 invalidate 路径 | ✅ |
+| 宿主权限/动作空间不扩大；证书只证 omission | `available` 取自当前请求工具面；分派走原链并在审批后复核 | ✅ |
+| 选择器单 token 解码 + logprob | 32 token `{"id":...}` JSON 请求 | ⚠️ 偏差① |
+| C_removed > C_introduced / 完整任务记账 / break-even | usage 全记入审计；四臂比较协议已写入本文档 | ⚠️ 待在线四臂 |
+| 20/20/60 划分、McNemar/自助法、机制消融 | 评测方法论，非运行时代码；enabled=false 臂 + ineligible-envelope 回归覆盖部分消融 | ⚠️ 待在线 |
+| RSI 离线自改进循环 | 未实现（作者提示仅人工离线修订一次） | ❌ 有意不做 |
+| QA terminal / coding action bank / visual 配套适配器 | 未移植；DSH 集成用通用机制 + Forge 原生工具面承担 coding 路径 | ❌ 有意不做 |
+
+偏差说明：① 论文选择器是单 token + logprob 的 Jev 式读取；当前宿主 SDK 不暴露 logprob，实现用 32-token JSON 选择请求并全额计费入审计（`usage` 事件）。② 论文选择器省略技能目录等约束文本；DSH 实现按原顺序保留全部 system/developer/user 指令（约束保全优先于选择器 token 节省），技能/时间上下文一并保留。
