@@ -1,0 +1,518 @@
+{
+  "meta": {
+    "startedAt": "2026-11-14T09:12:09.389Z",
+    "corpusRoot": "D:\\AI\\dsh-plugins\\dsh-forge-ng",
+    "exe": "D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe",
+    "exePresent": false,
+    "finishedAt": "2026-11-14T09:12:14.794Z",
+    "totalDurationMs": 5402,
+    "tokenMeter": "js-tiktoken o200k_base",
+    "oldSide": "mother repo D:\\AI\\dsh-plugins\\dsh-forge (lib/ + src transform-types for ff_read/ff_glob)",
+    "newSide": "skipped: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe not built",
+    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (2013 files) + temp copies for write scenarios"
+  },
+  "scenarios": [
+    {
+      "id": "01",
+      "scenario": "fuzzy 名称命中/弱命中标注",
+      "old": {
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 2841,
+        "tokens": 948,
+        "detail": {
+          "weakAnnotated": true,
+          "fuzzyHit": "tools/ng-compare.mjs"
+        },
+        "durationMs": 298
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "02",
+      "scenario": "path glob 含排除",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 2270,
+        "tokens": 803,
+        "detail": {
+          "included": 30,
+          "withoutExclusion": 31
+        },
+        "durationMs": 58
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "03",
+      "scenario": "content fuzzy/plain/regex/multi(2 字面量)",
+      "old": {
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 11771,
+        "tokens": 3309,
+        "detail": {
+          "fuzzy": 30,
+          "plain": 22,
+          "regex": 29,
+          "multi": 30
+        },
+        "durationMs": 71
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "04",
+      "scenario": "输出四态 content/files/count/summary",
+      "old": {
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 5148,
+        "tokens": 1579,
+        "detail": {
+          "files": 46,
+          "counts": 46,
+          "totalMatched": 115
+        },
+        "durationMs": 85
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "05",
+      "scenario": "空页缺席诊断",
+      "old": {
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 1838,
+        "tokens": 691,
+        "detail": {
+          "scopeNote": true,
+          "globShapeNote": true,
+          "absentNote": true
+        },
+        "durationMs": 100
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "06",
+      "scenario": "overlay 新鲜度（写后即搜）",
+      "old": {
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 457,
+        "tokens": 130,
+        "detail": {
+          "freshVisible": true,
+          "staleShadowed": true
+        },
+        "durationMs": 261
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "07",
+      "scenario": "单文件读整读/续读（90 KiB 文件）",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 97316,
+        "tokens": 24400,
+        "detail": {
+          "totalLines": 1483,
+          "pages": 2
+        },
+        "durationMs": 61
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "08",
+      "scenario": "符号读（path#Symbol + ff_symbols）",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 2722,
+        "tokens": 704,
+        "detail": {
+          "symbolLines": "73-120"
+        },
+        "durationMs": 61
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "09",
+      "scenario": "批读（1-20 文件）",
+      "old": {
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 3493,
+        "tokens": 975,
+        "detail": {
+          "items": 4,
+          "renderedBytes": 3493
+        },
+        "durationMs": 10
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "10",
+      "scenario": "单文件 5 处编辑（一批）",
+      "old": {
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 495,
+        "tokens": 172,
+        "detail": {
+          "batch": 1,
+          "applied": 5
+        },
+        "durationMs": 98
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "11",
+      "scenario": "多文件编辑（旧 N 轮 / 新 1 轮）",
+      "old": {
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 794,
+        "tokens": 228,
+        "detail": {
+          "calls": 3,
+          "note": "single-file tool: N files cost N rounds"
+        },
+        "durationMs": 182
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "12",
+      "scenario": "漂移重锚（expect ±20 行）",
+      "old": {
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 505,
+        "tokens": 141,
+        "detail": {
+          "drift": 16
+        },
+        "durationMs": 117
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "13",
+      "scenario": "歧义票据（不写入）",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 539,
+        "tokens": 178,
+        "detail": {
+          "ticket": true,
+          "candidates": 2
+        },
+        "durationMs": 124
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "14",
+      "scenario": "CAS 拒绝（revision/snapshot 失配）",
+      "old": {
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 1126,
+        "tokens": 339,
+        "detail": {
+          "rounds": 4,
+          "note": "CAS needs a trace capture round (snapshotId), not a read receipt"
+        },
+        "durationMs": 240
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "15",
+      "scenario": "语法错误拒绝",
+      "old": {
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 17,
+        "tokens": 7,
+        "detail": {
+          "refused": true
+        },
+        "durationMs": 42
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "16",
+      "scenario": "history 查询",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 373,
+        "tokens": 116,
+        "detail": {
+          "items": 1
+        },
+        "durationMs": 75
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "17",
+      "scenario": "rollback dryRun+执行",
+      "old": {
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 537,
+        "tokens": 144,
+        "detail": {
+          "planStatus": "plan",
+          "appliedStatus": "applied"
+        },
+        "durationMs": 112
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "18",
+      "scenario": "trace dependencies",
+      "old": {
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 4921,
+        "tokens": 1440,
+        "detail": {
+          "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（16） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
+        },
+        "durationMs": 1337
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "19",
+      "scenario": "页幅/cursor 翻页边界",
+      "old": {
+        "pass": true,
+        "calls": 6,
+        "renderedBytes": 6722,
+        "tokens": 2417,
+        "detail": {
+          "pages": 6,
+          "hits": 150,
+          "page1Bytes": 1307
+        },
+        "durationMs": 121
+      },
+      "new": {
+        "skipped": true,
+        "detail": {
+          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
+        }
+      },
+      "delta": {
+        "status": "skipped"
+      }
+    },
+    {
+      "id": "20",
+      "scenario": "prompt 面（常驻 schema + 引导，o200k）",
+      "old": {
+        "pass": true,
+        "calls": 0,
+        "renderedBytes": 6070,
+        "tokens": 6070,
+        "detail": {
+          "schemas": 11,
+          "nativeTokens": 5693,
+          "ptcTsTokens": 7991,
+          "ptcPyTokens": 9482,
+          "guidanceTokens": 377,
+          "residentTokens": 6070,
+          "residentBytes": 6070,
+          "metrics": {
+            "native": 5693,
+            "ptcTypescript": 7991,
+            "ptcPython": 9482,
+            "guidance": 377
+          }
+        },
+        "durationMs": 1450
+      },
+      "new": {
+        "pass": true,
+        "calls": 0,
+        "renderedBytes": 9865,
+        "tokens": 2181,
+        "detail": {
+          "schemas": 5,
+          "nativeTokens": 1952,
+          "guidanceTokens": 229,
+          "residentTokens": 2181,
+          "residentBytes": 9865
+        },
+        "durationMs": 216
+      },
+      "delta": {
+        "tokens": -3889,
+        "renderedBytes": 3795,
+        "calls": 0,
+        "passChange": "pass→pass"
+      }
+    }
+  ]
+}
