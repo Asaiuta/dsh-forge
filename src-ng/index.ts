@@ -14,6 +14,7 @@ import { Sidecar } from './sidecar.ts'
 import { createSearchTool, createReadTool, createEditTool, createSymbolsTool } from './tools.ts'
 import { createFileOpsTool } from './tools-file-ops.ts'
 import { createGovernTool } from './discovery.ts'
+import { mountGovernPack, type PackHost } from './govern-pack.ts'
 import { installBuiltinWrites, type BuiltinWritesHost } from './builtin-writes.ts'
 import { createExecutionGuard, type ForgeFileSystem, type ForgeFsEvents, type ForgePolicyService } from './execution.ts'
 import { defineForgeTool } from './host.ts'
@@ -64,7 +65,14 @@ export async function* apply(ctx: Context & NgHostContext) {
   register(createEditTool(sidecar, { workdirOf }))
   register(createFileOpsTool(sidecar))
   register(createSymbolsTool(sidecar, { workdirOf }))
-  if (config.governPack) register(createGovernTool(sidecar))
+  if (config.governPack) {
+    register(createGovernTool(sidecar))
+    // Conditional mounting: the four full schemas stay invisible until a
+    // forge_govern call selects the pack (host `register(def, { when })`).
+    // An old host without the options form falls back to stub-only forwarding.
+    const mounted = mountGovernPack(host as unknown as PackHost, sidecar)
+    if (typeof mounted === 'function') yield () => mounted()
+  }
   yield () => { owned.clear() }
 
   // Hide the built-ins forge_* replaces (read/glob/grep/edit/write) per agent

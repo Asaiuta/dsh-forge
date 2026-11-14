@@ -123,7 +123,7 @@
 - **依赖未退役**：http/ledger 面合法携带旧校验/trace 栈（ledger-api 的验收记录 UI），闭包内 fff/tree-sitter/smol-toml/ignore 均被引用。彻底退役绑定 http 面重设计，见「遗留」。
 - **命名**：package.json name=dsh-forge-ng；cordis.patch.yml 三行更名（dsh-forge-ng / -ng-http / -ng-harnessmm）；exports 去 types 条件（lib/types 为旧模块产物，stale）。
 - **验证**：tsc（tsconfig-ng + 全仓）绿；smoke 含 fileops create→remove CAS 全链；mount-check 用假宿主加载构建产物断言 6 工具/引导段/状态命令/隐藏生命周期；对比 harness 双侧 20/20。
-- **遗留**：① 发现包动态挂载（manifest 0.15 + tools_addition）待宿主联调；② http/ledger 面重设计后退役 fff/tree-sitter 依赖；③ 设置页仍写旧键（surface 等），ng 只读 hideBuiltinTools/governPack/statusCommand；④ fuzzy 语义为自建评分，在线质量待 eval-quality。
+- **遗留**：① ~~发现包动态挂载~~ 已实现——宿主 `tools.register(def, { when })` 条件注册（dsh-tools lib/index.js:433/443/551，dsh-ops 0.5.0 discovery 同款机制），forge_govern 任意调用即选种、下一步生效、旧宿主自动回退存根转发；mount-check 验证门控翻转。② ~~fff 依赖~~ 已全 bundle 退役（query-memory/grep-shared/observedRead 抽取）；tree-sitter 懒加载依赖待 http 面重设计。③ ~~设置页旧键~~ 已适配 ng 键。④ fuzzy 语义为自建评分，在线质量待 eval-quality。⑤ 在线宿主验收（含 HarnessMM 四臂）待真实环境。
 
 ## 6. 验证纪律
 

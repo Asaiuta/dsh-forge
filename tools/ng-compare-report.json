@@ -1,15 +1,15 @@
 {
   "meta": {
-    "startedAt": "2026-11-14T11:10:03.386Z",
+    "startedAt": "2026-11-14T11:18:18.180Z",
     "corpusRoot": "D:\\AI\\dsh-plugins\\dsh-forge-ng",
     "exe": "D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe",
     "exePresent": true,
-    "finishedAt": "2026-11-14T11:10:19.019Z",
-    "totalDurationMs": 15630,
+    "finishedAt": "2026-11-14T11:18:33.227Z",
+    "totalDurationMs": 15029,
     "tokenMeter": "js-tiktoken o200k_base",
     "oldSide": "mother repo D:\\AI\\dsh-plugins\\dsh-forge (lib/ + src transform-types for ff_read/ff_glob)",
     "newSide": "forge-core sidecar D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (protocol v2)",
-    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (4057 files) + temp copies for write scenarios"
+    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (4058 files) + temp copies for write scenarios"
   },
   "scenarios": [
     {
@@ -24,7 +24,7 @@
           "weakAnnotated": true,
           "fuzzyHit": "tools/ng-compare-report.json"
         },
-        "durationMs": 432
+        "durationMs": 787
       },
       "new": {
         "pass": true,
@@ -34,7 +34,7 @@
         "detail": {
           "fuzzyHit": "tools/ng-compare.mjs"
         },
-        "durationMs": 55
+        "durationMs": 79
       },
       "delta": {
         "tokens": -627,
@@ -55,7 +55,7 @@
           "included": 30,
           "withoutExclusion": 31
         },
-        "durationMs": 191
+        "durationMs": 241
       },
       "new": {
         "pass": true,
@@ -65,7 +65,7 @@
         "detail": {
           "included": 30
         },
-        "durationMs": 22
+        "durationMs": 21
       },
       "delta": {
         "tokens": -418,
@@ -88,7 +88,7 @@
           "regex": 28,
           "multi": 30
         },
-        "durationMs": 144
+        "durationMs": 138
       },
       "new": {
         "pass": true,
@@ -101,7 +101,7 @@
           "regex": 28,
           "multi": 43
         },
-        "durationMs": 188
+        "durationMs": 182
       },
       "delta": {
         "tokens": 590,
@@ -123,7 +123,7 @@
           "counts": 46,
           "totalMatched": 115
         },
-        "durationMs": 162
+        "durationMs": 239
       },
       "new": {
         "pass": true,
@@ -134,7 +134,7 @@
           "files": 44,
           "totalMatched": 108
         },
-        "durationMs": 209
+        "durationMs": 212
       },
       "delta": {
         "tokens": 1234,
@@ -149,14 +149,14 @@
       "old": {
         "pass": true,
         "calls": 3,
-        "renderedBytes": 1854,
-        "tokens": 694,
+        "renderedBytes": 1814,
+        "tokens": 693,
         "detail": {
           "scopeNote": true,
           "globShapeNote": true,
           "absentNote": true
         },
-        "durationMs": 147
+        "durationMs": 274
       },
       "new": {
         "pass": true,
@@ -167,11 +167,11 @@
           "scopeNote": true,
           "absentNote": true
         },
-        "durationMs": 80
+        "durationMs": 95
       },
       "delta": {
-        "tokens": -686,
-        "renderedBytes": -1830,
+        "tokens": -685,
+        "renderedBytes": -1790,
         "calls": -1,
         "passChange": "pass→pass"
       }
@@ -188,7 +188,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 6206
+        "durationMs": 618
       },
       "new": {
         "pass": true,
@@ -199,7 +199,7 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 131
+        "durationMs": 127
       },
       "delta": {
         "tokens": -65,
@@ -220,7 +220,7 @@
           "totalLines": 1475,
           "pages": 2
         },
-        "durationMs": 145
+        "durationMs": 212
       },
       "new": {
         "pass": true,
@@ -231,7 +231,7 @@
           "pages": 2,
           "revision": "06556683fb88"
         },
-        "durationMs": 126
+        "durationMs": 127
       },
       "delta": {
         "tokens": 2,
@@ -251,7 +251,7 @@
         "detail": {
           "symbolLines": "73-120"
         },
-        "durationMs": 96
+        "durationMs": 342
       },
       "new": {
         "pass": true,
@@ -261,7 +261,7 @@
         "detail": {
           "symbol": "createSearchTool"
         },
-        "durationMs": 29
+        "durationMs": 28
       },
       "delta": {
         "tokens": -29,
@@ -282,20 +282,20 @@
           "items": 4,
           "renderedBytes": 3585
         },
-        "durationMs": 14
+        "durationMs": 26
       },
       "new": {
         "pass": true,
         "calls": 1,
         "renderedBytes": 1243,
-        "tokens": 456,
+        "tokens": 451,
         "detail": {
           "items": 3
         },
-        "durationMs": 11
+        "durationMs": 9
       },
       "delta": {
-        "tokens": -557,
+        "tokens": -562,
         "renderedBytes": -2342,
         "calls": 0,
         "passChange": "pass→pass"
@@ -313,7 +313,7 @@
           "batch": 1,
           "applied": 5
         },
-        "durationMs": 121
+        "durationMs": 336
       },
       "new": {
         "pass": true,
@@ -323,7 +323,7 @@
         "detail": {
           "applied": 5
         },
-        "durationMs": 74
+        "durationMs": 48
       },
       "delta": {
         "tokens": -113,
@@ -344,7 +344,7 @@
           "calls": 3,
           "note": "single-file tool: N files cost N rounds"
         },
-        "durationMs": 280
+        "durationMs": 476
       },
       "new": {
         "pass": true,
@@ -355,7 +355,7 @@
           "calls": 1,
           "note": "files+steps batch: 1 round"
         },
-        "durationMs": 82
+        "durationMs": 74
       },
       "delta": {
         "tokens": -187,
@@ -371,11 +371,11 @@
         "pass": true,
         "calls": 1,
         "renderedBytes": 505,
-        "tokens": 143,
+        "tokens": 142,
         "detail": {
           "drift": 16
         },
-        "durationMs": 202
+        "durationMs": 177
       },
       "new": {
         "pass": true,
@@ -385,10 +385,10 @@
         "detail": {
           "drift": 16
         },
-        "durationMs": 48
+        "durationMs": 44
       },
       "delta": {
-        "tokens": -87,
+        "tokens": -86,
         "renderedBytes": -294,
         "calls": 0,
         "passChange": "pass→pass"
@@ -401,25 +401,25 @@
         "pass": true,
         "calls": 2,
         "renderedBytes": 539,
-        "tokens": 178,
+        "tokens": 186,
         "detail": {
           "ticket": true,
           "candidates": 2
         },
-        "durationMs": 232
+        "durationMs": 352
       },
       "new": {
         "pass": true,
         "calls": 2,
         "renderedBytes": 381,
-        "tokens": 144,
+        "tokens": 139,
         "detail": {
           "ticket": true
         },
-        "durationMs": 64
+        "durationMs": 89
       },
       "delta": {
-        "tokens": -34,
+        "tokens": -47,
         "renderedBytes": -158,
         "calls": 0,
         "passChange": "pass→pass"
@@ -432,26 +432,26 @@
         "pass": true,
         "calls": 4,
         "renderedBytes": 1126,
-        "tokens": 341,
+        "tokens": 336,
         "detail": {
           "rounds": 4,
           "note": "CAS needs a trace capture round (snapshotId), not a read receipt"
         },
-        "durationMs": 438
+        "durationMs": 1289
       },
       "new": {
         "pass": true,
         "calls": 4,
         "renderedBytes": 1023,
-        "tokens": 365,
+        "tokens": 369,
         "detail": {
           "rounds": 3,
           "note": "read receipt carries revision: zero extra rounds"
         },
-        "durationMs": 46
+        "durationMs": 48
       },
       "delta": {
-        "tokens": 24,
+        "tokens": 33,
         "renderedBytes": -103,
         "calls": 0,
         "passChange": "pass→pass"
@@ -468,7 +468,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 62
+        "durationMs": 144
       },
       "new": {
         "pass": true,
@@ -478,7 +478,7 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 25
+        "durationMs": 30
       },
       "delta": {
         "tokens": 41,
@@ -498,20 +498,20 @@
         "detail": {
           "items": 1
         },
-        "durationMs": 131
+        "durationMs": 368
       },
       "new": {
         "pass": true,
         "calls": 2,
         "renderedBytes": 240,
-        "tokens": 86,
+        "tokens": 87,
         "detail": {
           "items": 1
         },
-        "durationMs": 52
+        "durationMs": 66
       },
       "delta": {
-        "tokens": -30,
+        "tokens": -29,
         "renderedBytes": -133,
         "calls": 0,
         "passChange": "pass→pass"
@@ -529,21 +529,21 @@
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 218
+        "durationMs": 429
       },
       "new": {
         "pass": true,
         "calls": 3,
         "renderedBytes": 529,
-        "tokens": 161,
+        "tokens": 163,
         "detail": {
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 102
+        "durationMs": 82
       },
       "delta": {
-        "tokens": 17,
+        "tokens": 19,
         "renderedBytes": -8,
         "calls": 0,
         "passChange": "pass→pass"
@@ -560,7 +560,7 @@
         "detail": {
           "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（21） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
         },
-        "durationMs": 1699
+        "durationMs": 2688
       },
       "new": {
         "pass": true,
@@ -570,7 +570,7 @@
         "detail": {
           "renderedHead": "rust_indexer/src/main.rs (rust)\n  absence -> rust_indexer/src/absence.rs\n  budget -> rust_indexer/src/budget.rs\n  candidates -> rust_indexer/src/candidates.rs\n "
         },
-        "durationMs": 67
+        "durationMs": 66
       },
       "delta": {
         "tokens": -1261,
@@ -592,7 +592,7 @@
           "hits": 150,
           "page1Bytes": 1307
         },
-        "durationMs": 152
+        "durationMs": 186
       },
       "new": {
         "pass": true,
@@ -603,7 +603,7 @@
           "pages": 5,
           "hits": 150
         },
-        "durationMs": 77
+        "durationMs": 98
       },
       "delta": {
         "tokens": -2,
@@ -635,7 +635,7 @@
             "guidance": 377
           }
         },
-        "durationMs": 1859
+        "durationMs": 2753
       },
       "new": {
         "pass": true,
@@ -643,13 +643,13 @@
         "renderedBytes": 0,
         "tokens": 0,
         "detail": {
-          "schemas": 6,
-          "nativeTokens": 2181,
-          "guidanceTokens": 232,
-          "residentTokens": 2413,
-          "residentBytes": 10985
+          "schemas": 10,
+          "nativeTokens": 2613,
+          "guidanceTokens": 240,
+          "residentTokens": 2853,
+          "residentBytes": 13082
         },
-        "durationMs": 296
+        "durationMs": 336
       },
       "delta": {
         "tokens": -6070,

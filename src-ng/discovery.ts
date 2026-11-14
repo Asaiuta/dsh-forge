@@ -13,6 +13,7 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
+import { selectGovernPack } from './govern-pack.ts'
 
 const GOVERN_PARAMETERS: ParameterSchemaSpec = {
   action: { type: 'string', required: true, enum: ['discover', 'history', 'rollback', 'trace', 'project'], description: 'discover: list pack capabilities and parameter summary. history: ledger query. rollback: restore a recorded batch. trace: dependency/impact views. project: private projects/tasks.' },
@@ -45,12 +46,16 @@ const GOVERN_SCHEMA = {
 export function createGovernTool(sidecar: Sidecar) {
   return {
     name: 'forge_govern',
-    description: 'Governance pack (pulled on demand): action=discover lists capabilities; history queries the edit ledger; rollback restores recorded batches; trace answers dependency/impact questions; project manages private tasks. Rarely needed — loaded by discovery.',
+    description: 'Governance pack: action=discover mounts full schemas for history/rollback/trace/project on the next step (this call itself already runs the action); any action also selects the pack. action=discover lists capabilities and performs no file action.',
     parameters: GOVERN_PARAMETERS,
     output: { schema: GOVERN_SCHEMA, render: (_args: unknown, value: { rendered?: string }) => [{ type: 'text' as const, text: value.rendered ?? JSON.stringify(value) }] },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       const action = String(args.action ?? 'discover')
+      // Any govern call selects the pack: the four full schemas mount via the
+      // host's conditional registration and become visible on the NEXT model
+      // step (dsh-ops semantics — selection performs no file action).
+      selectGovernPack(exec?.agent)
       try {
         const { rendered, value } = await sidecar.run({
           method: action,

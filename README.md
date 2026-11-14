@@ -27,7 +27,7 @@
 | `forge_edit` | 1-50 步批量编辑（块匹配缩进容差、expect 漂移重锚 ±20、歧义票据、语法拒绝）；`files` 多文件一轮；`revision` CAS |
 | `forge_file` | create/remove/move（CAS、no-clobber、台账批次） |
 | `forge_symbols` | outline / definitions / references（11 语言） |
-| `forge_govern` | 治理存根：history / rollback / trace / project / discover |
+| `forge_govern` | 治理入口：任意 action 即选中治理包，4 个完整 schema（history/rollback/trace/project）经宿主条件注册在下一步挂载 |
 | （内置隐藏） | hideBuiltinTools 开启时按代理作用域隐藏 read/glob/grep/edit/write |
 
 与旧版（dsh-forge 0.2.0）的同语料对比（20 场景，双侧全过，o200k）：多文件编辑 3→1 轮、trace 2 轮/1,636t → 1 轮/386t、prompt 面 -64%；复跑 `node --experimental-transform-types tools/ng-compare.mjs` 可重现。
@@ -57,7 +57,7 @@ HarnessMM 宿主调度器沿用独立入口，默认关闭（[docs/harnessmm.md]
 
 ## 已知边界
 
-- 发现包为存根转发；真正的 `tools_addition` 动态挂载（dsh-ops 语义）待 manifest 0.15 + 宿主联调。
+- 治理包动态挂载走宿主 `register(def, {when})` 条件注册契约（选种后下一步生效），已实现并在 mount-check 验证；在线宿主行为待验收。
 - http/ledger 设置通道仍由旧模块承载，闭包保留 tree-sitter 懒加载依赖（启动零成本）；fff 检索已全面退役（所有 bundle 零 fff 引用）。
 - fuzzy 语义为 forge-core 自建评分（fff 排序引擎不可复刻），在线质量待 eval-quality 复核。
 - ledger-rollback.ts 存在两处基线类型告警（快照带入，未触碰）。

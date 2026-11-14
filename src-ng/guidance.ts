@@ -16,5 +16,5 @@ export const NG_GUIDANCE = [
   '- Edit: forge_edit {path, steps:[{find,replaceWith},...]} batches 1-50 changes in ONE call; match=literal for exact substrings; files=[{path,steps}] edits several files in one batch; pass revision from forge_read to make the write content-bound.',
   '- Symbols: forge_symbols view=definitions locates; view=outline lists one file; references are candidates, not rename-proof.',
   '- File write ops: forge_file action=create|remove|move (remove/move need the revision from forge_read).',
-  '- Governance (history/rollback/trace/project) loads via forge_govern action=discover when needed.',
+  '- Governance: forge_govern action=discover (or any history/rollback/trace/project call) mounts the full schemas on the next step.',
 ].join('\n')
