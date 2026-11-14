@@ -187,6 +187,7 @@ class SidecarClient {
     this.overlay = new Map() // relPath -> sha256 (the TS shell's session overlay)
     this.buffer = ''
     this.dead = false
+    this.metrics = { calls: 0, bytes: 0, tokens: 0 }
   }
 
   start() {
@@ -233,7 +234,15 @@ class SidecarClient {
         this.pending.delete(id)
         reject(new Error(`sidecar timeout after ${timeoutMs}ms (${method})`))
       }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, {
+        resolve: (msg) => {
+          this.metrics.calls += 1
+          const m = measure(typeof msg?.rendered === 'string' ? msg.rendered : '')
+          this.metrics.bytes += m.renderedBytes
+          this.metrics.tokens += m.tokens
+          resolve(msg)
+        }, reject, timer,
+      })
       this.child.stdin.write(line)
     })
   }
@@ -1017,7 +1026,11 @@ async function runSide(side, client) {
         await sc.runOld(state, client)
         state.pass = true
       } else {
+        client.metrics = { calls: 0, bytes: 0, tokens: 0 }
         await sc.runNew(state, client)
+        state.calls = client.metrics.calls
+        state.renderedBytes = client.metrics.bytes
+        state.tokens = client.metrics.tokens
         state.pass = true
       }
     } catch (error) {

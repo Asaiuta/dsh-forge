@@ -1,15 +1,15 @@
 {
   "meta": {
-    "startedAt": "2026-11-14T09:12:09.389Z",
+    "startedAt": "2026-11-14T10:29:42.318Z",
     "corpusRoot": "D:\\AI\\dsh-plugins\\dsh-forge-ng",
     "exe": "D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe",
-    "exePresent": false,
-    "finishedAt": "2026-11-14T09:12:14.794Z",
-    "totalDurationMs": 5402,
+    "exePresent": true,
+    "finishedAt": "2026-11-14T10:29:55.578Z",
+    "totalDurationMs": 13239,
     "tokenMeter": "js-tiktoken o200k_base",
     "oldSide": "mother repo D:\\AI\\dsh-plugins\\dsh-forge (lib/ + src transform-types for ff_read/ff_glob)",
-    "newSide": "skipped: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe not built",
-    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (2013 files) + temp copies for write scenarios"
+    "newSide": "forge-core sidecar D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (protocol v2)",
+    "corpus": "D:\\AI\\dsh-plugins\\dsh-forge-ng (4231 files) + temp copies for write scenarios"
   },
   "scenarios": [
     {
@@ -18,22 +18,29 @@
       "old": {
         "pass": true,
         "calls": 3,
-        "renderedBytes": 2841,
-        "tokens": 948,
+        "renderedBytes": 2838,
+        "tokens": 945,
         "detail": {
           "weakAnnotated": true,
           "fuzzyHit": "tools/ng-compare.mjs"
         },
-        "durationMs": 298
+        "durationMs": 466
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 941,
+        "tokens": 275,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "fuzzyHit": "tools/ng-compare.mjs"
+        },
+        "durationMs": 72
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -670,
+        "renderedBytes": -1897,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -48,16 +55,23 @@
           "included": 30,
           "withoutExclusion": 31
         },
-        "durationMs": 58
+        "durationMs": 118
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 1088,
+        "tokens": 385,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "included": 30
+        },
+        "durationMs": 22
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -418,
+        "renderedBytes": -1182,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -66,24 +80,34 @@
       "old": {
         "pass": true,
         "calls": 4,
-        "renderedBytes": 11771,
-        "tokens": 3309,
+        "renderedBytes": 11542,
+        "tokens": 3238,
         "detail": {
           "fuzzy": 30,
           "plain": 22,
-          "regex": 29,
+          "regex": 28,
           "multi": 30
         },
-        "durationMs": 71
+        "durationMs": 121
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 19207,
+        "tokens": 5430,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "fuzzy": 50,
+          "plain": 22,
+          "regex": 28,
+          "multi": 43
+        },
+        "durationMs": 176
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 2192,
+        "renderedBytes": 7665,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -99,16 +123,24 @@
           "counts": 46,
           "totalMatched": 115
         },
-        "durationMs": 85
+        "durationMs": 282
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 14413,
+        "tokens": 4257,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "files": 57,
+          "totalMatched": 134
+        },
+        "durationMs": 187
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 2678,
+        "renderedBytes": 9265,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -124,16 +156,22 @@
           "globShapeNote": true,
           "absentNote": true
         },
-        "durationMs": 100
+        "durationMs": 248
       },
       "new": {
-        "skipped": true,
-        "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+        "pass": false,
+        "calls": 0,
+        "renderedBytes": 0,
+        "tokens": 0,
+        "error": "absent-token diagnosis missing: \nlib-ng/index.js.map:4:   \"sourcesContent\": [\"/** The SDK boundary: failures use its exception channel, successful values are lossless JSON. */\\nimport { defineTool, type ParameterSchemaSpec, type Val",
+        "detail": {},
+        "durationMs": 87
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -691,
+        "renderedBytes": -1838,
+        "calls": -3,
+        "passChange": "pass→fail"
       }
     },
     {
@@ -148,16 +186,24 @@
           "freshVisible": true,
           "staleShadowed": true
         },
-        "durationMs": 261
+        "durationMs": 1008
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 221,
+        "tokens": 65,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "freshVisible": true,
+          "staleShadowed": true
+        },
+        "durationMs": 127
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -65,
+        "renderedBytes": -236,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -172,16 +218,24 @@
           "totalLines": 1483,
           "pages": 2
         },
-        "durationMs": 61
+        "durationMs": 290
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 97318,
+        "tokens": 24402,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "pages": 2,
+          "revision": "bf25ce1b8879"
+        },
+        "durationMs": 118
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 2,
+        "renderedBytes": 2,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -195,16 +249,23 @@
         "detail": {
           "symbolLines": "73-120"
         },
-        "durationMs": 61
+        "durationMs": 184
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 2632,
+        "tokens": 675,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "symbol": "createSearchTool"
+        },
+        "durationMs": 26
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -29,
+        "renderedBytes": -90,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -219,16 +280,23 @@
           "items": 4,
           "renderedBytes": 3493
         },
-        "durationMs": 10
+        "durationMs": 18
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 1151,
+        "tokens": 420,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "items": 3
+        },
+        "durationMs": 9
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -555,
+        "renderedBytes": -2342,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -243,16 +311,23 @@
           "batch": 1,
           "applied": 5
         },
-        "durationMs": 98
+        "durationMs": 219
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 174,
+        "tokens": 59,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "applied": 5
+        },
+        "durationMs": 48
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -113,
+        "renderedBytes": -321,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -267,16 +342,24 @@
           "calls": 3,
           "note": "single-file tool: N files cost N rounds"
         },
-        "durationMs": 182
+        "durationMs": 526
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 122,
+        "tokens": 41,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "calls": 1,
+          "note": "files+steps batch: 1 round"
+        },
+        "durationMs": 77
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -187,
+        "renderedBytes": -672,
+        "calls": -2,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -286,20 +369,27 @@
         "pass": true,
         "calls": 1,
         "renderedBytes": 505,
-        "tokens": 141,
+        "tokens": 144,
         "detail": {
           "drift": 16
         },
-        "durationMs": 117
+        "durationMs": 332
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 211,
+        "tokens": 56,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "drift": 16
+        },
+        "durationMs": 51
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -88,
+        "renderedBytes": -294,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -309,21 +399,28 @@
         "pass": true,
         "calls": 2,
         "renderedBytes": 539,
-        "tokens": 178,
+        "tokens": 184,
         "detail": {
           "ticket": true,
           "candidates": 2
         },
-        "durationMs": 124
+        "durationMs": 618
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 381,
+        "tokens": 146,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "ticket": true
+        },
+        "durationMs": 90
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -38,
+        "renderedBytes": -158,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -333,21 +430,29 @@
         "pass": true,
         "calls": 4,
         "renderedBytes": 1126,
-        "tokens": 339,
+        "tokens": 333,
         "detail": {
           "rounds": 4,
           "note": "CAS needs a trace capture round (snapshotId), not a read receipt"
         },
-        "durationMs": 240
+        "durationMs": 490
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 4,
+        "renderedBytes": 1023,
+        "tokens": 365,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "rounds": 3,
+          "note": "read receipt carries revision: zero extra rounds"
+        },
+        "durationMs": 53
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 32,
+        "renderedBytes": -103,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -361,16 +466,23 @@
         "detail": {
           "refused": true
         },
-        "durationMs": 42
+        "durationMs": 73
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 220,
+        "tokens": 48,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "refused": true
+        },
+        "durationMs": 26
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 41,
+        "renderedBytes": 203,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -384,16 +496,23 @@
         "detail": {
           "items": 1
         },
-        "durationMs": 75
+        "durationMs": 172
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 2,
+        "renderedBytes": 240,
+        "tokens": 86,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "items": 1
+        },
+        "durationMs": 55
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -30,
+        "renderedBytes": -133,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -408,16 +527,24 @@
           "planStatus": "plan",
           "appliedStatus": "applied"
         },
-        "durationMs": 112
+        "durationMs": 221
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 3,
+        "renderedBytes": 529,
+        "tokens": 161,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "planStatus": "plan",
+          "appliedStatus": "applied"
+        },
+        "durationMs": 65
       },
       "delta": {
-        "status": "skipped"
+        "tokens": 17,
+        "renderedBytes": -8,
+        "calls": 0,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -426,21 +553,28 @@
       "old": {
         "pass": true,
         "calls": 2,
-        "renderedBytes": 4921,
-        "tokens": 1440,
+        "renderedBytes": 5550,
+        "tokens": 1636,
         "detail": {
-          "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（16） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
+          "depsText": "## Trace file:rust_indexer/src/main.rs\n- rust 静态文件依赖；构建元数据仅读取，不执行构建命令、宏或包加载器。\n### 依赖（20） / 被依赖（1）\n- → `rust_indexer/src/absence.rs` · L20 · rust_mod · certain/r"
         },
-        "durationMs": 1337
+        "durationMs": 2455
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 1,
+        "renderedBytes": 1290,
+        "tokens": 386,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "renderedHead": "rust_indexer/src/main.rs (rust)\n  absence -> rust_indexer/src/absence.rs\n  budget -> rust_indexer/src/budget.rs\n  candidates -> rust_indexer/src/candidates.rs\n "
+        },
+        "durationMs": 68
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -1250,
+        "renderedBytes": -4260,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -456,16 +590,24 @@
           "hits": 150,
           "page1Bytes": 1307
         },
-        "durationMs": 121
+        "durationMs": 219
       },
       "new": {
-        "skipped": true,
+        "pass": true,
+        "calls": 5,
+        "renderedBytes": 6712,
+        "tokens": 2415,
         "detail": {
-          "reason": "sidecar binary not found: D:\\AI\\dsh-plugins\\dsh-forge-ng\\rust_indexer\\target\\release\\dsh_forge_indexer.exe (Rust deliverable pending)"
-        }
+          "pages": 5,
+          "hits": 150
+        },
+        "durationMs": 98
       },
       "delta": {
-        "status": "skipped"
+        "tokens": -2,
+        "renderedBytes": -10,
+        "calls": -1,
+        "passChange": "pass→pass"
       }
     },
     {
@@ -491,13 +633,13 @@
             "guidance": 377
           }
         },
-        "durationMs": 1450
+        "durationMs": 2591
       },
       "new": {
         "pass": true,
         "calls": 0,
-        "renderedBytes": 9865,
-        "tokens": 2181,
+        "renderedBytes": 0,
+        "tokens": 0,
         "detail": {
           "schemas": 5,
           "nativeTokens": 1952,
@@ -505,11 +647,11 @@
           "residentTokens": 2181,
           "residentBytes": 9865
         },
-        "durationMs": 216
+        "durationMs": 437
       },
       "delta": {
-        "tokens": -3889,
-        "renderedBytes": 3795,
+        "tokens": -6070,
+        "renderedBytes": -6070,
         "calls": 0,
         "passChange": "pass→pass"
       }
