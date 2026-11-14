@@ -67,7 +67,7 @@ const result = await build({
 // stub would only confirm the stub. esbuild catches the mechanical errors and
 // the assertions below catch the contract ones.
 // ---------------------------------------------------------------------------
-const CLIENT_ID = 'dsh-forge'
+const CLIENT_ID = 'dsh-forge-ng'  // must match the plugin id — a stale id collides with the old forge's cached client bundle
 
 const platformExternal = [
   'react',
