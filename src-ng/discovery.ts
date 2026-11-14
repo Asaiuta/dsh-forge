@@ -11,7 +11,7 @@
  * @module dsh-forge-ng/discovery
  */
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { workdirOf, type ForgeExec } from '../src/core.ts'
+import { workdirOf, type ForgeExec } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
 
 const GOVERN_PARAMETERS: ParameterSchemaSpec = {

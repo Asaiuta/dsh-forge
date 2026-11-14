@@ -16,23 +16,25 @@
 # 启动零开销：FFF 引擎懒启动——首次工具调用才建索引（ FinderPool 按工作区
 # 根缓存），DSH 会话启动路径上没有任何本插件的工作。
 #
-# 设置（用户 patch 层覆盖本行即可，见 README「插件设置」）：
+# 设置（用户 patch 层覆盖本行即可）：
 #   config:
-#     surface: full                    # 默认 retrieval，只注册检索工具
-#     hideBuiltinTools: true            # 默认 true；隐藏 read/glob/grep（full 再加 edit/write）
+#     sidecarPath: <abs>               # 默认 rust_indexer/target/release
+#     hideBuiltinTools: true            # 默认 true；隐藏 read/glob/grep/edit/write
+#     governPack: true                  # 默认 true；注册 forge_govern 治理存根
+#     statusCommand: true               # 默认 true；注册 /forge-ng-status
 
 - insert:
-    - id: dsh-forge
-      name: dsh-forge
+    - id: dsh-forge-ng
+      name: dsh-forge-ng
     # 设置页的宿主侧通道（GET/POST /forge-config）。独立成一行，因为它 inject
     # ['webServer','configEditor']：headless / SDK profile 没有 webServer，这一行
-    # 由 cordis 直接跳过，主行照常加载。保存走 configEditor.edit()（写 profile
-    # patch + Loader 正常生命周期），surface 才会真正重新注册。
-    - id: dsh-forge-http
-      name: 'dsh-forge/http'
+    # 由 cordis 直接跳过，主行照常加载。注意：http 面仍由旧 src 提供，其设置键
+    # （surface 等）对 ng 壳无效果，ng 只读 hideBuiltinTools/governPack/statusCommand。
+    - id: dsh-forge-ng-http
+      name: 'dsh-forge-ng/http'
     # 独立生命周期：设置页只重载调度器，不重载 Forge 工具。
-    - id: dsh-forge-harnessmm
-      name: 'dsh-forge/harnessmm'
+    - id: dsh-forge-ng-harnessmm
+      name: 'dsh-forge-ng/harnessmm'
       config:
         enabled: false
         selector: abstain

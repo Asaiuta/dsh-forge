@@ -50,7 +50,7 @@
  */
 
 import path from 'node:path'
-import { GREP_MAX_MATCHES_PER_FILE, LINE_MAX_CHARS, type GrepItem } from './core.ts'
+import { GREP_MAX_MATCHES_PER_FILE, LINE_MAX_CHARS, type GrepItem } from './grep-shared.ts'
 
 /**
  * How long a committed file stays authoritative.

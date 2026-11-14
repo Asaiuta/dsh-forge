@@ -8,7 +8,7 @@
  * @module dsh-forge-ng/tools
  */
 import type { ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { workdirOf, type ForgeExec, type ToolFailure } from '../src/core.ts'
+import { workdirOf, type ForgeExec, type ToolFailure } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
 
 /** Rendered text travels beside the value via WeakMap, never inside it. */

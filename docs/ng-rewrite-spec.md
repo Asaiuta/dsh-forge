@@ -17,6 +17,8 @@
 
 ## 1. 工具面（TS 壳注册，共 5 常驻 + 1 发现包）
 
+> cutover 修订：常驻面为 **6 工具**——`forge_file`（create/remove/move + CAS revision，补齐旧 ff_file 的写文件能力，隐藏内置 write 的前提）加入原 4 个检索/施工工具与 govern 存根之后，prompt 面 2,181→~2,320 tok，仍远低于 ≤2,400 目标。
+
 常驻（retrieval 面）：
 
 1. **forge_search** — `what: 'name'|'path'|'content'`。
@@ -113,7 +115,17 @@
   1. fuzzy 名称命中/弱命中标注 2. path glob 含排除 3. content fuzzy/plain/regex/multi(2 字面量) 4. 输出四态 content/files/count/summary 5. 空页缺席诊断 6. overlay 新鲜度（写后即搜）7. 单文件读整读/续读 8. 符号读 9. 批读 10. 单文件 5 处编辑 11. 多文件编辑 12. 漂移重锚（expect ±20 行）13. 歧义票据 14. CAS 拒绝（revision 不符）15. 语法错误拒绝 16. history 查询 17. rollback dryRun+执行 18. trace dependencies 19. 页幅/cursor 翻页边界 20. prompt 面（promptSurface 双方各跑）
 - 输出：markdown 对比表 + JSON 明细。token 计量复用 js-tiktoken o200k_base。
 
-## 5. 验证纪律
+## 5. Cutover 记录（2026-11-14 已执行）
+
+- **构建**：build.mjs 入口裁至 3 个（src-ng/index.ts → lib/index.js；http/harnessmm 保留旧 src），entryNames 拍平；旧 per-module 入口（旧测试直连用）随对比 harness 的存在一并退役。
+- **自包含**：src-ng 停止导入 ../src——exec.ts（ForgeExec/workdirOf）+ host/param-hygiene/execution/presentation 替代（presentation 层按无 ledger 依赖裁剪）+ builtin-writes 移植（replacements → forge_*，固定全量隐藏）。
+- **旧 src 解耦**：write-gates.ts（withNativeWrite/withFileLock(s)/workdirOf）与 grep-shared.ts（GREP_MAX_MATCHES_PER_FILE/LINE_MAX_CHARS/GrepItem）从 core.ts 抽出，core 转发保持兼容；ledger/operations/projects/execution 重指向，http 闭包不再经 core.ts 引入 fff 检索引擎（lib/index.js 0 fff 引用）。
+- **依赖未退役**：http/ledger 面合法携带旧校验/trace 栈（ledger-api 的验收记录 UI），闭包内 fff/tree-sitter/smol-toml/ignore 均被引用。彻底退役绑定 http 面重设计，见「遗留」。
+- **命名**：package.json name=dsh-forge-ng；cordis.patch.yml 三行更名（dsh-forge-ng / -ng-http / -ng-harnessmm）；exports 去 types 条件（lib/types 为旧模块产物，stale）。
+- **验证**：tsc（tsconfig-ng + 全仓）绿；smoke 含 fileops create→remove CAS 全链；mount-check 用假宿主加载构建产物断言 6 工具/引导段/状态命令/隐藏生命周期；对比 harness 双侧 20/20。
+- **遗留**：① 发现包动态挂载（manifest 0.15 + tools_addition）待宿主联调；② http/ledger 面重设计后退役 fff/tree-sitter 依赖；③ 设置页仍写旧键（surface 等），ng 只读 hideBuiltinTools/governPack/statusCommand；④ fuzzy 语义为自建评分，在线质量待 eval-quality。
+
+## 6. 验证纪律
 
 - 不跑全量旧测试。定向：forge-core `cargo test`（新模块单测：块匹配/漂移/预算/守卫/台账）、harness 全场景跑通、旧侧关键场景回归（读 parity：新旧 rendered 对同一文件 byte-equal 语义级一致）。
 - 交付判据：harness 20 场景全部 pass + 量化表达到 §0 目标 + `cargo test` 绿。

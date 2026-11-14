@@ -1,0 +1,1397 @@
+//! Edit tool layer (protocol v2 `edit`): CAS revisions, syntax checks,
+//! ambiguity tickets, multi-file batches and diff receipts. The pure engine
+//! lives in edit_v2.rs; persistence in ledger.rs.
+
+use crate::budget::V2Error;
+use crate::edit_v2::{
+    apply_edit_steps, apply_literal_edits, apply_literal_replace_all, diff_hunks, enclosing_symbol, infer_op, render_hunks,
+    DiffHunk, EditOptions, EditOutcome, EditStep, StepCandidate, StepReport,
+};
+use crate::guard::sha256_hex;
+use crate::lang::{detect_lang, self};
+use crate::ledger::{self, looks_binary, LedgerNode, StorePaths, TextEncoding};
+use crate::read_v2::{normalize, resolve_symbol_exact};
+use crate::symbol::Symbol;
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+const MAX_STEPS: usize = 50;
+const MAX_FILES: usize = 10;
+/// Single-file edit cap (legacy literal path's readBoundedFile budget).
+const EDIT_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn filename_of(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+/// Rel path with forward slashes; falls back to the absolute path.
+fn rel_forward(workspace: &str, abs: &str) -> String {
+    if workspace.is_empty() {
+        return abs.replace('\\', "/");
+    }
+    let norm = abs.replace('/', "\\");
+    let root = workspace.trim_end_matches(['/', '\\']);
+    match norm.to_lowercase().strip_prefix(&format!("{}\\", root.to_lowercase())) {
+        Some(rest) => rest.replace('\\', "/"),
+        None => abs.replace('\\', "/"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diff rendering
+// ---------------------------------------------------------------------------
+
+fn hunk_lines_value(hunks: &[DiffHunk]) -> Vec<Value> {
+    hunks
+        .iter()
+        .map(|hunk| {
+            json!({
+                "header": hunk.header,
+                "lines": hunk.lines,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// One file: read, plan, check
+// ---------------------------------------------------------------------------
+
+struct FilePlan {
+    path: String,
+    steps: Vec<EditStep>,
+    /// match=literal + replaceAll: one operation over every occurrence.
+    replace_all: bool,
+}
+
+struct PlannedFile {
+    old_raw: Vec<u8>,
+    new_raw: Vec<u8>,
+    planned_text: String,
+    old_text: String,
+    reports: Vec<StepReport>,
+    enc: TextEncoding,
+    created: bool,
+    original_partial: bool,
+    /// Literal mode keeps the raw bytes verbatim (BOM/CRLF untouched);
+    /// recorded for the ticket payload and future receipt hints.
+    #[allow(dead_code)]
+    literal: bool,
+}
+
+enum PlanOutcome {
+    Planned(PlannedFile),
+    Ticket { step_index: usize, candidates: Vec<StepCandidate>, reason: String, reports: Vec<StepReport> },
+    Failed { reason: String, reports: Vec<StepReport> },
+}
+
+/// Read + decode + plan one file.
+fn plan_file(plan: &FilePlan, pinned: &[(usize, StepCandidate)], expect_window: i64, literal: bool) -> Result<PlanOutcome, V2Error> {
+    let path = &plan.path;
+    let exists = Path::new(path).is_file();
+    let old_raw = if exists {
+        let meta = std::fs::metadata(path).map_err(|e| V2Error::eio(format!("stat {path}: {e}"), "check the file exists"))?;
+        if meta.len() > EDIT_SOURCE_BYTES {
+            return Err(V2Error::epage(format!("{path} exceeds the {}-byte edit cap", EDIT_SOURCE_BYTES), "edit narrower regions or split the file"));
+        }
+        std::fs::read(path).map_err(|e| V2Error::eio(format!("read {path}: {e}"), "retry; the file may be locked"))?
+    } else {
+        Vec::new()
+    };
+    let decoded = String::from_utf8(old_raw.clone())
+        .map_err(|_| V2Error::eparam(format!("{path} is not valid UTF-8 — text editing refused"), "convert the file to UTF-8 or use a binary-capable tool"))?;
+    if looks_binary(&decoded) {
+        return Err(V2Error::eparam(format!("{} looks binary or UTF-16 — text editing refused", filename_of(path)), "use a binary-capable tool"));
+    }
+    let enc = ledger::detect_encoding(&decoded);
+    let body_text = normalize(&decoded);
+    if !exists && !literal && !plan.steps.iter().any(|s| infer_op(s) == Some("insert")) {
+        return Err(V2Error::eparam(
+            format!("file not found: {path}"),
+            "create it with an insert step ({\"after\": 0, \"text\": ...})",
+        ));
+    }
+    if !exists && literal {
+        return Err(V2Error::eparam(format!("file not found: {path}"), "literal edits need an existing file; create it with block steps first"));
+    }
+
+    // Plan against the original snapshot.
+    let outcome = if literal && plan.replace_all {
+        let find = plan.steps.first().and_then(|s| s.find.clone()).unwrap_or_default();
+        let replace_with = plan.steps.first().and_then(|s| s.replace_with.clone()).unwrap_or_default();
+        apply_literal_replace_all(&decoded, &find, &replace_with).map(|(text, reports)| (text, reports))
+    } else if literal {
+        let pairs: Vec<(String, String)> = plan
+            .steps
+            .iter()
+            .map(|s| (s.find.clone().unwrap_or_default(), s.replace_with.clone().unwrap_or_default()))
+            .collect();
+        apply_literal_edits(&decoded, &pairs).map(|(text, reports)| (text, reports))
+    } else {
+        match apply_edit_steps(&body_text, &plan.steps, &EditOptions { expect_window, pinned_targets: pinned }) {
+            EditOutcome::Applied { text, reports } => Ok((text, reports)),
+            EditOutcome::Failed { reason, reports } => Err(format!("\u{1}failed\u{1}{reason}\u{1}{}", encode_reports(&reports))),
+            EditOutcome::Ambiguous { step_index, candidates, reason, reports } => {
+                Err(format!("\u{1}ambiguous\u{1}{step_index}\u{1}{reason}\u{1}{}|{}", encode_reports(&reports), encode_candidates(&candidates)))
+            }
+        }
+    };
+    let (planned_text, mut reports) = match outcome {
+        Ok(v) => v,
+        Err(serialized) => {
+            let mut parts = serialized.split('\u{1}');
+            parts.next();
+            let kind = parts.next().unwrap_or("failed");
+            if kind == "ambiguous" {
+                let step_index = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let reason = parts.next().unwrap_or("").to_string();
+                let rest = parts.next().unwrap_or("|");
+                let mut chunks = rest.splitn(2, '|');
+                let reports = decode_reports(chunks.next().unwrap_or("[]"));
+                let candidates = decode_candidates(chunks.next().unwrap_or("[]"));
+                return Ok(PlanOutcome::Ticket { step_index, candidates, reason, reports });
+            }
+            let reason = parts.next().unwrap_or("").to_string();
+            let reports = decode_reports(parts.next().unwrap_or("[]"));
+            return Ok(PlanOutcome::Failed { reason, reports });
+        }
+    };
+
+    let new_raw = if literal {
+        planned_text.clone().into_bytes()
+    } else {
+        ledger::encode_text(&planned_text, &enc).into_bytes()
+    };
+    // Parse the original once: the syntax baseline for revertOnSyntaxError and
+    // the enclosing-symbol annotation for every applied range.
+    let original_partial = match detect_lang(path) {
+        Some(l) if lang::supported(l) => {
+            let (symbols, partial) = crate::collect::Collector::extract(&body_text, l);
+            for report in reports.iter_mut() {
+                if let Some(range) = &report.original_range {
+                    if let Some(sym) = enclosing_symbol(&symbols, range.start) {
+                        report.symbol = Some(sym.qualified_name.clone());
+                    }
+                }
+            }
+            partial
+        }
+        _ => false,
+    };
+    Ok(PlanOutcome::Planned(PlannedFile {
+        old_raw,
+        new_raw,
+        planned_text,
+        old_text: body_text,
+        reports,
+        enc,
+        created: !exists,
+        original_partial,
+        literal,
+    }))
+}
+
+fn encode_reports(reports: &[StepReport]) -> String {
+    serde_json::to_string(&reports.iter().map(|r| r.to_value()).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into())
+}
+
+fn decode_reports(raw: &str) -> Vec<StepReport> {
+    serde_json::from_str::<Vec<Value>>(raw).map(|rows| rows.iter().map(report_from).collect()).unwrap_or_default()
+}
+
+fn report_from(row: &Value) -> StepReport {
+    let range = |key: &str| -> Option<StepCandidate> {
+        let r = row.get(key)?;
+        Some(StepCandidate {
+            start: r["start"].as_u64().unwrap_or(0) as u32,
+            end: r["end"].as_u64().unwrap_or(0) as u32,
+            start_offset: r["startOffset"].as_u64().map(|v| v as usize),
+            end_offset: r["endOffset"].as_u64().map(|v| v as usize),
+        })
+    };
+    StepReport {
+        index: row["index"].as_u64().unwrap_or(0) as usize,
+        op: row["op"].as_str().unwrap_or("target").into(),
+        status: row["status"].as_str().unwrap_or("failed").into(),
+        drift: row["drift"].as_i64(),
+        anchors_preserved: row["anchorsPreserved"].as_bool().unwrap_or(false),
+        indent_shifted: row["indentShifted"].as_bool().unwrap_or(false),
+        symbol: row["symbol"].as_str().map(String::from),
+        reason: row["reason"].as_str().map(String::from),
+        suggestions: Vec::new(),
+        original_range: range("originalRange"),
+        new_range: range("newRange"),
+    }
+}
+
+fn encode_candidates(candidates: &[StepCandidate]) -> String {
+    serde_json::to_string(candidates).unwrap_or_else(|_| "[]".into())
+}
+
+fn decode_candidates(raw: &str) -> Vec<StepCandidate> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Symbol spans (sourceSymbol edits)
+// ---------------------------------------------------------------------------
+
+/// Byte span of one symbol in the normalized source, leading comment included
+/// unless `include_leading_comment` is false (src/ast.ts symbolSpan).
+fn symbol_span(text: &str, symbol: &Symbol, include_leading_comment: bool) -> (usize, usize) {
+    let line_start_offset = |line: u32| -> usize {
+        if line <= 1 {
+            return 0;
+        }
+        let mut line_no = 1u32;
+        for (offset, ch) in text.char_indices() {
+            if ch == '\n' {
+                line_no += 1;
+                if line_no == line {
+                    return offset + 1;
+                }
+            }
+        }
+        text.len()
+    };
+    let mut start = line_start_offset(symbol.start_line);
+    if include_leading_comment {
+        if let Some(comment_line) = symbol.comment_start_line {
+            start = line_start_offset(comment_line);
+        }
+    }
+    let end_start = line_start_offset(symbol.end_line);
+    let end = text[end_start..].find('\n').map(|rel| end_start + rel).unwrap_or(text.len());
+    (start.min(text.len()), end.max(start).min(text.len()))
+}
+
+/// sourceSymbol edit: replace / delete / insert_before / insert_after.
+fn plan_symbol_edit(
+    text: &str,
+    language: &'static str,
+    source_symbol: &str,
+    edit: &str,
+    content: Option<&str>,
+    include_leading_comment: bool,
+) -> Result<(String, StepReport), V2Error> {
+    let (symbols, partial) = crate::collect::Collector::extract(text, language);
+    if partial {
+        return Err(V2Error::eparam("symbol edit requires a syntax-valid original parse", "fix the file first or edit with text steps"));
+    }
+    let symbol = resolve_symbol_exact(&symbols, source_symbol)?;
+    let (start, end) = symbol_span(text, symbol, include_leading_comment);
+    let (result, report_op) = match edit {
+        "replace" => {
+            let content = content.ok_or_else(|| V2Error::eparam("symbol replace requires content", "pass content with the new body"))?;
+            (format!("{}{}{}", &text[..start], normalize(content), &text[end..]), "replace")
+        }
+        "delete" => (format!("{}{}", &text[..start], &text[end..]), "delete"),
+        "insert_before" => {
+            let content = content.ok_or_else(|| V2Error::eparam("symbol insert_before requires content", "pass content with the new text"))?;
+            (format!("{}{}{}", &text[..start], normalize(content), &text[start..]), "insert")
+        }
+        "insert_after" => {
+            let content = content.ok_or_else(|| V2Error::eparam("symbol insert_after requires content", "pass content with the new text"))?;
+            (format!("{}{}{}", &text[..end], normalize(content), &text[end..]), "insert")
+        }
+        other => {
+            return Err(V2Error::eparam(
+                format!("symbol edit must be replace, delete, insert_before or insert_after — got {other}"),
+                "pick one of the four edits",
+            ));
+        }
+    };
+    let line = |at: usize| text[..at].split('\n').count() as u32;
+    let report = StepReport {
+        index: 0,
+        op: report_op.into(),
+        status: "applied".into(),
+        symbol: Some(symbol.qualified_name.clone()),
+        original_range: Some(StepCandidate { start: line(start), end: line(end), start_offset: Some(start), end_offset: Some(end) }),
+        ..Default::default()
+    };
+    Ok((result, report))
+}
+
+// ---------------------------------------------------------------------------
+// Commit: write files, append one ledger batch
+// ---------------------------------------------------------------------------
+
+struct CommitFile {
+    path: String,
+    old_raw: Vec<u8>,
+    new_raw: Vec<u8>,
+    enc: TextEncoding,
+    created: bool,
+}
+
+/// One committed file's identity for the receipt.
+pub struct CommittedFile {
+    pub rel: String,
+    pub revision: String,
+    pub created: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_files(
+    store: &StorePaths,
+    files: Vec<CommitFile>,
+    reason: &str,
+    actor: &str,
+) -> Result<(u64, Vec<CommittedFile>, Option<u64>), V2Error> {
+    let mut nodes: Vec<LedgerNode> = Vec::new();
+    let mut committed: Vec<CommittedFile> = Vec::new();
+    let mut external: Option<u64> = None;
+    // External-modification tripwire first: disk content differing from the
+    // ledger's last-known state is snapshotted so rollback never swallows it.
+    for file in &files {
+        let rel = rel_forward(&store.root, &file.path);
+        let current = sha256_hex(&file.old_raw);
+        let known = ledger::read_known_state(store, &rel);
+        if known.is_some_and(|state| state.hash != current) && !file.created {
+            let batch_id = ledger::record_external_state(store, &rel, &file.old_raw, file.enc.eol, file.enc.bom)?;
+            external = Some(batch_id);
+        }
+    }
+    for file in &files {
+        let rel = rel_forward(&store.root, &file.path);
+        let before = if file.created { None } else { Some(ledger::put_blob(store, &file.old_raw)?) };
+        let after = ledger::put_blob(store, &file.new_raw)?;
+        committed.push(CommittedFile { rel: rel.clone(), revision: after.clone(), created: file.created });
+        // CAS re-check at the fence: the bytes we planned against must still be
+        // on disk.
+        if !file.created {
+            let on_disk = std::fs::read(&file.path).ok().map(|b| sha256_hex(&b));
+            if on_disk.is_some() && on_disk != Some(sha256_hex(&file.old_raw)) {
+                return Err(V2Error::eio(format!("file changed while planning: {}; nothing written", file.path), "re-read the file and redo the edit"));
+            }
+        }
+        ledger::atomic_write(Path::new(&file.path), &file.new_raw)?;
+        nodes.push(LedgerNode {
+            file: rel,
+            op: if file.created { "create".into() } else { "update".into() },
+            before,
+            after: Some(after),
+            bytes: file.new_raw.len() as u64,
+            eol: file.enc.eol.to_string(),
+            bom: file.enc.bom,
+        });
+    }
+    let batch = ledger::append_batch(store, "edit", reason, actor, None, nodes)?;
+    Ok((batch.id, committed, external))
+}
+
+// ---------------------------------------------------------------------------
+// Request parsing
+// ---------------------------------------------------------------------------
+
+/// (plans, literal, reason, expect_window, revert_on_syntax, receipt_diff, revision)
+#[allow(clippy::type_complexity)]
+fn parse_edit_request(
+    req: &Value,
+) -> Result<(Vec<FilePlan>, bool, String, i64, bool, bool, Option<String>), V2Error> {
+    let literal = req.get("match").and_then(Value::as_str).map(|m| m == "literal").unwrap_or(false);
+    if req.get("match").and_then(Value::as_str).is_some_and(|m| m != "block" && m != "literal") {
+        return Err(V2Error::eparam("match must be block or literal", "block matches whole lines with indentation tolerance; literal is an exact substring"));
+    }
+    let expect_window = if req.get("expectReanchor").and_then(Value::as_bool).unwrap_or(true) { 20 } else { 0 };
+    let revert_on_syntax = req.get("revertOnSyntaxError").and_then(Value::as_bool).unwrap_or(true);
+    let receipt_diff = req.get("receipt").and_then(Value::as_str) == Some("diff");
+    if req.get("receipt").and_then(Value::as_str).is_some_and(|r| r != "summary" && r != "diff") {
+        return Err(V2Error::eparam("receipt must be summary or diff", "summary is the default"));
+    }
+    let reason = req.get("reason").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    if reason.is_empty() {
+        return Err(V2Error::eparam(
+            "reason is required for every construction step (development-history ledger)",
+            "re-send with e.g. {\"path\": ..., \"steps\": [...], \"reason\": \"fix: guard empty token\"}",
+        ));
+    }
+    let revision = req
+        .get("revision")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if req.get("revision").is_some() && revision.is_none() {
+        return Err(V2Error::eparam("revision must be a sha256 hex string (or null)", "copy the revision from the forge_read receipt, or omit it"));
+    }
+    let steps_from = |value: &Value| -> Result<Vec<EditStep>, V2Error> {
+        let arr = value.as_array().ok_or_else(|| V2Error::eparam("steps must be an array", "steps:[{...}], 1-50 entries"))?;
+        if arr.is_empty() || arr.len() > MAX_STEPS {
+            return Err(V2Error::eparam(format!("steps requires 1-{MAX_STEPS} step objects"), "split the batch"));
+        }
+        let mut out = Vec::new();
+        for step in arr {
+            let parsed = EditStep::from_value(step)
+                .ok_or_else(|| V2Error::eparam("every step must be an object", "steps take find/replaceWith, start/end/text, after/text"))?;
+            if literal {
+                let ok_keys = parsed.keys().iter().all(|k| ["find", "replaceWith"].contains(k))
+                    && (parsed.op.is_none() || parsed.op.as_deref() == Some("target"));
+                if !ok_keys {
+                    return Err(V2Error::eparam("match=literal takes {find,replaceWith} (op omitted or target); line operations use match=block", "drop the extra step fields"));
+                }
+                if parsed.find.as_deref().map(str::is_empty).unwrap_or(true) || parsed.replace_with.is_none() {
+                    return Err(V2Error::eparam("match=literal requires nonempty find and explicit replaceWith", "empty replaceWith deletes the match"));
+                }
+            }
+            out.push(parsed);
+        }
+        Ok(out)
+    };
+    let mut plans = Vec::new();
+    if let Some(files) = req.get("files").and_then(Value::as_array) {
+        if files.is_empty() || files.len() > MAX_FILES {
+            return Err(V2Error::eparam(format!("files requires 1-{MAX_FILES} file entries"), "split the batch"));
+        }
+        if req.get("path").is_some() || req.get("steps").is_some() {
+            return Err(V2Error::eparam("provide either files or path/steps, not both", "multi-file batches use files alone"));
+        }
+        for entry in files {
+            let obj = entry.as_object().ok_or_else(|| V2Error::eparam("each files entry must be {path, steps}", "files:[{path, steps}]"))?;
+            let path = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if path.is_empty() {
+                return Err(V2Error::eparam("each files entry needs a path", "files:[{path, steps}]"));
+            }
+            for key in obj.keys() {
+                if !["path", "steps"].contains(&key.as_str()) {
+                    return Err(V2Error::eparam(format!("unknown files entry field: {key}"), "entries take path and steps"));
+                }
+            }
+            let steps = steps_from(obj.get("steps").unwrap_or(&Value::Null))?;
+            plans.push(FilePlan { path: path.to_string(), steps, replace_all: false });
+        }
+    } else if let Some(path) = req.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if req.get("sourceSymbol").is_some() {
+            if req.get("steps").is_some() || req.get("find").is_some() {
+                return Err(V2Error::eparam("sourceSymbol is exclusive with steps and find/replaceWith", "drop one of them"));
+            }
+            if req.get("edit").is_none() {
+                return Err(V2Error::eparam("symbol edit requires edit=replace|delete|insert_before|insert_after", "pick one of the four"));
+            }
+            plans.push(FilePlan { path: path.to_string(), steps: Vec::new(), replace_all: false });
+        } else if let Some(find) = req.get("find").and_then(Value::as_str).map(str::to_string) {
+            if req.get("steps").is_some() {
+                return Err(V2Error::eparam("provide either steps or the find/replaceWith single-step shorthand, not both", "drop one of them"));
+            }
+            let replace_with = req.get("replaceWith").and_then(Value::as_str).unwrap_or("");
+            if req.get("replaceWith").is_none() {
+                return Err(V2Error::eparam("replaceWith is required with find", "use an empty string to delete the matched block"));
+            }
+            let step = EditStep { find: Some(find.clone()), replace_with: Some(replace_with.to_string()), ..Default::default() };
+            let replace_all = literal && req.get("replaceAll").and_then(Value::as_bool).unwrap_or(false);
+            plans.push(FilePlan { path: path.to_string(), steps: vec![step], replace_all });
+        } else {
+            let steps = steps_from(req.get("steps").unwrap_or(&Value::Null))?;
+            if req.get("replaceWith").is_some() || req.get("replaceAll").is_some() {
+                return Err(V2Error::eparam("replaceAll requires the single find/replaceWith shorthand", "batch distinct changes with steps"));
+            }
+            plans.push(FilePlan { path: path.to_string(), steps, replace_all: false });
+        }
+    } else {
+        return Err(V2Error::eparam("path is required", "edit takes path (+steps), files:[{path, steps}], or path+sourceSymbol"));
+    }
+    Ok((plans, literal, reason, expect_window, revert_on_syntax, receipt_diff, revision))
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Protocol v2 `edit` entry point.
+pub fn edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    // Ticket reply: the saved batch is replayed against its original snapshot.
+    // Wire-protocol fields (id/method/v) and the caller-resolved root are not
+    // business arguments — a flat JSON request carries them on every call.
+    if let Some(ticket_id) = req.get("ticket").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        const WIRE_FIELDS: &[&str] = &["ticket", "choice", "receipt", "root", "id", "method", "v"];
+        let foreign: Vec<&String> = req
+            .as_object()
+            .map(|obj| obj.keys().filter(|k| !WIRE_FIELDS.contains(&k.as_str())).collect())
+            .unwrap_or_default();
+        if let Some(key) = foreign.first() {
+            return Err(V2Error::eparam(
+                format!("a ticket reply takes only {{ticket, choice, receipt?}} — drop \"{key}\""),
+                "re-send with ticket, choice (and receipt) alone",
+            ));
+        }
+        return ticket_reply(ticket_id, req.get("choice"), req.get("receipt").and_then(Value::as_str) == Some("diff"), workspace_root);
+    }
+    let (mut plans, literal, reason, expect_window, revert_on_syntax, receipt_diff, revision) = parse_edit_request(req)?;
+    let actor = req.get("actor").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let store = ledger::store_for(workspace_root);
+
+    // Symbol edit: sourceSymbol + edit + content on one file.
+    if let Some(source_symbol) = req.get("sourceSymbol").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let path = &plans[0].path;
+        cas_check(path, revision.as_deref())?;
+        let edit_kind = req.get("edit").and_then(Value::as_str).unwrap_or("replace");
+        if !["replace", "delete", "insert_before", "insert_after"].contains(&edit_kind) {
+            return Err(V2Error::eparam("symbol edit requires edit=replace|delete|insert_before|insert_after", "pick one of the four"));
+        }
+        let content = req.get("content").and_then(Value::as_str);
+        if edit_kind == "delete" {
+            if content.is_some() {
+                return Err(V2Error::eparam("symbol delete takes no content", "drop content"));
+            }
+        } else if content.is_none() {
+            return Err(V2Error::eparam("symbol edit requires content", "pass content with the new text"));
+        }
+        let include_comment = req.get("includeLeadingComment").and_then(Value::as_bool).unwrap_or(true);
+        let raw = std::fs::read(path.as_str()).map_err(|e| V2Error::eio(format!("read {path}: {e}"), "retry"))?;
+        let decoded = String::from_utf8(raw.clone()).map_err(|_| V2Error::eparam(format!("{path} is not valid UTF-8"), "convert the file to UTF-8"))?;
+        if looks_binary(&decoded) {
+            return Err(V2Error::eparam(format!("{} looks binary — text editing refused", filename_of(path)), "use a binary-capable tool"));
+        }
+        let enc = ledger::detect_encoding(&decoded);
+        let body = normalize(&decoded);
+        let language = detect_lang(path).ok_or_else(|| {
+            V2Error::eparam(format!("unsupported language for symbol editing: {}", filename_of(path)), "use text steps or literal match instead")
+        })?;
+        if !lang::supported(language) {
+            return Err(V2Error::eparam(format!("unsupported language for symbol editing: {language}"), "use text steps or literal match instead"));
+        }
+        let (planned_text, mut report) = plan_symbol_edit(&body, language, source_symbol, edit_kind, content, include_comment)?;
+        report.index = 0;
+        if let Some(range) = &report.original_range {
+            let (symbols, _) = crate::collect::Collector::extract(&body, language);
+            if let Some(sym) = enclosing_symbol(&symbols, range.start) {
+                report.symbol = Some(sym.qualified_name.clone());
+            }
+        }
+        let planned = PlannedFile {
+            old_raw: raw,
+            new_raw: ledger::encode_text(&planned_text, &enc).into_bytes(),
+            planned_text,
+            old_text: body,
+            reports: vec![report],
+            enc,
+            created: false,
+            original_partial: false,
+            literal: false,
+        };
+        return finish(plans.remove(0), planned, &store, &reason, &actor, revert_on_syntax, receipt_diff, true);
+    }
+
+    // Single file or multi-file batch. Everything plans before anything writes;
+    // the optional CAS revision is checked against disk before each plan.
+    let mut planned_files: Vec<(FilePlan, PlannedFile)> = Vec::new();
+    for plan in &plans {
+        cas_check(&plan.path, revision.as_deref())?;
+        let pinned: Vec<(usize, StepCandidate)> = Vec::new();
+        match plan_file(plan, &pinned, expect_window, literal)? {
+            PlanOutcome::Failed { reason, reports } => {
+                if plans.len() == 1 {
+                    let rendered = failure_render(&reason, &reports);
+                    let value = json!({ "status": "error", "reason": reason, "notes": [reason.clone()], "reports": reports.iter().map(|r| r.to_value()).collect::<Vec<_>>() });
+                    return Ok((value, rendered));
+                }
+                return Err(V2Error::eparam(
+                    format!("{}: {reason}", plan.path),
+                    "fix the failing step; a batch lands whole or writes nothing",
+                ));
+            }
+            PlanOutcome::Ticket { step_index, candidates, reason, reports } => {
+                let file_sha = std::fs::read(&plan.path).ok().map(|b| sha256_hex(&b)).unwrap_or_default();
+                let ticket = ledger::create_ticket(&json!({
+                    "file": plan.path,
+                    "steps": plan.steps.iter().map(step_value).collect::<Vec<_>>(),
+                    "stepIndex": step_index,
+                    "candidates": candidates.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
+                    "reason": reason,
+                    "mode": "atomic",
+                    "revertOnSyntaxError": revert_on_syntax,
+                    "literal": literal,
+                    "sourceHash": file_sha,
+                    "workdir": workspace_root,
+                    "decisions": [],
+                }))?;
+                let _ = reports;
+                let rendered = ticket_render(&ticket, &candidates, &plan.path);
+                let value = json!({ "status": "ticket", "ticket": ticket, "file": plan.path, "candidates": candidates_value(&candidates) });
+                return Ok((value, rendered));
+            }
+            PlanOutcome::Planned(planned) => planned_files.push((FilePlan { path: plan.path.clone(), steps: plan.steps.clone(), replace_all: false }, planned)),
+        }
+    }
+
+    // Syntax gate + no-change detection per file, then one ledger batch.
+    let mut commits: Vec<CommitFile> = Vec::new();
+    let mut applied = 0usize;
+    let mut skipped = 0usize;
+    let mut all_reports: Vec<StepReport> = Vec::new();
+    let mut syntax_warnings: Vec<String> = Vec::new();
+    let mut diffs: Vec<(String, String, String)> = Vec::new(); // (rel, before, after)
+    let mut changed_any = false;
+    let mut created_any = false;
+    for (plan, planned) in planned_files.iter_mut() {
+        all_reports.extend(planned.reports.iter().cloned());
+        // Syntax gate: refuse when the planned text introduces errors into a
+        // file that parsed cleanly (or is being created).
+        let language = detect_lang(&plan.path).filter(|l| lang::supported(l));
+        if let Some(l) = language {
+            let planned_partial = crate::collect::Collector::extract(&planned.planned_text, l).1;
+            if planned_partial && !planned.original_partial && revert_on_syntax {
+                let reason = "the edit introduces syntax errors into a file that previously parsed cleanly — nothing written; fix the steps or drop revertOnSyntaxError".to_string();
+                if plans.len() == 1 {
+                    let value = json!({
+                        "status": "error",
+                        "reason": reason,
+                        "notes": [reason.clone()],
+                        "reports": planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+                    });
+                    return Ok((value, format!("error: ESYNTAX: {reason}\nrecover: fix the steps or re-send with revertOnSyntaxError=false")));
+                }
+                return Err(V2Error::esyntax(format!("{}: {reason}", plan.path), "fix the steps or re-send with revertOnSyntaxError=false"));
+            }
+            if planned_partial {
+                syntax_warnings.push(if planned.created || !planned.original_partial {
+                    "edit introduced tree-sitter syntax errors — content was written, verify the file".to_string()
+                } else {
+                    "post-edit tree-sitter parse reports syntax errors (pre-existing ones may be included) — content was written, verify the file".to_string()
+                });
+            }
+        }
+        let no_change = sha256_hex(&planned.new_raw) == sha256_hex(&planned.old_raw);
+        if no_change {
+            continue;
+        }
+        changed_any = true;
+        created_any |= planned.created;
+        applied += planned.reports.iter().filter(|r| r.status == "applied" || r.status == "drifted").count();
+        skipped += planned.reports.iter().filter(|r| r.status == "skipped").count();
+        if receipt_diff {
+            let rel = rel_forward(workspace_root, &plan.path);
+            diffs.push((rel, planned.old_text.clone(), planned.planned_text.clone()));
+        }
+        commits.push(CommitFile {
+            path: plan.path.clone(),
+            old_raw: planned.old_raw.clone(),
+            new_raw: planned.new_raw.clone(),
+            enc: planned.enc,
+            created: planned.created,
+        });
+    }
+
+    if !changed_any {
+        let notes = vec!["content identical — nothing written, nothing recorded".to_string()];
+        let rendered = format!("applied {} step(s) — content identical, nothing written", applied);
+        let value = json!({
+            "status": "ok",
+            "applied": applied,
+            "skipped": skipped,
+            "files": plans.iter().map(|p| json!({ "path": p.path, "changed": false })).collect::<Vec<_>>(),
+            "notes": notes,
+            "reports": all_reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+        });
+        return Ok((value, rendered));
+    }
+
+    let (batch, committed, external) = commit_files(&store, commits, &reason, &actor)?;
+    let files: Vec<Value> = committed
+        .iter()
+        .map(|file| json!({ "path": file.rel, "revision": file.revision, "changed": true, "created": file.created }))
+        .collect();
+    let mut notes: Vec<String> = syntax_warnings;
+    if let Some(external_batch) = external {
+        notes.insert(0, format!("an external change was snapshotted first as batch #{external_batch}"));
+    }
+    // Receipt.
+    let mut lines = vec![format!(
+        "applied {applied} step(s){} — batch #{batch} in the ledger",
+        if skipped > 0 { format!(", skipped {skipped}") } else { String::new() },
+    )];
+    if created_any {
+        lines.insert(1, "(file created)".to_string());
+    }
+    for report in &all_reports {
+        let ordinary = receipt_diff && report.status == "applied" && report.reason.is_none() && report.drift.is_none() && !report.anchors_preserved && !report.indent_shifted && report.symbol.is_none();
+        if ordinary {
+            continue;
+        }
+        if report.status == "skipped" && report.reason.is_none() {
+            continue;
+        }
+        let mut bits = vec![report.op.clone(), report.status.clone()];
+        if let Some(drift) = report.drift {
+            bits.push(format!("drift {}{drift}", if drift > 0 { "+" } else { "" }));
+        }
+        if report.anchors_preserved { bits.push("anchors kept".into()); }
+        if report.indent_shifted { bits.push("re-indented".into()); }
+        if let Some(sym) = &report.symbol { bits.push(format!("in {sym}")); }
+        if let Some(range) = &report.original_range { bits.push(format!("orig L{}-{}", range.start, range.end)); }
+        if let Some(range) = &report.new_range { bits.push(format!("new L{}-{}", range.start, range.end)); }
+        let reason_text = report.reason.as_ref().map(|r| format!(" — {r}")).unwrap_or_default();
+        lines.push(format!("  step {}: {}{}", report.index, bits.join(", "), reason_text));
+    }
+    // Notes render under the receipt: they are facts about the commit.
+    for note in &notes {
+        lines.push(format!("[{note}]"));
+    }
+    let mut value = json!({
+        "status": "ok",
+        "batch": batch,
+        "applied": applied,
+        "skipped": skipped,
+        "files": files,
+        "notes": notes,
+        "reports": all_reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+    });
+    if receipt_diff {
+        let mut hunks_value: Vec<Value> = Vec::new();
+        let mut hunk_lines: Vec<String> = Vec::new();
+        let mut total = 0usize;
+        let mut complete = true;
+        for (rel, before, after) in &diffs {
+            let (hunks, coarse) = diff_hunks(before, after);
+            total += hunks.len();
+            for hunk in hunks {
+                if coarse {
+                    complete = false;
+                }
+                hunk_lines.push(format!("{rel} {}", hunk.header));
+                for line in &hunk.lines {
+                    hunk_lines.push(format!("{}{}", line["kind"].as_str().unwrap_or(" "), line["text"].as_str().unwrap_or("")));
+                }
+                hunks_value.push(json!({ "path": rel, "header": hunk.header, "lines": hunk.lines }));
+            }
+        }
+        value.as_object_mut().unwrap().insert("diff".into(), json!({ "hunks": hunks_value, "complete": complete, "total": total }));
+        lines.extend(hunk_lines);
+    }
+    Ok((value, lines.join("\n")))
+}
+
+/// CAS revision check against the bytes on disk (protocol v2 EREV contract).
+fn cas_check(path: &str, revision: Option<&str>) -> Result<(), V2Error> {
+    let Some(expected) = revision else { return Ok(()) };
+    let Some(bytes) = std::fs::read(path).ok() else {
+        return Err(V2Error::erev(
+            format!("revision mismatch: {path} does not exist"),
+            "re-read the file with forge_read to get its current revision",
+        ));
+    };
+    let actual = sha256_hex(&bytes);
+    if actual != expected.to_lowercase() {
+        return Err(V2Error::erev(
+            format!("revision mismatch: {path} changed since the read; its actual revision is {actual}"),
+            format!("re-read {path} with forge_read and redo the edit against the new content, or re-send with revision=\"{actual}\""),
+        ));
+    }
+    Ok(())
+}
+
+fn step_value(step: &EditStep) -> Value {
+    let mut out = Map::new();
+    if let Some(op) = &step.op { out.insert("op".into(), json!(op)); }
+    if let Some(start) = step.start { out.insert("start".into(), json!(start)); }
+    if let Some(end) = step.end { out.insert("end".into(), json!(end)); }
+    if let Some(after) = step.after { out.insert("after".into(), json!(after)); }
+    if let Some(find) = &step.find { out.insert("find".into(), json!(find)); }
+    if let Some(replace_with) = &step.replace_with { out.insert("replaceWith".into(), json!(replace_with)); }
+    if let Some(text) = &step.text { out.insert("text".into(), json!(text)); }
+    if let Some(expect) = &step.expect { out.insert("expect".into(), json!(expect)); }
+    if step.inline { out.insert("inline".into(), json!(true)); }
+    Value::Object(out)
+}
+
+fn candidates_value(candidates: &[StepCandidate]) -> Vec<Value> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let mut out = json!({ "index": index, "start": c.start, "end": c.end });
+            if let Some(offset) = c.start_offset { out.as_object_mut().unwrap().insert("startOffset".into(), json!(offset)); }
+            if let Some(offset) = c.end_offset { out.as_object_mut().unwrap().insert("endOffset".into(), json!(offset)); }
+            out
+        })
+        .collect()
+}
+
+fn ticket_render(ticket: &str, candidates: &[StepCandidate], file: &str) -> String {
+    let mut lines = vec![format!(
+        "ambiguous target in {file} — nothing written; ticket {ticket} signed. Apply it with edit {{ticket: \"{ticket}\", choice: <index>}} (no path, no steps)"
+    )];
+    for (index, c) in candidates.iter().enumerate() {
+        lines.push(format!("  [{index}] L{}-{}", c.start, c.end));
+    }
+    lines.join("\n")
+}
+
+fn failure_render(reason: &str, reports: &[StepReport]) -> String {
+    let mut lines = vec![format!("error: {reason}")];
+    for report in reports.iter().filter(|r| r.status == "failed" || r.status == "skipped") {
+        if let Some(reason) = &report.reason {
+            lines.push(format!("  step {}: {}, {} — {reason}", report.index, report.op, report.status));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Finish one planned file: syntax gate (already applied by the caller), then
+/// commit. `syntax_checked` marks that the gate ran in `edit`.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    plan: FilePlan,
+    mut planned: PlannedFile,
+    store: &StorePaths,
+    reason: &str,
+    actor: &str,
+    revert_on_syntax: bool,
+    receipt_diff: bool,
+    syntax_checked: bool,
+) -> Result<(Value, String), V2Error> {
+    let _ = syntax_checked;
+    let language = detect_lang(&plan.path).filter(|l| lang::supported(l));
+    if let Some(l) = language {
+        let planned_partial = crate::collect::Collector::extract(&planned.planned_text, l).1;
+        if planned_partial && !planned.original_partial && revert_on_syntax {
+            let reason = "the edit introduces syntax errors into a file that previously parsed cleanly — nothing written; fix the steps or drop revertOnSyntaxError".to_string();
+            return Ok((
+                json!({ "status": "error", "reason": reason, "notes": [reason.clone()] }),
+                format!("error: ESYNTAX: {reason}\nrecover: fix the steps or re-send with revertOnSyntaxError=false"),
+            ));
+        }
+    }
+    let no_change = sha256_hex(&planned.new_raw) == sha256_hex(&planned.old_raw);
+    if no_change {
+        let applied = planned.reports.iter().filter(|r| r.status == "applied" || r.status == "drifted").count();
+        let rendered = format!("applied {applied} step(s) — content identical, nothing written");
+        return Ok((
+            json!({
+                "status": "ok",
+                "applied": applied,
+                "skipped": 0,
+                "files": [{ "path": rel_forward(store.root.as_str(), &plan.path), "changed": false }],
+                "notes": ["content identical — nothing written, nothing recorded"],
+            }),
+            rendered,
+        ));
+    }
+    let (batch, committed, _external) = commit_files(
+        store,
+        vec![CommitFile {
+            path: plan.path.clone(),
+            old_raw: planned.old_raw.clone(),
+            new_raw: planned.new_raw.clone(),
+            enc: planned.enc,
+            created: planned.created,
+        }],
+        reason,
+        actor,
+    )?;
+    let applied = planned.reports.iter().filter(|r| r.status == "applied" || r.status == "drifted").count();
+    let skipped = planned.reports.iter().filter(|r| r.status == "skipped").count();
+    let mut lines = vec![format!(
+        "applied {applied} step(s){} — batch #{batch} in the ledger",
+        if skipped > 0 { format!(", skipped {skipped}") } else { String::new() },
+    )];
+    for report in planned.reports.iter_mut() {
+        let ordinary = receipt_diff && report.status == "applied" && report.reason.is_none() && report.drift.is_none() && !report.anchors_preserved && !report.indent_shifted && report.symbol.is_none();
+        if ordinary || (report.status == "skipped" && report.reason.is_none()) {
+            continue;
+        }
+        let mut bits = vec![report.op.clone(), report.status.clone()];
+        if let Some(drift) = report.drift {
+            bits.push(format!("drift {}{drift}", if drift > 0 { "+" } else { "" }));
+        }
+        if report.anchors_preserved { bits.push("anchors kept".into()); }
+        if report.indent_shifted { bits.push("re-indented".into()); }
+        if let Some(sym) = &report.symbol { bits.push(format!("in {sym}")); }
+        if let Some(range) = &report.original_range { bits.push(format!("orig L{}-{}", range.start, range.end)); }
+        if let Some(range) = &report.new_range { bits.push(format!("new L{}-{}", range.start, range.end)); }
+        let extra = report.reason.as_ref().map(|r| format!(" — {r}")).unwrap_or_default();
+        lines.push(format!("  step {}: {}{}", report.index, bits.join(", "), extra));
+    }
+    let mut value = json!({
+        "status": "ok",
+        "batch": batch,
+        "applied": applied,
+        "skipped": skipped,
+        "files": committed.iter().map(|file| json!({ "path": file.rel, "revision": file.revision, "changed": true, "created": file.created })).collect::<Vec<_>>(),
+        "reports": planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+        "notes": [],
+    });
+    if receipt_diff {
+        let rel = rel_forward(store.root.as_str(), &plan.path);
+        let (hunks, coarse) = diff_hunks(&planned.old_text, &planned.planned_text);
+        value.as_object_mut().unwrap().insert("diff".into(), json!({
+            "hunks": hunk_lines_value(&hunks),
+            "complete": !coarse,
+            "total": hunks.len(),
+        }));
+        lines.extend(render_hunks(&hunks).into_iter().map(|block| format!("{rel} {block}")));
+    }
+    Ok((value, lines.join("\n")))
+}
+
+/// Apply the batch a ticket parked, measured against the snapshot its
+/// candidates came from. Changed content invalidates the ticket.
+fn ticket_reply(
+    ticket_id: &str,
+    choice: Option<&Value>,
+    receipt_diff: bool,
+    workspace_root: &str,
+) -> Result<(Value, String), V2Error> {
+    let ticket = ledger::load_ticket(ticket_id)?;
+    let payload = &ticket["payload"];
+    let file = payload["file"].as_str().unwrap_or("").to_string();
+    let step_index = payload["stepIndex"].as_u64().unwrap_or(0) as usize;
+    let candidates: Vec<StepCandidate> = payload["candidates"].as_array().map(|rows| rows.iter().map(candidate_from).collect()).unwrap_or_default();
+    let choices = parse_choice(choice, candidates.len())?;
+    let chosen: Vec<StepCandidate> = choices.iter().map(|i| candidates[*i].clone()).collect();
+    let steps: Vec<EditStep> = payload["steps"].as_array().map(|rows| rows.iter().filter_map(EditStep::from_value).collect()).unwrap_or_default();
+    let reason = payload["reason"].as_str().unwrap_or("").to_string();
+    let revert_on_syntax = payload["revertOnSyntaxError"].as_bool().unwrap_or(true);
+    let literal = payload["literal"].as_bool().unwrap_or(false);
+    let source_hash = payload["sourceHash"].as_str().unwrap_or("").to_string();
+
+    // Same snapshot contract: any drift requires a new decision.
+    let current = std::fs::read(&file).ok().map(|b| sha256_hex(&b)).unwrap_or_default();
+    if current != source_hash {
+        ledger::delete_ticket(ticket_id);
+        return Err(V2Error::eambig(
+            format!("ticket invalidated: {file} changed since the ticket was signed (source hash differs); nothing written"),
+            "re-send the original edit against current content",
+        ));
+    }
+    let plan = FilePlan { path: file.clone(), steps, replace_all: literal };
+    let pinned: Vec<(usize, StepCandidate)> = chosen.iter().map(|c| (step_index, c.clone())).collect();
+    let outcome = plan_file(&plan, &pinned, 20, literal)?;
+    match outcome {
+        PlanOutcome::Planned(planned) => {
+            let store = ledger::store_for(workspace_root);
+            let result = finish(plan, planned, &store, &reason, "unknown", revert_on_syntax, receipt_diff, true);
+            // Success consumes the ticket; a fresh ambiguity supersedes it.
+            if result.is_ok() {
+                ledger::delete_ticket(ticket_id);
+            }
+            result
+        }
+        PlanOutcome::Failed { reason, reports } => {
+            ledger::delete_ticket(ticket_id);
+            Ok((
+                json!({ "status": "error", "reason": reason, "notes": [reason.clone()], "reports": reports.iter().map(|r| r.to_value()).collect::<Vec<_>>() }),
+                failure_render(&reason, &reports),
+            ))
+        }
+        PlanOutcome::Ticket { step_index, candidates, reason, .. } => {
+            // A fresh ambiguity (another target step of the same batch)
+            // supersedes the consumed ticket with the full batch payload.
+            ledger::delete_ticket(ticket_id);
+            let ticket = ledger::create_ticket(&json!({
+                "file": plan.path,
+                "steps": plan.steps.iter().map(step_value).collect::<Vec<_>>(),
+                "stepIndex": step_index,
+                "candidates": candidates.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
+                "reason": reason,
+                "mode": "atomic",
+                "revertOnSyntaxError": revert_on_syntax,
+                "literal": literal,
+                "sourceHash": current,
+                "workdir": workspace_root,
+                "decisions": chosen.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
+            }))?;
+            Ok((
+                json!({ "status": "ticket", "ticket": ticket, "candidates": candidates_value(&candidates) }),
+                ticket_render(&ticket, &candidates, &plan.path),
+            ))
+        }
+    }
+}
+
+fn candidate_from(row: &Value) -> StepCandidate {
+    StepCandidate {
+        start: row["start"].as_u64().unwrap_or(0) as u32,
+        end: row["end"].as_u64().unwrap_or(0) as u32,
+        start_offset: row["startOffset"].as_u64().map(|v| v as usize),
+        end_offset: row["endOffset"].as_u64().map(|v| v as usize),
+    }
+}
+
+/// One index, a comma/space separated list, or `all` (src/tools-edit.ts).
+fn parse_choice(raw: Option<&Value>, total: usize) -> Result<Vec<usize>, V2Error> {
+    let fail = || {
+        Err(V2Error::eparam(
+            "choice must be an index, a list of unique indexes (\"2,3\"), or \"all\"",
+            format!("pick 0-{}", total.saturating_sub(1)),
+        ))
+    };
+    let indexes: Vec<usize> = match raw {
+        Some(Value::Number(n)) => vec![n.as_u64().unwrap_or(0) as usize],
+        Some(Value::Array(rows)) => rows.iter().filter_map(Value::as_u64).map(|v| v as usize).collect(),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim().to_lowercase();
+            if trimmed == "all" {
+                (0..total).collect()
+            } else {
+                let parts: Vec<&str> = trimmed.split([',', ' ', '\u{3001}']).filter(|p| !p.is_empty()).collect();
+                let mut out = Vec::new();
+                for part in parts {
+                    match part.trim_start_matches('#').parse::<usize>() {
+                        Ok(v) => out.push(v),
+                        Err(_) => return fail(),
+                    }
+                }
+                out
+            }
+        }
+        _ => return fail(),
+    };
+    if indexes.is_empty() || indexes.iter().any(|i| *i >= total) {
+        return fail();
+    }
+    Ok(indexes)
+}
+
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("dsh-edit-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn edit_req(root: &PathBuf, body: Value) -> Value {
+        let mut obj = body.as_object().unwrap().clone();
+        obj.insert("root".into(), json!(root.to_string_lossy()));
+        Value::Object(obj)
+    }
+
+    /// The data root is process-global state; every test holds the shared
+    /// ledger lock and pins its own directory under it.
+    fn setup_data_dir(root: &PathBuf) {
+        ledger::use_test_data_dir(&root.join("data"));
+    }
+
+    #[test]
+    fn block_edit_applies_and_records_a_ledger_batch() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("block");
+        setup_data_dir(&root);
+        let file = root.join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "find": "beta", "replaceWith": "BETA" }],
+            "reason": "test: uppercase beta",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert!(value["batch"].as_u64().unwrap() >= 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\nBETA\ngamma");
+        assert!(rendered.contains("applied 1 step(s)"), "{rendered}");
+        assert!(rendered.contains("in the ledger"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cas_revision_mismatch_refuses_with_the_actual_revision() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("cas");
+        setup_data_dir(&root);
+        let file = root.join("a.txt");
+        std::fs::write(&file, "v1").unwrap();
+        let stale = sha256_hex(b"not the file");
+        let err = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 1, "text": "v2" }],
+            "reason": "test",
+            "revision": stale,
+        })), root.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "EREV");
+        let actual = sha256_hex(b"v1");
+        assert!(err.message.contains(&actual), "{}", err.message);
+        // Matching revision passes.
+        let (value, _) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 1, "text": "v2" }],
+            "reason": "test",
+            "revision": actual,
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn syntax_error_refusal_writes_nothing() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("syntax");
+        setup_data_dir(&root);
+        let file = root.join("code.rs");
+        std::fs::write(&file, "fn main() {\n    let x = 1;\n}").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 2, "end": 2, "text": "    let x = ;" }],
+            "reason": "test: break it",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("error"), "{rendered}");
+        assert!(rendered.contains("syntax errors"), "{rendered}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {\n    let x = 1;\n}", "nothing written");
+        // Opting out writes the broken content and warns.
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 2, "end": 2, "text": "    let x = ;" }],
+            "reason": "test: break it",
+            "revertOnSyntaxError": false,
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert!(value["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("syntax errors")), "{}", rendered);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ambiguity_signs_a_ticket_and_the_reply_applies_the_choice() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("ticket");
+        setup_data_dir(&root);
+        let file = root.join("dup.txt");
+        std::fs::write(&file, "dup\nmiddle\ndup").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "find": "dup", "replaceWith": "chosen" }],
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ticket"), "{rendered}");
+        let ticket = value["ticket"].as_str().unwrap().to_string();
+        assert!(rendered.contains("nothing written"), "{rendered}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "dup\nmiddle\ndup", "ambiguity writes nothing");
+        // Reply: choose the second occurrence. The flat protocol request
+        // carries the wire fields on every call; they must not read as
+        // business arguments.
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "id": 23,
+            "method": "edit",
+            "ticket": ticket,
+            "choice": 1,
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "dup\nmiddle\nchosen");
+        // The ticket is consumed.
+        let err = edit(&edit_req(&root, json!({ "ticket": ticket, "choice": 0 })), root.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "EAMBIG");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S13-adjacent regression: an INLINE ambiguous target signs a ticket with
+    /// byte offsets; the reply must pin the chosen occurrence (the ticket
+    /// payload round-trips the candidates through serde, so the wire names
+    /// have to stay camelCase).
+    #[test]
+    fn inline_ambiguity_ticket_reply_pins_the_chosen_offset() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("inline-ticket");
+        setup_data_dir(&root);
+        let file = root.join("i.txt");
+        std::fs::write(&file, "alpha return beta
+gamma return delta").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "id": 7,
+            "method": "edit",
+            "path": file.to_string_lossy(),
+            "steps": [{ "find": "return", "replaceWith": "RETURN" }],
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ticket"), "{rendered}");
+        let ticket = value["ticket"].as_str().unwrap().to_string();
+        let candidates = value["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0]["startOffset"].is_u64(), "offsets must survive the ticket payload: {candidates:?}");
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "id": 8,
+            "method": "edit",
+            "ticket": ticket,
+            "choice": 1,
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(body, "alpha return beta
+gamma RETURN delta", "the second occurrence only: {body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_file_batch_is_atomic() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("multi");
+        setup_data_dir(&root);
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "alpha").unwrap();
+        std::fs::write(&b, "beta").unwrap();
+        // One good file, one failing file: nothing is written.
+        let err = edit(&edit_req(&root, json!({
+            "files": [
+                { "path": a.to_string_lossy(), "steps": [{ "start": 1, "text": "ALPHA" }] },
+                { "path": b.to_string_lossy(), "steps": [{ "find": "missing-block", "replaceWith": "x" }] },
+            ],
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "EPARAM", "{}", err.message);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha", "atomic: nothing written");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "beta");
+        // Both good: one batch, both files.
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "files": [
+                { "path": a.to_string_lossy(), "steps": [{ "start": 1, "text": "ALPHA" }] },
+                { "path": b.to_string_lossy(), "steps": [{ "start": 1, "text": "BETA" }] },
+            ],
+            "reason": "test: upper both",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert_eq!(value["files"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "ALPHA");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "BETA");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn literal_mode_preserves_line_endings_and_replace_all_expands() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("literal");
+        setup_data_dir(&root);
+        let file = root.join("c.txt");
+        std::fs::write(&file, "x CAT y\r\nz CAT w").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "find": "CAT",
+            "replaceWith": "dog",
+            "match": "literal",
+            "replaceAll": true,
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x dog y\r\nz dog w", "CRLF preserved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_receipt_returns_hunks_with_kinds() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("diff");
+        setup_data_dir(&root);
+        let file = root.join("d.txt");
+        std::fs::write(&file, "one\ntwo\nthree").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 2, "text": "TWO" }],
+            "reason": "test",
+            "receipt": "diff",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        let hunks = value["diff"]["hunks"].as_array().unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0]["path"].as_str().unwrap(), "d.txt");
+        let kinds: Vec<&str> = hunks[0]["lines"].as_array().unwrap().iter().map(|l| l["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, [" ", "-", "+", " "]);
+        assert!(rendered.contains("@@"), "{rendered}");
+        assert!(rendered.contains("-two"), "{rendered}");
+        assert!(rendered.contains("+TWO"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reason_is_required_and_unknown_step_fields_refuse() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("params");
+        setup_data_dir(&root);
+        let file = root.join("e.txt");
+        std::fs::write(&file, "x").unwrap();
+        let err = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 1, "text": "y" }],
+        })), root.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "EPARAM");
+        assert!(err.message.contains("reason is required"), "{}", err.message);
+        // A step the engine cannot infer fails as a step-level error value.
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "wat": 1 }],
+            "reason": "r",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("error"));
+        assert!(rendered.contains("cannot infer op"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indent_tolerance_reindents_the_replacement() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("indent");
+        setup_data_dir(&root);
+        let file = root.join("f.rs");
+        std::fs::write(&file, "fn a() {\n        deep block\n        more\n}").unwrap();
+        let (_, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "find": "deep block\nmore", "replaceWith": "replaced" }],
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap();
+        assert!(rendered.contains("re-indented"), "{rendered}");
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(body.contains("        replaced"), "{body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symbol_edit_replaces_the_whole_definition() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("symbol");
+        setup_data_dir(&root);
+        let file = root.join("g.ts");
+        std::fs::write(&file, "// doc\nfunction target() {\n  return 1;\n}\n\nfunction other() {\n  return 2;\n}\n").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "sourceSymbol": "target",
+            "edit": "replace",
+            "content": "function target() {\n  return 9;\n}",
+            "reason": "test",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(body.contains("return 9;"), "{body}");
+        assert!(!body.contains("// doc"), "{body}");
+        assert!(body.contains("return 2;"), "{body}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_modification_is_snapshotted_before_the_edit() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("external");
+        setup_data_dir(&root);
+        let file = root.join("h.txt");
+        std::fs::write(&file, "v1").unwrap();
+        edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 1, "text": "v2" }],
+            "reason": "first",
+        })), root.to_str().unwrap()).unwrap();
+        // External change behind the ledger's back.
+        std::fs::write(&file, "externally changed").unwrap();
+        let (value, rendered) = edit(&edit_req(&root, json!({
+            "path": file.to_string_lossy(),
+            "steps": [{ "start": 1, "text": "v3" }],
+            "reason": "second",
+        })), root.to_str().unwrap()).unwrap();
+        assert_eq!(value["status"], json!("ok"), "{rendered}");
+        assert!(rendered.contains("external"), "{rendered}");
+        let store = ledger::store_for(root.to_str().unwrap());
+        let batches = ledger::read_ledger(&store).unwrap();
+        assert!(batches.iter().any(|b| b.kind == "external"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Test seam: run an edit against the request's own `root` without going
+/// through main.rs dispatch.
+#[cfg(test)]
+pub fn edit_for_test(req: &Value) -> Result<(Value, String), V2Error> {
+    let root = req.get("root").and_then(Value::as_str).unwrap_or("");
+    edit(req, root)
+}

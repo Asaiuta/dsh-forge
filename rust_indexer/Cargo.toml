@@ -8,13 +8,16 @@ license = "MIT"
 
 # Grammar versions pin the tree-sitter ABI (15): upgrade core + grammars together.
 [dependencies]
+flate2 = "1"
 globset = "0.4"
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = { version = "0.1", features = ["simd-accel"] }
 ignore = "0.4"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tree-sitter = "~0.25"
 tree-sitter-c = "=0.24.2"
 tree-sitter-c-sharp = "=0.23.5"

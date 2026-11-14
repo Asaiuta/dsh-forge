@@ -1,7 +1,7 @@
 /** Shared-local provider adapter: policy checks precede byte transactions. */
 import path from 'node:path'
 import { canonicalTarget } from './fs-paths.ts'
-import { workdirOf, type ForgeExec } from './core.ts'
+import { workdirOf, type ForgeExec } from './write-gates.ts'
 
 interface FsTarget { targetKey: unknown; displayPath: string }
 export interface ForgeSandboxPolicy { mode: 'read-only' | 'workspace-write' | 'danger-full-access'; workspaceRoot: string; additionalWritableRoots?: string[] }

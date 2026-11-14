@@ -1,21 +1,18 @@
 {
-  "name": "dsh-forge",
-  "description": "FFF-powered retrieval and construction governance for DeepSeek Harness: fuzzy find/grep, AST symbols, dependency tracing, snapshot-backed edits/history/rollback, independent static verification, and private projects/tasks/reports (retrieval 3 / full 9 canonical tools).",
+  "name": "dsh-forge-ng",
+  "description": "Rust-core retrieval and construction governance for DeepSeek Harness: forge-core sidecar (fuzzy search, read, governed edit with CAS/tickets/ledger, file ops, symbols), thin TS shell (resident 5 + govern pack). Supersedes dsh-forge (benchmarked in tools/ng-compare).",
   "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": {
-      "types": "./lib/types/index.d.ts",
       "default": "./lib/index.js"
     },
     "./http": {
-      "types": "./lib/types/http-plugin.d.ts",
       "default": "./lib/http-plugin.js"
     },
     "./harnessmm": {
-      "types": "./lib/types/harnessmm-plugin.d.ts",
       "default": "./lib/harnessmm-plugin.js"
     },
     "./client": "./lib/client.js",
@@ -41,9 +38,8 @@
     "cordis.patch.yml",
     "README.md",
     "docs/DESIGN.md",
-    "docs/adopted-capabilities.md",
-    "docs/trace-reference.md",
     "docs/harnessmm.md",
+    "docs/ng-rewrite-spec.md",
     "LICENSE"
   ],
   "scripts": {
@@ -77,11 +73,11 @@
   "dependencies": {
     "@deepseek-ai/schemastery": "3.18.5",
     "@ff-labs/fff-node": "0.11.0",
-    "@tree-sitter-grammars/tree-sitter-lua": "0.4.1",
-    "ignore": "7.0.5",
-    "smol-toml": "^1.9.1",
     "tree-sitter-wasms": "0.1.13",
-    "web-tree-sitter": "0.25.0"
+    "web-tree-sitter": "0.25.0",
+    "@tree-sitter-grammars/tree-sitter-lua": "0.4.1",
+    "smol-toml": "^1.9.1",
+    "ignore": "7.0.5"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1-rc.1",

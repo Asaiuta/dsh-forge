@@ -17,13 +17,62 @@
 //! warm findSymbols pays only a stat per file, no re-parse and no full-tree
 //! serialization.
 
+mod absence;
+mod budget;
 mod candidates;
 mod collect;
+mod edit_tool;
+mod edit_v2;
 mod facts;
+mod fileops;
 mod find;
+mod govern;
+mod guard;
 mod lang;
+mod ledger;
+mod read_v2;
+mod render;
 mod search;
+mod search_v2;
 mod symbol;
+mod v2;
+
+/// The workspace root every v2 method resolves paths against; the TS shell
+/// passes it per request.
+fn root_of(req: &serde_json::Value) -> String {
+    req.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// Protocol v2 dispatch. Every answer is `{v:2, rendered, value}` or
+/// `{v:2, error:{code, message, recover}}` — a failure is a value, never a
+/// panic, so the sidecar keeps serving the next request.
+fn v2_dispatch(
+    req: &serde_json::Value,
+    id: &serde_json::Value,
+    method: &str,
+    cursors: &mut v2::CursorStore,
+) -> serde_json::Value {
+    let result: Result<(serde_json::Value, String), budget::V2Error> = match method {
+        "search" => search_v2::search(req, cursors),
+        "read" => read_v2::read(req, cursors),
+        "edit" => edit_tool::edit(req, &root_of(req)),
+        "fileops" => fileops::fileops(req, &root_of(req)),
+        "guard" => guard::guard_method(req),
+        "history" => govern::history(req, &root_of(req)),
+        "rollback" => govern::rollback(req, &root_of(req)),
+        "trace" => govern::trace(req, &root_of(req)),
+        "project" => govern::project(req, &root_of(req)),
+        "discover" => govern::discover(req, &root_of(req)),
+        _ => Err(budget::V2Error::eparam(
+            format!("unknown method {method}"),
+            "v2 methods: search, read, edit, fileops, guard, history, rollback, trace, project, discover",
+        )),
+    };
+    match result {
+        Ok((value, rendered)) => v2::ok_response(id, rendered, value),
+        Err(error) => v2::error_response(id, &error),
+    }
+}
 
 use collect::Collector;
 use rayon::prelude::*;
@@ -760,6 +809,7 @@ fn main() {
     let mut writer = BufWriter::new(stdout.lock());
     let mut cache: HashMap<String, Entry> = HashMap::new();
     let mut trace_cache: HashMap<String, TraceEntry> = HashMap::new();
+    let mut cursors = v2::CursorStore::default();
     let mut line = String::new();
 
     loop {
@@ -778,6 +828,17 @@ fn main() {
         };
         let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+        // Protocol v2 methods answer with their own envelope and never touch
+        // the legacy caches.
+        const V2_METHODS: &[&str] = &["search", "read", "edit", "fileops", "guard", "history", "rollback", "trace", "project", "discover"];
+        if V2_METHODS.contains(&method) {
+            let response = v2_dispatch(&req, &id, method, &mut cursors);
+            let _ = serde_json::to_writer(&mut writer, &response);
+            let _ = writer.write_all(b"\n");
+            let _ = writer.flush();
+            continue;
+        }
 
         if method == "traceFacts" {
             let results = trace_parallel(&mut trace_cache, &files_arg(&req));

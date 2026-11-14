@@ -1,22 +1,24 @@
 /**
- * dsh-forge-ng cordis glue: four resident tools + the governance stub over the
- * forge-core sidecar, one compact guidance section, one status command.
- * Mounted by the bundle patch as a host-plane insert (same shape as the old
- * forge). apply is a generator; every yield is a disposable (see the old
- * plugin's lifecycle note — plain functions get new-constructed and dropped).
+ * dsh-forge-ng cordis glue (cutover version): five resident tools + the
+ * governance stub over the forge-core sidecar, built-in hiding, one compact
+ * guidance section, one status command. Mounted by the bundle patch as a
+ * host-plane insert (same shape as the old forge). apply is a generator; every
+ * yield is a disposable (plain functions get new-constructed and dropped).
  *
- * Staging: defineForgeTool / execution guard / param hygiene are imported from
- * the old src/ until cutover moves them here (spec §3).
+ * Self-contained: no imports from the old src/.
  *
  * @module dsh-forge-ng
  */
-import { defineForgeTool } from '../src/host.ts'
-import { createExecutionGuard, type ForgeFileSystem, type ForgeFsEvents, type ForgePolicyService } from '../src/execution.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import { Sidecar } from './sidecar.ts'
 import { createSearchTool, createReadTool, createEditTool, createSymbolsTool } from './tools.ts'
+import { createFileOpsTool } from './tools-file-ops.ts'
 import { createGovernTool } from './discovery.ts'
+import { installBuiltinWrites, type BuiltinWritesHost } from './builtin-writes.ts'
+import { createExecutionGuard, type ForgeFileSystem, type ForgeFsEvents, type ForgePolicyService } from './execution.ts'
+import { defineForgeTool } from './host.ts'
 import { resolveConfig, Config, type NgConfig } from './config.ts'
+import { workdirOf } from './exec.ts'
 import { NG_GUIDANCE, NG_GUIDANCE_SECTION, NG_GUIDANCE_ORDER } from './guidance.ts'
 
 export const name = 'dsh-forge-ng'
@@ -29,7 +31,13 @@ interface NgHostContext extends ForgeFsEvents {
   get?(name: string): unknown
   systemPrompt?: { section(section: { name: string; order: number; text: string }): () => void }
   logger?: { warn(message: string): void }
-  tools: { register(definition: unknown): (() => void) | void }
+  on?(event: string, listener: (...args: never[]) => unknown, options?: { global?: boolean; prepend?: boolean }): (() => void) | void
+  tools: {
+    register(definition: unknown): (() => void) | void
+    get?(name: string, scope?: unknown): unknown
+    view?(agent: unknown): { visible: Map<string, unknown>; restrictableNames: Set<string>; registrations: Map<string, { when?: unknown }> } | undefined
+    restrict?(filter: { deny: string[] }): () => void
+  }
   commands: { register(definition: unknown): (() => void) | void }
 }
 
@@ -45,18 +53,24 @@ export async function* apply(ctx: Context & NgHostContext) {
   yield () => sidecar.dispose()
 
   const guard = createExecutionGuard(host.fs, host, optionalService<ForgePolicyService>(host, 'sandboxPolicy'))
-  const registered: unknown[] = []
-  const register = (factory: unknown) => {
+  const owned = new Map<string, unknown>()
+  const register = (factory: { name: string } & Record<string, unknown>) => {
     const definition = defineForgeTool(factory as never, guard, { fs: host.fs, events: host })
-    registered.push(definition)
+    owned.set(factory.name, definition)
     host.tools.register(definition)
   }
-  register(createSearchTool(sidecar, { workdirOf: workdirOfCompat }))
-  register(createReadTool(sidecar, { workdirOf: workdirOfCompat }))
-  register(createEditTool(sidecar, { workdirOf: workdirOfCompat }))
-  register(createSymbolsTool(sidecar, { workdirOf: workdirOfCompat }))
+  register(createSearchTool(sidecar, { workdirOf }))
+  register(createReadTool(sidecar, { workdirOf }))
+  register(createEditTool(sidecar, { workdirOf }))
+  register(createFileOpsTool(sidecar))
+  register(createSymbolsTool(sidecar, { workdirOf }))
   if (config.governPack) register(createGovernTool(sidecar))
-  yield () => { for (const definition of registered) { /* tool disposers are owned by the host registry */ } }
+  yield () => { owned.clear() }
+
+  // Hide the built-ins forge_* replaces (read/glob/grep/edit/write) per agent
+  // scope, reversible on disposal — same mechanism as the old plugin.
+  const builtinWrites = installBuiltinWrites(host as unknown as BuiltinWritesHost, config, owned)
+  yield () => builtinWrites.dispose()
 
   if (host.systemPrompt?.section) {
     const removeSection = host.systemPrompt.section({ name: NG_GUIDANCE_SECTION, order: NG_GUIDANCE_ORDER, text: NG_GUIDANCE })
@@ -66,25 +80,20 @@ export async function* apply(ctx: Context & NgHostContext) {
   }
 
   if (config.statusCommand && host.commands) {
-    host.commands.register(createNgStatusCommand(sidecar, registered.length))
+    host.commands.register(createNgStatusCommand(sidecar, owned.size))
   }
-}
-
-/** Local alias so tool factories need no import from the old core. */
-function workdirOfCompat(exec: { agent?: { session?: { header?: { cwd?: string } } } } | undefined): string {
-  return exec?.agent?.session?.header?.cwd ?? process.cwd()
 }
 
 function createNgStatusCommand(sidecar: Sidecar, toolCount: number) {
   return {
     name: 'forge-ng-status',
-    description: '查看 dsh-forge-ng 引擎状态（sidecar 连通性、常驻工具面）。',
+    description: '查看 dsh-forge-ng 引擎状态（sidecar 连通性、常驻工具面、内置隐藏）。',
     input: { hint: '' },
     async handler(): Promise<{ text: string }> {
       const alive = await sidecar.ping()
       const lines = [
         `dsh-forge-ng ${alive ? 'sidecar: connected' : 'sidecar: UNAVAILABLE（检查 rust_indexer/target/release 构建）'}`,
-        `常驻工具：${toolCount}（forge_search / forge_read / forge_edit / forge_symbols${toolCount > 4 ? ' + forge_govern' : ''}）`,
+        `常驻工具：${toolCount}（forge_search / forge_read / forge_edit / forge_file / forge_symbols${toolCount > 5 ? ' + forge_govern' : ''}）`,
         '协议：forge-core v2（docs/ng-rewrite-spec.md §2）',
       ]
       return { text: lines.join('\n') }

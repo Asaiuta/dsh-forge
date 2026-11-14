@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { withFileLock, workdirOf, type ForgeExec } from './core.ts'
+import { withFileLock, workdirOf, type ForgeExec } from './write-gates.ts'
 import { atomicWrite, readLedgerTail, storeFor, hasPendingTransaction } from './ledger.ts'
 import { canonicalWorkspace } from './fs-paths.ts'
 import { operationContext } from './operation-context.ts'

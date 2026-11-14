@@ -12,6 +12,6 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["src-ng", "src/host.ts", "src/core.ts", "src/execution.ts", "src/param-hygiene.ts"],
+  "include": ["src-ng"],
   "exclude": ["src/client"]
 }

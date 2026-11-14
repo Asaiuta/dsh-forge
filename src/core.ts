@@ -115,12 +115,7 @@ export interface ForgeExec {
 }
 
 /** Hold DSH's provider locks from write-intent validation through publication. */
-export async function withNativeWrite<T>(exec: ForgeExec | undefined, files: readonly string[], operation: () => Promise<T> | T): Promise<T> {
-  if (exec?.withNativeWrite) return exec.withNativeWrite(files, operation)
-  await exec?.prepareNativeWrite?.(files)
-  exec?.signal?.throwIfAborted()
-  return operation()
-}
+export { withNativeWrite } from './write-gates.ts'
 
 /**
  * Read a file through the host's observation channel before any write.
@@ -153,9 +148,7 @@ export async function observedRead<T>(
 }
 
 /** Same resolution the built-in fs-search tools use. */
-export function workdirOf(exec: ForgeExec | undefined): string {
-  return exec?.agent?.session?.header?.cwd ?? process.cwd()
-}
+export { workdirOf } from './write-gates.ts'
 
 // ---------------------------------------------------------------------------
 // Finder pool
@@ -608,13 +601,14 @@ export const GREP_LIMIT_MAX = 200
  * an order of magnitude so only a genuinely pathological file reaches it; when
  * one does, the page carries a note naming it.
  */
-export const GREP_MAX_MATCHES_PER_FILE = 2_000
+export { GREP_MAX_MATCHES_PER_FILE, LINE_MAX_CHARS } from './grep-shared.ts'
+import { LINE_MAX_CHARS as _LINE_MAX_CHARS } from './grep-shared.ts'
+const LINE_MAX_CHARS = _LINE_MAX_CHARS
 export const FIND_LIMIT_DEFAULT = 30
 export const FIND_LIMIT_MAX = 200
 export const GLOB_LIMIT_DEFAULT = 100
 export const GLOB_LIMIT_MAX = 1000
 export const CONTEXT_MAX = 20
-export const LINE_MAX_CHARS = 500
 export const TIME_BUDGET_DEFAULT_MS = 10_000
 export const FILTER_MAX_EXTRA_PAGES = 20
 
@@ -655,32 +649,11 @@ export function takeQueryFor(absPath: string): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Per-file write lock (same-file edit serialization)
+// Per-file write lock (same-file edit serialization) — implementation lives in
+// write-gates.ts; re-exported here for this module's remaining consumers.
 // ---------------------------------------------------------------------------
 
-const fileLocks = new Map<string, Promise<unknown>>()
-
-/** Serialize mutations on one file across concurrent tool calls. */
-export function withFileLock<T>(absPath: string, fn: () => Promise<T> | T): Promise<T> {
-  const key = path.resolve(absPath).toLowerCase()
-  const prev = fileLocks.get(key) ?? Promise.resolve()
-  const next = prev.then(fn, fn)
-  const tail = next.catch(() => {})
-  fileLocks.set(key, tail)
-  void tail.then(() => {
-    if (fileLocks.get(key) === tail) fileLocks.delete(key)
-  })
-  return next
-}
-
-/** Stable order prevents deadlocks when a batch spans several files. */
-export function withFileLocks<T>(paths: string[], fn: () => Promise<T> | T): Promise<T> {
-  const keys = [...new Set(paths.map(p => path.resolve(p).toLowerCase()))].sort()
-  const lock = (index: number): Promise<T> => index === keys.length
-    ? Promise.resolve().then(fn)
-    : withFileLock(keys[index], () => lock(index + 1))
-  return lock(0)
-}
+export { withFileLock, withFileLocks } from './write-gates.ts'
 
 // ---------------------------------------------------------------------------
 // Cursor store (bounded, in-memory — cursors are opaque to the model)
@@ -799,21 +772,9 @@ export function compileConstraintFilter(raw: string | undefined): ConstraintFilt
 // Output shaping
 // ---------------------------------------------------------------------------
 
-export interface GrepItem {
-  file: string
-  line: number
-  /**
-   * 0-based **byte** offset of the match within the line, as the engine reports
-   * it — not a 1-based character column. A caller that needs to point at the
-   * text must index by bytes (`Buffer.byteLength(line.slice(0, at), 'utf8')`),
-   * which is what `overlay.ts` does to stay in the same unit.
-   */
-  col: number
-  text: string
-  git: string
-  frecency: number
-  context?: Array<{ line: number; text: string; before: boolean }>
-}
+export type { GrepItem } from './grep-shared.ts'
+import type { GrepItem as _GrepItem } from './grep-shared.ts'
+type GrepItem = _GrepItem
 
 export interface FindItem {
   path: string

@@ -34,7 +34,8 @@ import {
   rmSync, readdirSync, statSync, renameSync, openSync, closeSync, fsyncSync, realpathSync, ftruncateSync, writeSync,
 } from 'node:fs'
 import path from 'node:path'
-import { dataDir, withNativeWrite, type ForgeExec } from './core.ts'
+import { dataDir } from './data-dir.ts'
+import { withNativeWrite, type ForgeExec } from './write-gates.ts'
 import { operationFor, type OperationIdentity } from './operation-context.ts'
 import { markWritten } from './overlay.ts'
 import { isSymbolicLink } from './fs-paths.ts'
