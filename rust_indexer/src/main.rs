@@ -21,6 +21,8 @@ mod absence;
 mod budget;
 mod candidates;
 mod collect;
+mod documents_v2;
+mod read_dispatch;
 mod edit_tool;
 mod edit_v2;
 mod facts;
@@ -30,6 +32,8 @@ mod govern;
 mod guard;
 mod lang;
 mod ledger;
+mod metadata;
+mod replace_v2;
 mod read_v2;
 mod render;
 mod search;
@@ -43,6 +47,8 @@ fn root_of(req: &serde_json::Value) -> String {
     req.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
+mod symbols_v2;
+
 /// Protocol v2 dispatch. Every answer is `{v:2, rendered, value}` or
 /// `{v:2, error:{code, message, recover}}` — a failure is a value, never a
 /// panic, so the sidecar keeps serving the next request.
@@ -54,7 +60,11 @@ fn v2_dispatch(
 ) -> serde_json::Value {
     let result: Result<(serde_json::Value, String), budget::V2Error> = match method {
         "search" => search_v2::search(req, cursors),
-        "read" => read_v2::read(req, cursors),
+        "read" => read_dispatch::read(req, cursors),
+        "symbols" => symbols_v2::symbols(req, cursors),
+        "writeTargets" => edit_tool::ticket_paths(req.get("ticket").and_then(serde_json::Value::as_str).unwrap_or(""), &root_of(req))
+            .map(|files| (serde_json::json!({ "files": files }), String::new())),
+        "replaceTargets" => edit_tool::replacement_targets(req, &root_of(req)),
         "edit" => edit_tool::edit(req, &root_of(req)),
         "fileops" => fileops::fileops(req, &root_of(req)),
         "guard" => guard::guard_method(req),
@@ -831,7 +841,7 @@ fn main() {
 
         // Protocol v2 methods answer with their own envelope and never touch
         // the legacy caches.
-        const V2_METHODS: &[&str] = &["search", "read", "edit", "fileops", "guard", "history", "rollback", "trace", "project", "discover"];
+        const V2_METHODS: &[&str] = &["search", "read", "symbols", "writeTargets", "replaceTargets", "edit", "fileops", "guard", "history", "rollback", "trace", "project", "discover"];
         if V2_METHODS.contains(&method) {
             let response = v2_dispatch(&req, &id, method, &mut cursors);
             let _ = serde_json::to_writer(&mut writer, &response);

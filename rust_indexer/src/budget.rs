@@ -88,6 +88,11 @@ pub fn json_bytes(value: &Value) -> usize {
     serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
 }
 
+/// Combined UTF-8 bytes of the rendered text and serialized value channel.
+pub fn response_bytes(value: &Value, rendered: &str) -> usize {
+    json_bytes(value) + text_bytes(rendered)
+}
+
 /// Serialized UTF-8 byte length of a rendered string.
 pub fn text_bytes(value: &str) -> usize {
     value.len()
@@ -180,6 +185,14 @@ mod tests {
         // escape non-ASCII), so the escaped copy can only ever be wider.
         assert_eq!(json_bytes(&serde_json::json!("\u{4e2d}")), 5); // quote + 3 bytes + quote
         assert_eq!(text_bytes("\u{4e2d}"), 3);
+    }
+
+    #[test]
+    fn response_bytes_counts_both_channels_and_json_escaping() {
+        let rendered = "\"\\\n中";
+        let value = serde_json::json!({ "text": rendered });
+        assert_eq!(response_bytes(&value, rendered), serde_json::to_vec(&value).unwrap().len() + rendered.len());
+        assert!(json_bytes(&value) > rendered.len());
     }
 
     #[test]

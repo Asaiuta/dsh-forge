@@ -16,12 +16,20 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 fn rel_forward(workspace: &str, abs: &str) -> String {
-    let norm = abs.replace('/', "\\");
-    let root = workspace.trim_end_matches(['/', '\\']);
-    match norm.to_lowercase().strip_prefix(&format!("{}\\", root.to_lowercase())) {
-        Some(rest) => rest.replace('\\', "/"),
-        None => abs.replace('\\', "/"),
+    let normalized = abs.replace('\\', "/");
+    if workspace.is_empty() { return normalized; }
+    if let Ok(relative) = Path::new(abs).strip_prefix(Path::new(workspace)) {
+        return relative.to_string_lossy().replace('\\', "/");
     }
+    #[cfg(windows)]
+    {
+        let root = workspace.replace('\\', "/");
+        let prefix = format!("{}/", root.trim_end_matches('/'));
+        if normalized.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(&prefix)) {
+            return normalized[prefix.len()..].to_string();
+        }
+    }
+    normalized
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +165,11 @@ fn rollback_target(store: &StorePaths, req: &Value) -> Result<RollbackTarget, V2
                 if let Some(filter) = path_filter {
                     if !node.file.contains(filter) { continue; }
                 }
-                selected.entry(node.file.clone()).or_insert_with(|| at_boundary.get(&node.file).cloned().flatten());
+                selected.entry(node.file.clone()).or_insert_with(|| {
+                    at_boundary.get(&node.file).cloned().unwrap_or_else(|| {
+                        if node.op == "external" { node.after.clone() } else { node.before.clone() }
+                    })
+                });
             }
         }
         let nodes: Vec<(String, Option<String>)> = selected.into_iter().collect();
@@ -259,6 +271,22 @@ pub fn rollback(req: &Value, workspace_root: &str) -> Result<(Value, String), V2
     }
     let target = rollback_target(&store, req)?;
     let plan = rollback_plan(&store, &target)?;
+    let mut changes = Vec::new();
+    let mut identities = Vec::new();
+    for (rel, action, _, bytes) in &plan {
+        let path = Path::new(&store.root).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let before = ledger::read_optional_file(&path)?;
+        let after = if action == "delete" { None } else { Some(bytes.clone()) };
+        identities.push((rel.clone(), action.clone(), before.as_ref().map(|value| sha256_hex(value)), after.as_ref().map(|value| sha256_hex(value))));
+        if action != "skip" { changes.push(ledger::FileChange { path, before, after }); }
+    }
+    identities.sort_by(|a, b| a.0.cmp(&b.0));
+    let plan_revision = sha256_hex(serde_json::to_vec(&json!([store.root, target.label, identities])).unwrap().as_slice());
+    if let Some(expected) = req.get("expectedPlan") {
+        if expected.as_str() != Some(plan_revision.as_str()) {
+            return Err(V2Error::erev("rollback plan changed since preview", "preview the rollback again before executing"));
+        }
+    }
     let items: Vec<Value> = plan
         .iter()
         .map(|(rel, action, detail, bytes)| {
@@ -272,36 +300,27 @@ pub fn rollback(req: &Value, workspace_root: &str) -> Result<(Value, String), V2
             lines.push(format!("  {} {} — {detail}", action.to_uppercase(), rel));
         }
         lines.push("[current content will be snapshotted before any write]".to_string());
-        let value = json!({ "status": "plan", "dryRun": true, "target": target.label, "items": items });
+        let value = json!({ "status": "plan", "dryRun": true, "target": target.label, "items": items, "planRevision": plan_revision });
         return Ok((value, lines.join("\n")));
     }
-    // Execute: snapshot current bytes, write, record one rollback batch.
-    let mut nodes: Vec<LedgerNode> = Vec::new();
-    let mut written = 0usize;
-    for (rel, action, _detail, bytes) in &plan {
-        if action == "skip" { continue; }
-        let abs = Path::new(&store.root).join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let current = if abs.is_file() { std::fs::read(&abs).ok() } else { None };
-        let before = current.as_ref().map(|b| put_blob(&store, b)).transpose()?;
-        let after = if action == "delete" { None } else { Some(put_blob(&store, bytes)?) };
-        if action == "delete" {
-            let _ = std::fs::remove_file(&abs);
-        } else {
-            atomic_write(&abs, bytes)?;
+    // Prepare snapshots, then publish files and the ledger as one recoverable transaction.
+    let written = changes.len();
+    let batch = ledger::with_file_transaction(&changes, |transaction| {
+        let mut nodes = Vec::new();
+        for ((rel, action, _, bytes), change) in plan.iter().filter(|(_, action, _, _)| action != "skip").zip(&changes) {
+            let before = change.before.as_ref().map(|value| put_blob(&store, value)).transpose()?;
+            let after = change.after.as_ref().map(|value| put_blob(&store, value)).transpose()?;
+            let enc = change.before.as_ref().and_then(|value| String::from_utf8(value.clone()).ok()).map(|text| ledger::detect_encoding(&text));
+            nodes.push(LedgerNode {
+                file: rel.clone(), op: if action == "delete" { "delete".into() } else { "update".into() },
+                before, after, bytes: bytes.len() as u64,
+                eol: enc.map(|value| value.eol.to_string()).unwrap_or_else(|| "LF".into()),
+                bom: enc.map(|value| value.bom).unwrap_or(false),
+            });
         }
-        let enc = current.as_ref().and_then(|b| String::from_utf8(b.clone()).ok()).map(|t| crate::ledger::detect_encoding(&t));
-        nodes.push(LedgerNode {
-            file: rel.clone(),
-            op: if action == "delete" { "delete".into() } else { "update".into() },
-            before,
-            after,
-            bytes: bytes.len() as u64,
-            eol: enc.map(|e| e.eol.to_string()).unwrap_or_else(|| "LF".into()),
-            bom: enc.map(|e| e.bom).unwrap_or(false),
-        });
-        written += 1;
-    }
-    let batch = append_batch(&store, "rollback", reason, &actor, target.reverted, nodes)?;
+        for index in 0..changes.len() { transaction.apply(index)?; }
+        append_batch(&store, "rollback", reason, &actor, target.reverted, nodes)
+    })?;
     lines.push(format!(
         "rolled back {} — {} file(s) written; recorded as batch #{}",
         target.label, written, batch.id,
@@ -310,7 +329,7 @@ pub fn rollback(req: &Value, workspace_root: &str) -> Result<(Value, String), V2
         lines.push(format!("  {} {} — {detail}", action.to_uppercase(), rel));
     }
     Ok((
-        json!({ "status": "applied", "dryRun": false, "revertedBatch": target.reverted, "newBatch": batch.id, "items": items }),
+        json!({ "status": "applied", "dryRun": false, "revertedBatch": target.reverted, "newBatch": batch.id, "items": items, "planRevision": plan_revision }),
         lines.join("\n"),
     ))
 }
@@ -643,6 +662,62 @@ mod tests {
         assert!(b2.is_ok(), "{b2:?}");
         let batches = ledger::read_ledger(&store).unwrap();
         (batches[0].id, batches[1].id)
+    }
+
+    #[test]
+    fn through_boundary_restores_untracked_preexisting_file_from_first_later_before() {
+        let root = temp_ws("boundary-preexisting");
+        let _pin = pin_data(&root);
+        let preexisting = root.join("preexisting.txt");
+        std::fs::write(&preexisting, "original").unwrap();
+        crate::fileops::fileops(&json!({ "action": "create", "path": root.join("other.txt"), "content": "unrelated", "reason": "first batch" }), root.to_str().unwrap()).unwrap();
+        let (edited, _) = crate::edit_tool::edit_for_test(&json!({ "root": root, "path": preexisting, "steps": [{ "find": "original", "replaceWith": "changed" }], "reason": "second batch" })).unwrap();
+        assert_eq!(edited["batch"], 2);
+        let (preview, _) = rollback(&json!({ "throughBatch": 1 }), root.to_str().unwrap()).unwrap();
+        assert_eq!(preview["items"][0]["action"], "restore");
+        rollback(&json!({ "throughBatch": 1, "dryRun": false, "expectedPlan": preview["planRevision"] }), root.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&preexisting).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(root.join("other.txt")).unwrap(), "unrelated");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_expected_plan_refuses_disk_and_latest_target_drift() {
+        let root = temp_ws("plan-revision");
+        let _pin = pin_data(&root);
+        seed_history(&root);
+        let file = root.join("a.txt");
+        let (preview, _) = rollback(&json!({ "latest": true }), root.to_str().unwrap()).unwrap();
+        std::fs::write(&file, "external").unwrap();
+        let request = json!({ "latest": true, "dryRun": false, "expectedPlan": preview["planRevision"] });
+        assert_eq!(rollback(&request, root.to_str().unwrap()).unwrap_err().code, "EREV");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "external");
+        std::fs::write(&file, "v3").unwrap();
+        crate::fileops::fileops(&json!({ "action": "create", "path": root.join("new.txt"), "content": "new", "reason": "changed latest" }), root.to_str().unwrap()).unwrap();
+        assert_eq!(rollback(&request, root.to_str().unwrap()).unwrap_err().code, "EREV");
+        assert!(root.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_ledger_failure_restores_current_bytes_and_preserves_history() {
+        let root = temp_ws("rollback-ledger-failure");
+        let _pin = pin_data(&root);
+        let (batch, _) = seed_history(&root);
+        let store = ledger::store_for(root.to_str().unwrap());
+        let history_before = std::fs::read(&store.ledger_file).unwrap();
+        let permissions = std::fs::metadata(&store.ledger_file).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&store.ledger_file, readonly).unwrap();
+        let result = rollback(&json!({ "batch": batch, "dryRun": false }), root.to_str().unwrap());
+        std::fs::set_permissions(&store.ledger_file, permissions).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.message.contains("restored 1"), "{error}");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v3");
+        assert_eq!(std::fs::read(&store.ledger_file).unwrap(), history_before);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

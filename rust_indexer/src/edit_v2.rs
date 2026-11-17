@@ -327,6 +327,13 @@ enum Planned {
     Ambiguous { step_index: usize, candidates: Vec<StepCandidate>, report: StepReport },
 }
 
+/// A blank string is the filler a strict function-schema upstream writes into
+/// every unused step property. It names nothing, so it must not pick a verb or
+/// count as a conflicting field — only real text does.
+fn present(value: &Option<String>) -> bool {
+    value.as_deref().is_some_and(|text| !text.trim().is_empty())
+}
+
 pub fn infer_op(step: &EditStep) -> Option<&'static str> {
     if let Some(op) = &step.op {
         return match op.as_str() {
@@ -339,7 +346,7 @@ pub fn infer_op(step: &EditStep) -> Option<&'static str> {
             _ => None,
         };
     }
-    if step.find.is_some() { return Some("target"); }
+    if present(&step.find) { return Some("target"); }
     if step.after.is_some() { return Some("insert"); }
     if step.start.is_some() {
         return Some(if step.text.is_some() { "replace" } else { "delete" });
@@ -367,8 +374,8 @@ fn step_shape_error(step: &EditStep, op: &str) -> Option<String> {
             "start" => step.start.is_some(),
             "end" => step.end.is_some(),
             "after" => step.after.is_some(),
-            "find" => step.find.is_some(),
-            "replaceWith" => step.replace_with.is_some(),
+            "find" => present(&step.find),
+            "replaceWith" => present(&step.replace_with),
             "text" => step.text.is_some(),
             "expect" => step.expect.is_some(),
             "inline" => step.inline,
@@ -391,7 +398,7 @@ fn step_shape_error(step: &EditStep, op: &str) -> Option<String> {
     }
     let mut missing: Vec<String> = Vec::new();
     if op == "target" {
-        if step.find.as_deref().map(str::is_empty).unwrap_or(true) { missing.push("nonempty find".into()); }
+        if !present(&step.find) { missing.push("nonempty find".into()); }
         if step.replace_with.is_none() { missing.push("explicit replaceWith".into()); }
     } else {
         let coordinate = if op == "insert" { "after" } else { "start" };
@@ -1212,6 +1219,30 @@ mod engine_tests {
         let text: String = (0..40).map(|i| if i == 30 { "real anchor".to_string() } else { format!("filler {i}") }).collect::<Vec<_>>().join("\n");
         let out = apply_edit_steps(&text, &steps(&[json!({ "start": 1, "expect": "real anchor", "text": "x" })]), &Default::default());
         assert!(matches!(out, EditOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn empty_find_is_filler_not_a_locator() {
+        // A strict upstream sends every declared step property, so a range step
+        // arrives with `find: ""` and `replaceWith: ""`. An empty string names no
+        // locator, so the numbered range must still pick the verb.
+        let range = EditStep::from_value(&json!({
+            "find": "", "replaceWith": "", "start": 2, "end": 3, "text": "x",
+            "expect": "two", "inline": false
+        })).unwrap();
+        assert_eq!(infer_op(&range), Some("replace"));
+        assert_eq!(step_shape_error(&range, "replace"), None);
+        // Whitespace-only filler is the same thing.
+        let blank = EditStep::from_value(&json!({ "find": "  ", "start": 2, "text": "x" })).unwrap();
+        assert_eq!(infer_op(&blank), Some("replace"));
+        // `after: 0` on its own stays a real insert at the file start.
+        let insert = EditStep::from_value(&json!({ "find": "", "after": 0, "text": "x" })).unwrap();
+        assert_eq!(infer_op(&insert), Some("insert"));
+        assert_eq!(step_shape_error(&insert, "insert"), None);
+        // A real find still wins, and an empty replacement still deletes it.
+        let target = EditStep::from_value(&json!({ "find": "dup", "replaceWith": "" })).unwrap();
+        assert_eq!(infer_op(&target), Some("target"));
+        assert_eq!(step_shape_error(&target, "target"), None);
     }
 
     #[test]

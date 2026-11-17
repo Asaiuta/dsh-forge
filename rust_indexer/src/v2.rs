@@ -60,16 +60,26 @@ impl CursorStore {
         }
     }
 
-    /// Store `payload` under a fresh opaque id bound to `key`.
-    pub fn put(&mut self, key: String, payload: Value) -> String {
+    /// Store a complete payload, evicting older entries before publication.
+    /// A payload that cannot fit on its own never produces an unusable cursor.
+    pub fn put(&mut self, key: String, payload: Value) -> Result<String, V2Error> {
+        let bytes = json_bytes(&payload);
+        if bytes > CURSOR_TOTAL_BYTES {
+            return Err(V2Error::epage(
+                format!("remaining results need {bytes} bytes, over the {CURSOR_TOTAL_BYTES}-byte cursor buffer; no cursor issued"),
+                "narrow the path, glob, pattern or selected range before searching or reading again",
+            ));
+        }
         self.sweep();
+        let mut total: usize = self.entries.values().map(|e| e.bytes).sum();
+        while self.entries.len() >= 200 || total + bytes > CURSOR_TOTAL_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.at).map(|(id, _)| id.clone()) else { break };
+            if let Some(entry) = self.entries.remove(&oldest) { total -= entry.bytes; }
+        }
         self.counter += 1;
         let id = format!("forge_c{}", self.counter);
-        let bytes = json_bytes(&payload);
-        // A single page over the store budget is refused by the caller before
-        // it reaches here; anything that does arrive must be retained whole.
         self.entries.insert(id.clone(), CursorEntry { key, payload, bytes, at: std::time::Instant::now() });
-        id
+        Ok(id)
     }
 
     /// Take the payload for `id`, verifying the query key. A missing or expired
@@ -95,17 +105,6 @@ impl CursorStore {
         Ok(entry.payload)
     }
 
-    /// Peek without consuming (read cursors are replayed until complete).
-    pub fn peek(&mut self, id: &str, key: &str) -> Result<Value, V2Error> {
-        self.take(id, key)
-    }
-
-    /// Re-insert a payload that was peeked (keeps TTL/eviction bookkeeping).
-    #[allow(dead_code)]
-    pub fn restore(&mut self, id: String, key: String, payload: Value) {
-        let bytes = json_bytes(&payload);
-        self.entries.insert(id, CursorEntry { key, payload, bytes, at: std::time::Instant::now() });
-    }
 }
 
 #[cfg(test)]
@@ -115,16 +114,30 @@ mod tests {
     #[test]
     fn cursor_roundtrip_and_stale_key() {
         let mut store = CursorStore::default();
-        let id = store.put("k1".into(), json!({"items": [1, 2]}));
+        let id = store.put("k1".into(), json!({"items": [1, 2]})).unwrap();
         assert_eq!(store.take(&id, "k1").unwrap(), json!({"items": [1, 2]}));
         // Consumed.
         assert!(store.take(&id, "k1").is_err());
-        let id = store.put("k1".into(), json!(1));
+        let id = store.put("k1".into(), json!(1)).unwrap();
         let err = store.take(&id, "k2").unwrap_err();
         assert_eq!(err.code, "ECURSOR");
         assert!(err.message.contains("SEARCH_STALE"));
         // The mismatched take kept the original entry alive for its own query.
         assert_eq!(store.take(&id, "k1").unwrap(), json!(1));
+    }
+
+    #[test]
+    fn cursor_insert_rejects_oversized_payload_and_keeps_new_entries_readable() {
+        let mut store = CursorStore::default();
+        let original = store.put("small".into(), json!(1)).unwrap();
+        let err = store.put("large".into(), json!("x".repeat(CURSOR_TOTAL_BYTES))).unwrap_err();
+        assert_eq!(err.code, "EPAGE");
+        assert_eq!(store.take(&original, "small").unwrap(), json!(1));
+        let half = "x".repeat(CURSOR_TOTAL_BYTES / 2);
+        let _old = store.put("old".into(), json!(half)).unwrap();
+        let newest = store.put("new".into(), json!(half)).unwrap();
+        assert!(store.entries.values().map(|e| e.bytes).sum::<usize>() <= CURSOR_TOTAL_BYTES);
+        assert_eq!(store.take(&newest, "new").unwrap(), json!(half));
     }
 
     #[test]

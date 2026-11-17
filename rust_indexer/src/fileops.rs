@@ -1,6 +1,5 @@
-//! Protocol v2 `fileops`: create/remove/move with the edit CAS discipline and
-//! one ledger batch per action (port of src/tools-files.ts create/remove/move;
-//! the code-transfer actions stay on ff_edit / forge_edit).
+//! Protocol v2 file operations: stat plus ledger-backed create/copy/remove/move.
+//! Copy transfers raw bytes with source CAS and atomic no-clobber publication.
 //!
 //! Discipline carried over from the legacy tool:
 //! - create makes missing parents; every other write requires an existing
@@ -28,12 +27,20 @@ use std::path::{Path, PathBuf};
 const CREATE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn rel_forward(workspace: &str, abs: &str) -> String {
-    let norm = abs.replace('/', "\\");
-    let root = workspace.trim_end_matches(['/', '\\']);
-    match norm.to_lowercase().strip_prefix(&format!("{}\\", root.to_lowercase())) {
-        Some(rest) => rest.replace('\\', "/"),
-        None => abs.replace('\\', "/"),
+    let normalized = abs.replace('\\', "/");
+    if workspace.is_empty() { return normalized; }
+    if let Ok(relative) = Path::new(abs).strip_prefix(Path::new(workspace)) {
+        return relative.to_string_lossy().replace('\\', "/");
     }
+    #[cfg(windows)]
+    {
+        let root = workspace.replace('\\', "/");
+        let prefix = format!("{}/", root.trim_end_matches('/'));
+        if normalized.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(&prefix)) {
+            return normalized[prefix.len()..].to_string();
+        }
+    }
+    normalized
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -120,29 +127,6 @@ fn node(rel: &str, op: &str, before: Option<String>, after: Option<String>, byte
     }
 }
 
-/// One ledger batch per action; a failed append restores the disk state so a
-/// write is never recorded missing nor recorded without landing.
-fn commit(
-    store: &StorePaths,
-    reason: &str,
-    actor: &str,
-    nodes: Vec<LedgerNode>,
-    restore: &dyn Fn() -> Result<(), V2Error>,
-) -> Result<u64, V2Error> {
-    match ledger::append_batch(store, "edit", reason, actor, None, nodes) {
-        Ok(batch) => Ok(batch.id),
-        Err(append_error) => {
-            restore().map_err(|restore_error| {
-                V2Error::eio(
-                    format!("ledger append failed ({append_error}) and the restore also failed ({restore_error}); the disk state needs manual attention"),
-                    "inspect the file and the ledger before retrying",
-                )
-            })?;
-            Err(append_error)
-        }
-    }
-}
-
 /// Protocol v2 `fileops` entry point.
 pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
     const ALLOWED: &[&str] = &["id", "method", "v", "root", "action", "path", "content", "overwrite", "destination", "revision", "reason", "actor"];
@@ -152,8 +136,14 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
         }
     }
     let action = req.get("action").and_then(Value::as_str).unwrap_or("").to_string();
-    if !["create", "remove", "move"].contains(&action.as_str()) {
-        return Err(V2Error::eparam("action must be create, remove or move", "code transfers belong to forge_edit"));
+    if !["stat", "create", "copy", "remove", "move"].contains(&action.as_str()) {
+        return Err(V2Error::eparam("action must be stat, create, copy, remove or move", "code transfers belong to forge_edit"));
+    }
+    if action == "stat" {
+        let raw = req.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| V2Error::eparam("path is required", "pass the file to inspect"))?;
+        let path = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { Path::new(workspace_root).join(raw) };
+        return stat_file(&path, workspace_root);
     }
     let reason = req.get("reason").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
     if reason.is_empty() {
@@ -183,7 +173,7 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
     }
     let path = resolve_target(workspace_root, req.get("path").and_then(Value::as_str).unwrap_or(""), "path")?;
     let destination = match action.as_str() {
-        "move" => Some(resolve_target(workspace_root, req.get("destination").and_then(Value::as_str).unwrap_or(""), "destination")?),
+        "move" | "copy" => Some(resolve_target(workspace_root, req.get("destination").and_then(Value::as_str).unwrap_or(""), "destination")?),
         _ => None,
     };
 
@@ -202,7 +192,7 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
                 format!("resolve {} and operate on the real file", dest.display()),
             ));
         }
-        if action == "move" && dest == &path {
+        if dest == &path {
             return Err(V2Error::eparam("source and destination must differ", "pick a different destination path"));
         }
     }
@@ -210,6 +200,12 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
     let store = ledger::store_for(workspace_root);
     match action.as_str() {
         "create" => create(req, &store, &path, overwrite, revision.as_deref(), &reason, &actor, workspace_root),
+        "copy" => {
+            if overwrite { return Err(V2Error::eparam("copy never overwrites its destination", "choose an absent destination")); }
+            copy_file(&store, &path, destination.as_ref().unwrap(), revision.as_deref().ok_or_else(|| {
+                V2Error::eparam("copy requires the source revision", "use forge_file action=stat or forge_read to obtain the source SHA-256")
+            })?, &reason, &actor, workspace_root)
+        },
         "remove" => remove(&store, &path, revision.as_deref().ok_or_else(|| {
             V2Error::eparam("remove requires revision (the sha256 from the forge_read receipt)", "read the file with forge_read first, then re-send with its revision")
         })?, &reason, &actor, workspace_root),
@@ -226,6 +222,58 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
         ),
         _ => unreachable!("action validated above"),
     }
+}
+
+fn stat_file(path: &Path, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    let shown = rel_forward(workspace_root, &path.to_string_lossy());
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((json!({ "status": "ok", "action": "stat", "path": shown, "exists": false, "revision": "absent" }),
+                format!("fileops: ok; action=stat; path={shown}; exists=false; revision=absent")));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+            return Err(V2Error::eparam("stat expects a regular file, not a directory or symbolic link", "address the intended file directly"));
+        }
+        Ok(_) => {},
+    }
+    let (revision, bytes, meta) = ledger::file_digest(path)?;
+    let mut value = json!({ "status": "ok", "action": "stat", "path": shown, "exists": true,
+        "revision": revision, "bytes": bytes, "readonly": meta.permissions().readonly() });
+    if let Ok(modified) = meta.modified() {
+        if let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) {
+            value["modifiedMs"] = json!(since_epoch.as_millis() as u64);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        value["mode"] = json!(meta.permissions().mode() & 0o7777);
+    }
+    let rendered = format!("fileops: ok; action=stat; path={shown}; revision={revision}; bytes={bytes}; readonly={}; modifiedMs={}",
+        meta.permissions().readonly(), value.get("modifiedMs").map(Value::to_string).unwrap_or_else(|| "unavailable".into()));
+    Ok((value, rendered))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file(store: &StorePaths, source: &Path, destination: &Path, revision: &str, reason: &str, actor: &str, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    require_parent(&destination.to_string_lossy())?;
+    if destination.exists() {
+        return Err(V2Error::eambig(format!("destination exists: {}", destination.display()), "copy never overwrites; choose another destination"));
+    }
+    let source_rel = rel_forward(workspace_root, &source.to_string_lossy());
+    let destination_rel = rel_forward(workspace_root, &destination.to_string_lossy());
+    let (batch, actual, bytes) = ledger::copy_file_recorded(source, destination, revision, |published, actual, bytes| {
+        ledger::put_file_blob(store, published, actual)?;
+        let nodes = vec![node(&destination_rel, "create", None, Some(actual.to_string()), bytes as usize, None)];
+        let batch = ledger::append_batch(store, "edit", reason, actor, None, nodes)?.id;
+        Ok((batch, actual.to_string(), bytes))
+    })?;
+    let notes = vec!["Copied raw bytes and its visible attributes; modification time and access rights follow the destination.".to_string()];
+    let value = json!({ "status": "ok", "action": "copy", "batch": batch, "path": source_rel,
+        "destination": destination_rel, "revision": actual, "bytes": bytes, "copied": true, "notes": notes });
+    let rendered = format!("fileops: ok; action=copy; path={source_rel}; destination={destination_rel}; revision={actual}; bytes={bytes} — batch #{batch} in the ledger");
+    Ok((value, rendered))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,7 +336,7 @@ fn create(
     let enc = ledger::detect_encoding(content);
     // Legacy semantics: create makes missing parents; every other write
     // requires an existing parent (checked in remove/move).
-    ledger::atomic_write(path, new_raw)?;
+    let changes = [ledger::FileChange { path: path.to_path_buf(), before: old_raw, after: Some(new_raw.to_vec()) }];
     let nodes = vec![node(
         &rel,
         if exists { "update" } else { "create" },
@@ -297,26 +345,16 @@ fn create(
         new_raw.len(),
         Some(enc),
     )];
-    let old_for_restore = old_raw.clone();
-    let restore_path = path.to_path_buf();
-    let restore = move || -> Result<(), V2Error> {
-        match old_for_restore {
-            Some(ref old) => ledger::atomic_write(&restore_path, old),
-            None => {
-                let _ = std::fs::remove_file(&restore_path);
-                Ok(())
-            }
-        }
-    };
-    let batch = commit(store, reason, actor, nodes, &restore).map_err(|e| {
-        V2Error::eio(format!("ledger append failed: {e}; the file was restored"), "retry the create with a stable ledger")
+    let batch = ledger::with_file_transaction(&changes, |transaction| {
+        transaction.apply(0)?;
+        Ok(ledger::append_batch(store, "edit", reason, actor, None, nodes)?.id)
     })?;
     if let Some(external_batch) = external {
         notes.push(format!("an external change was snapshotted first as batch #{external_batch}"));
     }
     let rel_display = rel.clone();
     let mut lines = vec![format!(
-        "fileops: ok; action=create; path={rel_display}; bytes={} — batch #{batch} in the ledger",
+        "fileops: ok; action=create; path={rel_display}; revision={after}; bytes={} — batch #{batch} in the ledger",
         new_raw.len(),
     )];
     for note in &notes {
@@ -357,13 +395,11 @@ fn remove(store: &StorePaths, path: &Path, revision: &str, reason: &str, actor: 
     let external = external_tripwire(store, &rel, &old_raw)?;
     let before = ledger::put_blob(store, &old_raw)?;
     let enc = String::from_utf8(old_raw.clone()).ok().map(|t| ledger::detect_encoding(&t));
-    std::fs::remove_file(path).map_err(|e| V2Error::eio(format!("remove {}: {e}", path.display()), "close any program holding the file, then retry"))?;
+    let changes = [ledger::FileChange { path: path.to_path_buf(), before: Some(old_raw.clone()), after: None }];
     let nodes = vec![node(&rel, "delete", Some(before), None, 0, enc)];
-    let restore_path = path.to_path_buf();
-    let restore_bytes = old_raw.clone();
-    let restore = move || -> Result<(), V2Error> { ledger::atomic_write(&restore_path, &restore_bytes) };
-    let batch = commit(store, reason, actor, nodes, &restore).map_err(|e| {
-        V2Error::eio(format!("ledger append failed: {e}; the file was restored"), "retry the remove with a stable ledger")
+    let batch = ledger::with_file_transaction(&changes, |transaction| {
+        transaction.apply(0)?;
+        Ok(ledger::append_batch(store, "edit", reason, actor, None, nodes)?.id)
     })?;
     let mut notes: Vec<String> = Vec::new();
     if let Some(external_batch) = external {
@@ -371,7 +407,8 @@ fn remove(store: &StorePaths, path: &Path, revision: &str, reason: &str, actor: 
     }
     let rel_display = rel.clone();
     let mut lines = vec![format!(
-        "fileops: ok; action=remove; path={rel_display}; bytes={} — batch #{batch} in the ledger",
+        "fileops: ok; action=remove; path={rel_display}; revision={}; bytes={} — batch #{batch} in the ledger",
+        sha256_hex(&old_raw),
         old_raw.len(),
     )];
     for note in &notes {
@@ -421,28 +458,19 @@ fn move_file(
     let before = ledger::put_blob(store, &old_raw)?;
     let after = ledger::put_blob(store, &old_raw)?;
     let enc = String::from_utf8(old_raw.clone()).ok().map(|t| ledger::detect_encoding(&t));
-    std::fs::rename(source, destination).map_err(|e| {
-        let recover = if e.raw_os_error() == Some(17) {
-            "source and destination are on different volumes; copy the content with forge_read + action=create instead"
-        } else {
-            "close any program holding the file, then retry"
-        };
-        V2Error::eio(format!("move {} -> {}: {e}", source.display(), destination.display()), recover)
-    })?;
+    let changes = [
+        ledger::FileChange { path: source.to_path_buf(), before: Some(old_raw.clone()), after: None },
+        ledger::FileChange { path: destination.to_path_buf(), before: None, after: Some(old_raw.clone()) },
+    ];
     // Two nodes, in the legacy order: the source disappears, the destination
     // appears holding exactly the source bytes.
     let nodes = vec![
         node(&source_rel, "delete", Some(before), None, 0, enc),
         node(&dest_rel, "create", None, Some(after), old_raw.len(), enc),
     ];
-    let restore_source = source.to_path_buf();
-    let restore_destination = destination.to_path_buf();
-    let restore = move || -> Result<(), V2Error> {
-        let _ = std::fs::rename(&restore_destination, &restore_source);
-        Ok(())
-    };
-    let batch = commit(store, reason, actor, nodes, &restore).map_err(|e| {
-        V2Error::eio(format!("ledger append failed: {e}; the move was rolled back"), "retry the move with a stable ledger")
+    let batch = ledger::with_file_transaction(&changes, |transaction| {
+        transaction.rename(0, 1)?;
+        Ok(ledger::append_batch(store, "edit", reason, actor, None, nodes)?.id)
     })?;
     let mut notes: Vec<String> = Vec::new();
     if let Some(external_batch) = external {
@@ -451,7 +479,8 @@ fn move_file(
     let src_display = source_rel.clone();
     let dst_display = dest_rel.clone();
     let mut lines = vec![format!(
-        "fileops: ok; action=move; path={src_display}; destination={dst_display}; bytes={} — batch #{batch} in the ledger",
+        "fileops: ok; action=move; path={src_display}; destination={dst_display}; revision={}; bytes={} — batch #{batch} in the ledger",
+        sha256_hex(&old_raw),
         old_raw.len(),
     )];
     for note in &notes {
@@ -492,6 +521,109 @@ mod tests {
 
     fn run(root: &PathBuf, body: Value) -> Result<(Value, String), V2Error> {
         fileops(&req(root, body), root.to_str().unwrap())
+    }
+
+    #[test]
+    fn stat_hashes_binary_without_reason_and_missing_is_absent() {
+        let root = temp_ws("stat");
+        let file = root.join("binary.bin");
+        let bytes = [0, 1, 0xff, 0x80];
+        std::fs::write(&file, bytes).unwrap();
+        let (value, rendered) = run(&root, json!({ "action": "stat", "path": file })).unwrap();
+        assert_eq!(value["exists"], true);
+        assert_eq!(value["revision"], sha256_hex(&bytes));
+        assert_eq!(value["bytes"], 4);
+        assert!(value["readonly"].is_boolean());
+        assert!(value["modifiedMs"].is_u64());
+        assert!(!rendered.contains("00 01"));
+        let (missing, _) = run(&root, json!({ "action": "stat", "path": root.join("absent.bin") })).unwrap();
+        assert_eq!(missing["exists"], false); assert_eq!(missing["revision"], "absent");
+        let outside = root.with_extension("outside.bin");
+        std::fs::write(&outside, bytes).unwrap();
+        assert_eq!(run(&root, json!({ "action": "stat", "path": outside })).unwrap().0["bytes"], 4);
+        let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn binary_copy_pins_source_and_records_only_destination() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("binary-copy");
+        ledger::use_test_data_dir(&root.join("data"));
+        let source = root.join("source.bin");
+        let destination = root.join("copy.bin");
+        let body = [0, 255, 17, 0, 128].repeat(50_000);
+        std::fs::write(&source, &body).unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o751)).unwrap(); }
+        let request = json!({ "action": "copy", "path": source, "destination": destination, "revision": sha256_hex(&body), "reason": "copy binary" });
+        let mut stale = request.clone(); stale["revision"] = json!(sha256_hex(b"stale"));
+        assert_eq!(run(&root, stale).unwrap_err().code, "EREV");
+        assert!(!destination.exists());
+        let (value, _) = run(&root, request.clone()).unwrap();
+        assert_eq!(value["copied"], true);
+        assert_eq!(std::fs::read(&destination).unwrap(), body);
+        assert_eq!(std::fs::read(&source).unwrap(), body);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&destination).unwrap().permissions().mode() & 0o7777, 0o751); }
+        let store = ledger::store_for(root.to_str().unwrap());
+        let history = ledger::read_ledger(&store).unwrap();
+        assert_eq!(history.len(), 1); assert_eq!(history[0].nodes.len(), 1);
+        assert_eq!(history[0].nodes[0].file, "copy.bin");
+        assert_eq!(ledger::get_blob(&store, value["revision"].as_str().unwrap()).unwrap(), body);
+        std::fs::write(&destination, b"existing").unwrap();
+        assert_eq!(run(&root, request).unwrap_err().code, "EAMBIG");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copy_ledger_failure_removes_new_readonly_target_and_keeps_source() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("copy-rollback");
+        ledger::use_test_data_dir(&root.join("data"));
+        let source = root.join("source.bin");
+        let destination = root.join("destination.bin");
+        std::fs::write(&source, [0, 1, 2, 255]).unwrap();
+        let mut permissions = std::fs::metadata(&source).unwrap().permissions(); permissions.set_readonly(true);
+        std::fs::set_permissions(&source, permissions).unwrap();
+        let store = ledger::store_for(root.to_str().unwrap());
+        std::fs::create_dir_all(&store.ledger_file).unwrap();
+        let error = run(&root, json!({ "action": "copy", "path": source, "destination": destination,
+            "revision": sha256_hex(&[0, 1, 2, 255]), "reason": "induced ledger failure" })).unwrap_err();
+        assert!(error.message.contains("restored newly copied destination"), "{error}");
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), [0, 1, 2, 255]);
+        assert!(std::fs::metadata(&source).unwrap().permissions().readonly());
+        crate::metadata::remove_owned(&source).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ledger_failure_restores_create_remove_and_move() {
+        let _lock = ledger::test_lock();
+        for action in ["create", "overwrite", "remove", "move"] {
+            let root = temp_ws(&format!("ledger-failure-{action}"));
+            ledger::use_test_data_dir(&root.join("data"));
+            let store = ledger::store_for(root.to_str().unwrap());
+            std::fs::create_dir_all(&store.ledger_file).unwrap();
+            let file = root.join("a.txt");
+            let destination = root.join("b.txt");
+            if action != "create" { std::fs::write(&file, b"before").unwrap(); }
+            let mut request = json!({ "action": action, "path": file, "reason": "ledger failure", "revision": sha256_hex(b"before") });
+            match action {
+                "create" => { request.as_object_mut().unwrap().remove("revision"); request["content"] = json!("after"); },
+                "overwrite" => { request["action"] = json!("create"); request["overwrite"] = json!(true); request["content"] = json!("after"); },
+                "move" => { request["destination"] = json!(destination); },
+                _ => {},
+            }
+            let error = run(&root, request).unwrap_err();
+            assert!(error.message.contains("restored"), "{action}: {error}");
+            if action == "create" { assert!(!file.exists()); }
+            else { assert_eq!(std::fs::read(&file).unwrap(), b"before"); }
+            assert!(!destination.exists());
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

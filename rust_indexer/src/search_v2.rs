@@ -15,12 +15,15 @@
 use crate::absence;
 use crate::budget::{output_fit, text_bytes, V2Error, GREP_MAX_MATCHES_PER_FILE, PAGE_BYTES};
 use crate::guard::sha256_hex;
-use crate::render::{cap_lines, make_grep_item, render_find_items, render_grep_items, ContextLine, FindItem, GrepItem};
+use crate::render::{cap_lines, render_find_items, ContextLine, FindItem, GrepItem as LineGrepItem};
 use crate::v2::CursorStore;
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -39,8 +42,45 @@ const VCS_DIRS: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 // File enumeration
 // ---------------------------------------------------------------------------
 
-fn walk_entries(start: &Path) -> Vec<(PathBuf, SystemTime)> {
-    let mut out = Vec::new();
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ScanIssues {
+    reasons: BTreeMap<String, u64>,
+    samples: Vec<String>,
+}
+
+impl ScanIssues {
+    fn add(&mut self, reason: &str, detail: impl AsRef<str>) {
+        *self.reasons.entry(reason.to_string()).or_default() += 1;
+        if self.samples.len() < 3 {
+            self.samples.push(detail.as_ref().chars().take(240).collect());
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (reason, count) in other.reasons {
+            *self.reasons.entry(reason).or_default() += count;
+        }
+        for sample in other.samples {
+            if self.samples.len() < 3 { self.samples.push(sample); }
+        }
+    }
+
+    fn complete(&self) -> bool { self.reasons.is_empty() }
+
+    fn note(&self) -> Option<String> {
+        if self.complete() { return None; }
+        let reasons = self.reasons.iter().map(|(reason, count)| format!("{reason}={count}")).collect::<Vec<_>>().join(", ");
+        Some(format!("scan incomplete: {reasons}; counts are lower bounds for the requested scope; {}", self.samples.join("; ")))
+    }
+}
+
+struct WalkEntries {
+    files: Vec<(PathBuf, SystemTime)>,
+    issues: ScanIssues,
+}
+
+fn walk_entries(start: &Path) -> WalkEntries {
+    let mut out = WalkEntries { files: Vec::new(), issues: ScanIssues::default() };
     let walker = ignore::WalkBuilder::new(start)
         .hidden(false)
         .ignore(true)
@@ -57,16 +97,26 @@ fn walk_entries(start: &Path) -> Vec<(PathBuf, SystemTime)> {
             let name = entry.file_name().to_string_lossy();
             !VCS_DIRS.contains(&name.as_ref())
         })
-        .build()
-        .flatten();
+        .build();
     for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => { out.issues.add("walkError", error.to_string()); continue; }
+        };
+        if let Some(error) = entry.error() {
+            out.issues.add("walkError", error.to_string());
+        }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified().map_err(ignore::Error::from)) else {
-            continue;
+        let modified = match entry.metadata().and_then(|m| m.modified().map_err(ignore::Error::from)) {
+            Ok(modified) => modified,
+            Err(error) => {
+                out.issues.add("metadataError", format!("{}: {error}", entry.path().display()));
+                SystemTime::UNIX_EPOCH
+            }
         };
-        out.push((entry.path().to_path_buf(), modified));
+        out.files.push((entry.path().to_path_buf(), modified));
     }
     out
 }
@@ -97,7 +147,7 @@ fn compile_glob(pattern: &str, exclude: bool) -> Result<(GlobMatcher, bool, bool
     Ok((matcher.compile_matcher(), exclude, basename))
 }
 
-fn glob_filters(globs: &[String]) -> Result<Vec<(GlobMatcher, bool, bool)>, V2Error> {
+pub(crate) fn glob_filters(globs: &[String]) -> Result<Vec<(GlobMatcher, bool, bool)>, V2Error> {
     let mut out = Vec::new();
     for pattern in globs {
         let trimmed = pattern.trim();
@@ -130,7 +180,7 @@ fn glob_hits(matcher: &GlobMatcher, basename: bool, rel: &str, file: &Path, any_
     false
 }
 
-fn glob_keeps(matchers: &[(GlobMatcher, bool, bool)], rel: &str, file: &Path) -> bool {
+pub(crate) fn glob_keeps(matchers: &[(GlobMatcher, bool, bool)], rel: &str, file: &Path) -> bool {
     let has_include = matchers.iter().any(|(_, exclude, _)| !exclude);
     let mut kept = !has_include;
     for (matcher, exclude, basename) in matchers {
@@ -311,50 +361,198 @@ fn fuzzy_guard_for(pattern: &str) -> FuzzyGuard {
     Some((max_span, FUZZY_MAX_LINE_CHARS))
 }
 
-/// Scan one file from disk bytes: binary/NUL files are skipped, lines are
-/// LF-split with trailing CR stripped (src/overlay.ts searchOverlay rules).
-fn scan_file<M: Matcher>(path: &Path, matcher: &M, before: u64, after: u64, cap: usize, guard: FuzzyGuard) -> Option<Vec<GrepItem>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() as u64 > MAX_FILE_BYTES || bytes.contains(&0) {
-        return None;
+#[derive(Clone, Debug)]
+struct GrepItem {
+    file: String,
+    line: u64,
+    col: usize,
+    text: String,
+    context: Option<Vec<ContextLine>>,
+    /// Exclusive end position; present only for whole-file matches.
+    end_line: Option<u64>,
+    end_col: Option<usize>,
+    text_clipped: bool,
+}
+
+fn make_grep_item(file: &str, line: u64, col: usize, raw: &str, context: Option<Vec<ContextLine>>) -> GrepItem {
+    let item = crate::render::make_grep_item(file, line, col, raw, context);
+    GrepItem { file: item.file, line: item.line, col: item.col, text: item.text, context: item.context,
+        end_line: None, end_col: None, text_clipped: false }
+}
+
+fn render_grep_items(items: &[GrepItem], header: &[String]) -> String {
+    if items.iter().all(|item| item.end_line.is_none()) {
+        let lines: Vec<LineGrepItem> = items.iter().map(|item| LineGrepItem {
+            file: item.file.clone(), line: item.line, col: item.col,
+            text: item.text.clone(), context: item.context.clone(),
+        }).collect();
+        return crate::render::render_grep_items(&lines, header);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut items = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if items.len() >= cap { break; }
+    let mut lines = header.to_vec();
+    for item in items {
+        lines.push(format!("{}:{}:{}-{}:{}{}: {}", item.file, item.line, item.col,
+            item.end_line.unwrap_or(item.line), item.end_col.unwrap_or(item.col),
+            if item.text_clipped { " [excerpt clipped]" } else { "" },
+            serde_json::to_string(&item.text).expect("string serialization")));
+        for context in item.context.iter().flatten() {
+            lines.push(format!("  {} | {}", context.line, context.text));
+        }
+    }
+    lines.join("\n")
+}
+
+#[derive(Default)]
+struct FileScan {
+    items: Vec<GrepItem>,
+    matched: u64,
+    display_clipped: u64,
+    issues: ScanIssues,
+}
+
+/// Count matching lines to EOF; only retained display rows obey `cap`.
+/// Reads are bounded before decoding, including files that grow after stat.
+fn scan_file<M: Matcher>(path: &Path, matcher: &M, before: u64, after: u64, cap: usize, guard: FuzzyGuard, multiline: bool) -> FileScan {
+    let mut scan = FileScan::default();
+    let read = || -> std::io::Result<Vec<u8>> {
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    // Reject already-oversized inputs before allocating their contents.
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_FILE_BYTES => {
+            scan.issues.add("oversized", format!("{} exceeds the {MAX_FILE_BYTES}-byte search cap", path.display()));
+            return scan;
+        }
+        Err(error) => {
+            scan.issues.add("readError", format!("{}: {error}", path.display()));
+            return scan;
+        }
+        _ => {}
+    }
+    let bytes = match read() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            scan.issues.add("readError", format!("{}: {error}", path.display()));
+            return scan;
+        }
+    };
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        scan.issues.add("oversized", format!("{} exceeds the {MAX_FILE_BYTES}-byte search cap", path.display()));
+        return scan;
+    }
+    if bytes.contains(&0) {
+        scan.issues.add("binaryNul", format!("{} contains NUL bytes", path.display()));
+        return scan;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            scan.issues.add("invalidUtf8", format!("{}: {error}", path.display()));
+            return scan;
+        }
+    };
+    if multiline {
+        scan_multiline(path, text, matcher, before, after, cap, &mut scan);
+        return scan;
+    }
+    let context_lines: Vec<&str> = if cap > 0 && (before > 0 || after > 0) {
+        text.split_terminator('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect()
+    } else { Vec::new() };
+    for (index, raw) in text.split_terminator('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
         if let Some((_, max_line_chars)) = guard {
             if line.chars().count() > max_line_chars {
+                scan.issues.add("fuzzyLongLine", format!("{}:{} exceeds fuzzy's {max_line_chars}-character line limit; use plain or regex", path.display(), index + 1));
                 continue;
             }
         }
-        let Some(m) = matcher.find(line.as_bytes()).ok().flatten() else { continue };
+        let m = match matcher.find(line.as_bytes()) {
+            Ok(Some(m)) => m,
+            Ok(None) => continue,
+            Err(error) => {
+                scan.issues.add("matchError", format!("{}:{}: {error}", path.display(), index + 1));
+                continue;
+            }
+        };
         if let Some((max_span, _)) = guard {
-            if m.end() - m.start() > max_span {
-                continue;
-            }
+            if m.end() - m.start() > max_span { continue; }
         }
+        scan.matched += 1;
+        if scan.items.len() >= cap { continue; }
         let line_no = index as u64 + 1;
         let mut context = Vec::new();
         if before > 0 {
             let start = line_no.saturating_sub(before).max(1);
             for row in start..line_no {
-                let text = lines.get((row - 1) as usize).copied().unwrap_or("");
+                let text = context_lines.get((row - 1) as usize).copied().unwrap_or("");
                 context.push(ContextLine { line: row, text: crate::budget::clip_line(text) });
             }
         }
         if after > 0 {
-            let end = (line_no + after).min(lines.len() as u64);
+            let end = (line_no + after).min(context_lines.len() as u64);
             for row in line_no + 1..=end {
-                let text = lines.get((row - 1) as usize).copied().unwrap_or("");
+                let text = context_lines.get((row - 1) as usize).copied().unwrap_or("");
                 context.push(ContextLine { line: row, text: crate::budget::clip_line(text) });
             }
         }
         let context = if context.is_empty() { None } else { Some(context) };
-        items.push(make_grep_item("", line_no, m.start(), line, context));
+        scan.items.push(make_grep_item("", line_no, m.start(), line, context));
     }
-    if items.is_empty() { return None; }
-    Some(items)
+    scan
+}
+
+/// Whole-file matching uses the matcher's non-overlapping iterator, including
+/// its defined zero-width behavior. Coordinates refer to the original bytes.
+fn scan_multiline<M: Matcher>(path: &Path, text: &str, matcher: &M, before: u64, after: u64, cap: usize, scan: &mut FileScan) {
+    let bytes = text.as_bytes();
+    let starts: Vec<usize> = if cap > 0 {
+        std::iter::once(0).chain(bytes.iter().enumerate().filter_map(|(i, byte)| (*byte == b'\n').then_some(i + 1))).collect()
+    } else { Vec::new() };
+    let position = |offset: usize| {
+        let line = starts.partition_point(|start| *start <= offset).saturating_sub(1);
+        (line, offset - starts[line])
+    };
+    let result = matcher.find_iter(bytes, |matched| {
+        scan.matched += 1;
+        if scan.items.len() >= cap { return true; }
+        let (start_line, col) = position(matched.start());
+        let (end_line, end_col) = position(matched.end());
+        let last_touched = position(if matched.end() > matched.start() { matched.end() - 1 } else { matched.end() }).0;
+        // Byte-mode regexes can select part of a code point. Display a valid
+        // enclosing UTF-8 excerpt while retaining the exact byte coordinates.
+        let mut from = matched.start();
+        let mut to = matched.end();
+        while !text.is_char_boundary(from) { from -= 1; }
+        while !text.is_char_boundary(to) { to += 1; }
+        let raw = &text[from..to];
+        let excerpt = crate::budget::clip_line(raw);
+        let mut clipped = from != matched.start() || to != matched.end() || excerpt != raw;
+        let mut context = Vec::new();
+        let mut used = excerpt.len();
+        let context_rows = (start_line.saturating_sub(before as usize)..start_line)
+            .chain((last_touched + 1)..(last_touched + 1 + after as usize).min(starts.len()));
+        for line in context_rows {
+            // A terminating LF does not create an extra physical context row.
+            if starts[line] == bytes.len() { continue; }
+            let end = starts.get(line + 1).copied().unwrap_or(bytes.len());
+            let raw = text[starts[line]..end].trim_end_matches(['\r', '\n']);
+            let shown = crate::budget::clip_line(raw);
+            if used + shown.len() + 32 > PAGE_BYTES / 2 { clipped = true; break; }
+            clipped |= shown != raw;
+            used += shown.len() + 32;
+            context.push(ContextLine { line: line as u64 + 1, text: shown });
+        }
+        scan.display_clipped += u64::from(clipped);
+        scan.items.push(GrepItem {
+            file: String::new(), line: start_line as u64 + 1, col, text: excerpt,
+            end_line: Some(end_line as u64 + 1), end_col: Some(end_col), text_clipped: clipped,
+            context: if context.is_empty() { None } else { Some(context) },
+        });
+        true
+    });
+    if let Err(error) = result { scan.issues.add("matchError", format!("{}: {error}", path.display())); }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +564,7 @@ pub struct Overlay {
     files: Vec<(String, PathBuf)>,
     /// Every rel path the walk must not be trusted for (written or deleted).
     shadowed: Vec<String>,
+    issues: ScanIssues,
 }
 
 /// Resolve the request's overlay map (path -> sha256) against the root. A
@@ -373,27 +572,30 @@ pub struct Overlay {
 /// sha256 itself is not re-verified — the caller wrote the file this session,
 /// and a later external edit still means the disk holds the newest truth.
 fn overlay_from(root: &Path, map: Option<&Value>) -> Result<Overlay, V2Error> {
-    let Some(map) = map else { return Ok(Overlay { files: Vec::new(), shadowed: Vec::new() }) };
+    let Some(map) = map else { return Ok(Overlay { files: Vec::new(), shadowed: Vec::new(), issues: ScanIssues::default() }) };
     let Some(object) = map.as_object() else {
         return Err(V2Error::eparam("overlay must be an object of {path: sha256}", "pass overlay:{\"/abs/file\":\"sha256\"} or omit it"));
     };
     let mut files: Vec<(String, PathBuf, SystemTime)> = Vec::new();
     let mut shadowed = Vec::new();
+    let mut issues = ScanIssues::default();
     for key in object.keys() {
         let abs = PathBuf::from(key);
         let rel = rel_of(root, &abs);
         shadowed.push(rel.clone());
-        if let Ok(meta) = std::fs::metadata(&abs) {
-            if meta.is_file() {
-                if let Ok(modified) = meta.modified() {
-                    files.push((rel, abs, modified));
-                }
+        match std::fs::metadata(&abs) {
+            Ok(meta) if meta.is_file() => {
+                files.push((rel, abs, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
             }
+            Ok(_) => {}
+            // A deleted overlay target intentionally shadows its previous path.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => issues.add("readError", format!("{}: {error}", abs.display())),
         }
     }
     // Newest first: the file just edited is the likeliest answer to "where is it".
     files.sort_by(|a, b| b.2.cmp(&a.2));
-    Ok(Overlay { files: files.into_iter().map(|(rel, abs, _)| (rel, abs)).collect(), shadowed })
+    Ok(Overlay { files: files.into_iter().map(|(rel, abs, _)| (rel, abs)).collect(), shadowed, issues })
 }
 
 // ---------------------------------------------------------------------------
@@ -408,6 +610,7 @@ pub struct SearchRequest {
     pub query: Option<String>,
     pub patterns: Option<Vec<String>>,
     pub mode: Option<String>,
+    pub multiline: bool,
     pub before: u64,
     pub after: u64,
     pub output_mode: String,
@@ -451,7 +654,16 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
         .unwrap_or_default();
-    let pattern = req.get("pattern").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let multiline = match req.get("multiline") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(V2Error::eparam("multiline must be a boolean", "use multiline=true or omit it")),
+    };
+    if multiline && what != "content" {
+        return Err(V2Error::eparam("multiline applies only to content search", "use what=content with mode=plain or regex"));
+    }
+    let raw_pattern = req.get("pattern").and_then(Value::as_str).unwrap_or("");
+    let pattern = if multiline { raw_pattern.to_string() } else { raw_pattern.trim().to_string() };
     let patterns: Vec<String> = req
         .get("patterns")
         .and_then(Value::as_array)
@@ -491,6 +703,9 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
     if mode.is_some() && !patterns.is_empty() && what != "path" {
         return Err(V2Error::eparam("patterns is already literal; drop mode", "remove mode when using patterns"));
     }
+    if multiline && (!patterns.is_empty() || !matches!(mode.as_deref(), Some("plain" | "regex"))) {
+        return Err(V2Error::eparam("multiline requires one pattern with mode=plain or regex", "fuzzy and patterns literal-OR are line-oriented; use an explicit plain or regex pattern"));
+    }
     let before = clamp_u64(req.get("before"), 0, 0, CONTEXT_MAX, "before")?;
     let after = clamp_u64(req.get("after"), 0, 0, CONTEXT_MAX, "after")?;
     let output_mode = req.get("outputMode").and_then(Value::as_str).unwrap_or("content").to_string();
@@ -502,7 +717,7 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
     }
     let limit = clamp_u64(req.get("limit"), LIMIT_DEFAULT, 1, LIMIT_MAX, "limit")?;
     let cursor = req.get("cursor").and_then(Value::as_str).map(String::from).filter(|s| !s.is_empty());
-    if cursor.is_some() && output_mode != "content" {
+    if cursor.is_some() && output_mode != "content" && what == "content" {
         return Err(V2Error::eparam(format!("{output_mode} answers the whole tree; drop cursor"), "remove cursor"));
     }
     Ok(SearchRequest {
@@ -513,6 +728,7 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
         query,
         patterns: if patterns.is_empty() { None } else { Some(patterns) },
         mode,
+        multiline,
         before,
         after,
         output_mode,
@@ -524,10 +740,7 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
 
 fn start_dir(root: &Path, rel: &Option<String>) -> PathBuf {
     match rel {
-        Some(sub) => {
-            let joined = root.join(sub.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if joined.is_dir() { joined } else { root.to_path_buf() }
-        }
+        Some(sub) => root.join(sub.replace('/', std::path::MAIN_SEPARATOR_STR)),
         None => root.to_path_buf(),
     }
 }
@@ -536,7 +749,7 @@ fn start_dir(root: &Path, rel: &Option<String>) -> PathBuf {
 fn cursor_key(req: &SearchRequest, query_key: &str) -> String {
     let identity = json!([
         req.root.to_string_lossy(), req.rel, req.globs, query_key, req.before, req.after,
-        req.output_mode, req.limit, req.what,
+        req.output_mode, req.limit, req.what, req.multiline,
     ]);
     sha256_hex(serde_json::to_string(&identity).unwrap().as_bytes())
 }
@@ -545,6 +758,41 @@ fn cursor_key(req: &SearchRequest, query_key: &str) -> String {
 // Tree scan (walk + overlay, one pass)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct ScanFacts {
+    matched: u64,
+    files_matched: usize,
+    issues: ScanIssues,
+    display_omitted: u64,
+    #[serde(default)]
+    display_clipped: u64,
+    #[serde(default)]
+    multiline: bool,
+}
+
+impl ScanFacts {
+    fn apply(&self, value: &mut Value, page_complete: bool, display_cut: bool) {
+        let object = value.as_object_mut().unwrap();
+        object.insert("totalMatched".into(), json!(self.matched));
+        object.insert("filesMatched".into(), json!(self.files_matched));
+        object.insert("scanComplete".into(), json!(self.issues.complete()));
+        object.insert("skipReasons".into(), json!(self.issues.reasons));
+        object.insert("matchedObserved".into(), json!(self.matched));
+        if self.issues.complete() { object.insert("matchedTotal".into(), json!(self.matched)); }
+        object.insert("pageComplete".into(), json!(page_complete));
+        object.insert("displayTruncated".into(), json!(display_cut || self.display_omitted > 0 || self.display_clipped > 0));
+    }
+
+    fn total_note(&self) -> String {
+        if self.issues.complete() {
+            format!("{} match(es) in {} file(s)", self.matched, self.files_matched)
+        } else {
+            format!("at least {} {} observed in {} file(s); scan incomplete", self.matched,
+                if self.multiline { "non-overlapping match(es)" } else { "matching line(s)" }, self.files_matched)
+        }
+    }
+}
+
 struct FullScan {
     /// Walk hits in (path, line) order, overlay files excluded (they are
     /// shadowed); paths still empty — filled per consumer.
@@ -552,10 +800,11 @@ struct FullScan {
     /// Overlay files scanned live, in overlay (newest-first) order.
     live_items: Vec<GrepItem>,
     live_hits: usize,
-    /// Per-file counts over the whole scanned tree (walk files + live files).
+    /// Per-file matching-line counts, independent of retained display rows.
     counts: Vec<(String, u64)>,
     total_matched: u64,
     capped_files: Vec<String>,
+    facts: ScanFacts,
 }
 
 fn scan_tree<M: Matcher + Sync>(
@@ -567,6 +816,9 @@ fn scan_tree<M: Matcher + Sync>(
     before: u64,
     after: u64,
     guard: FuzzyGuard,
+    retain_items: bool,
+    multiline: bool,
+    walk_issues: &ScanIssues,
 ) -> FullScan {
     let shadow: std::collections::HashSet<&str> = overlay.shadowed.iter().map(|s| s.as_str()).collect();
     let scoped: Vec<&(PathBuf, SystemTime)> = files
@@ -576,55 +828,51 @@ fn scan_tree<M: Matcher + Sync>(
             glob_keeps(matchers, &rel, file) && !shadow.contains(rel.as_str())
         })
         .collect();
-    let mut per_file: Vec<(String, Vec<GrepItem>)> = scoped
+    let cap = if retain_items { GREP_MAX_MATCHES_PER_FILE } else { 0 };
+    let per_file: Vec<(String, FileScan)> = scoped
         .par_iter()
-        .filter_map(|(file, _)| {
-            let rel = rel_of(root, file);
-            let items = scan_file(file, matcher, before, after, GREP_MAX_MATCHES_PER_FILE, guard)?;
-            Some((rel, items))
-        })
+        .map(|(file, _)| (rel_of(root, file), scan_file(file, matcher, before, after, cap, guard, multiline)))
         .collect();
-    // Live content of files this session wrote is authoritative for the same
-    // reason content pages drop their walk hits: searched from current disk
-    // bytes, ahead of everything the walk produced.
-    let mut live_items: Vec<GrepItem> = Vec::new();
-    let mut live_counts: Vec<(String, u64)> = Vec::new();
-    for (rel, abs) in &overlay.files {
-        if let Some(mut hits) = scan_file(abs, matcher, before, after, GREP_MAX_MATCHES_PER_FILE, guard) {
-            let count = hits.len() as u64;
-            for item in hits.iter_mut() {
-                item.file = rel.clone();
+    let live: Vec<(String, FileScan)> = overlay.files.iter()
+        .filter(|(rel, file)| glob_keeps(matchers, rel, file))
+        .map(|(rel, file)| (rel.clone(), scan_file(file, matcher, before, after, cap, guard, multiline)))
+        .collect();
+    let mut facts = ScanFacts { issues: walk_issues.clone(), multiline, ..ScanFacts::default() };
+    facts.issues.merge(overlay.issues.clone());
+    let mut counts = Vec::new();
+    let mut capped_files = Vec::new();
+    let mut walk_items = Vec::new();
+    let mut live_items = Vec::new();
+    for (is_live, results) in [(false, per_file), (true, live)] {
+        for (rel, mut result) in results {
+            facts.issues.merge(result.issues);
+            facts.display_clipped += result.display_clipped;
+            if result.matched > 0 { counts.push((rel.clone(), result.matched)); }
+            if retain_items && result.matched > result.items.len() as u64 {
+                facts.display_omitted += result.matched - result.items.len() as u64;
+                capped_files.push(rel.clone());
             }
-            live_items.append(&mut hits);
-            if count > 0 { live_counts.push((rel.clone(), count)); }
+            for item in &mut result.items { item.file = rel.clone(); }
+            if is_live { live_items.append(&mut result.items); }
+            else { walk_items.append(&mut result.items); }
         }
     }
-    let mut counts: Vec<(String, u64)> = per_file
-        .iter()
-        .map(|(rel, hits)| (rel.clone(), hits.len() as u64))
-        .collect();
-    counts.extend(live_counts);
-    let total_matched = counts.iter().map(|(_, c)| c).sum::<u64>();
-    let capped_files: Vec<String> = per_file
-        .iter()
-        .filter(|(_, hits)| hits.len() >= GREP_MAX_MATCHES_PER_FILE)
-        .map(|(rel, _)| rel.clone())
-        .collect();
-    let mut walk_items: Vec<GrepItem> = Vec::new();
-    for (rel, hits) in per_file.iter_mut() {
-        for item in hits.iter_mut() {
-            item.file = rel.clone();
-        }
-        walk_items.append(hits);
-    }
-    walk_items.sort_by(|a, b| path_sort_key(&a.file).cmp(&path_sort_key(&b.file)).then(a.line.cmp(&b.line)));
+    let total_matched = counts.iter().map(|(_, count)| count).sum::<u64>();
+    facts.matched = total_matched;
+    facts.files_matched = counts.len();
+    walk_items.sort_by(|a, b| path_sort_key(&a.file).cmp(&path_sort_key(&b.file)).then(a.line.cmp(&b.line)).then(a.col.cmp(&b.col)));
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     let live_hits = live_items.len();
-    FullScan { walk_items, live_items, live_hits, counts, total_matched, capped_files }
+    FullScan { walk_items, live_items, live_hits, counts, total_matched, capped_files, facts }
 }
 
 fn item_value(item: &GrepItem) -> Value {
     let mut out = json!({ "path": item.file, "line": item.line, "col": item.col, "text": item.text });
+    if let Some(end_line) = item.end_line {
+        out["endLine"] = json!(end_line);
+        out["endCol"] = json!(item.end_col.unwrap_or(item.col));
+        out["textClipped"] = json!(item.text_clipped);
+    }
     if let Some(context) = &item.context {
         let rows: Vec<Value> = context.iter().map(|c| json!({ "line": c.line, "text": c.text })).collect();
         out.as_object_mut().unwrap().insert("context".into(), Value::Array(rows));
@@ -632,11 +880,12 @@ fn item_value(item: &GrepItem) -> Value {
     out
 }
 
-fn capped_note(capped_files: &[String]) -> Option<String> {
+fn capped_note(capped_files: &[String], omitted: u64, multiline: bool) -> Option<String> {
     if capped_files.is_empty() { return None; }
     let head = capped_files.iter().take(3).map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(", ");
     let more = if capped_files.len() > 3 { format!(" and {} more file(s)", capped_files.len() - 3) } else { String::new() };
-    Some(format!("{head}{more} at the {GREP_MAX_MATCHES_PER_FILE}-per-file cap — rest not paged; narrow the pattern or read the file"))
+    let unit = if multiline { "non-overlapping match(es)" } else { "matching line(s)" };
+    Some(format!("{head}{more} at the {GREP_MAX_MATCHES_PER_FILE}-per-file cap (display only) — {omitted} further {unit} counted but not retained or paged; narrow the pattern or read the file"))
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +898,7 @@ fn search_content(
     root: &Path,
     files: &[(PathBuf, SystemTime)],
     matchers: &[(GlobMatcher, bool, bool)],
+    walk_issues: &ScanIssues,
     cursors: &mut CursorStore,
 ) -> Result<(Value, String), V2Error> {
     let raw_query = match (&req.query, &req.patterns) {
@@ -670,10 +920,13 @@ fn search_content(
     let regex_src = query.regex();
     let matcher = grep_regex::RegexMatcherBuilder::new()
         .case_insensitive(query.case_insensitive())
+        .multi_line(req.multiline)
         .build(&regex_src)
         .map_err(|e| V2Error::eparam(format!("regex failed to compile: {e}"), "check the pattern syntax; use mode=plain for literal text"))?;
 
-    let overlay = overlay_from(root, req.overlay.as_ref())?;
+    let mut overlay = overlay_from(root, req.overlay.as_ref())?;
+    let start = start_dir(root, &req.rel);
+    overlay.files.retain(|(_, file)| file.starts_with(&start));
     // Fuzzy-only coincidence guard (see FuzzyGuard): a subsequence match may
     // not span more than 4× the pattern inside its line, and very long lines
     // are skipped outright. plain/regex search long lines untouched.
@@ -681,13 +934,13 @@ fn search_content(
         ContentQuery::Single { pattern, mode } if mode == "fuzzy" => fuzzy_guard_for(pattern),
         _ => None,
     };
-    let scan = scan_tree(root, files, matchers, &overlay, &matcher, req.before, req.after, guard);
+    let scan = scan_tree(root, files, matchers, &overlay, &matcher, req.before, req.after, guard, req.output_mode == "content", req.multiline, walk_issues);
 
     if req.output_mode != "content" {
         return Ok(tally_page(req, &scan, upgraded_note));
     }
 
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = scan.facts.issues.note().into_iter().collect();
     if upgraded_note {
         notes.push("mode=fuzzy cannot carry context lines; answered with plain".to_string());
     }
@@ -698,17 +951,30 @@ fn search_content(
     items.extend(scan.walk_items.iter().cloned());
 
     if items.is_empty() {
-        if let Some(note) = absence::explain_absence(root, &query.display(), None) {
-            notes.push(note);
+        if scan.facts.issues.complete() {
+            if let Some(note) = absence::explain_absence(root, &query.display(), None) { notes.push(note); }
+            notes.push("no matches".to_string());
+        } else {
+            notes.push("no matches observed; unscanned content may contain matches".to_string());
         }
-        notes.push("no matches".to_string());
         let rendered = notes.iter().map(|n| format!("[{n}]")).collect::<Vec<_>>().join("\n");
-        let value = json!({ "items": [], "totalMatched": 0, "filesMatched": 0, "notes": notes });
+        let mut value = json!({ "items": [], "notes": notes });
+        scan.facts.apply(&mut value, true, false);
         return Ok((value, rendered));
     }
 
-    if let Some(note) = capped_note(&scan.capped_files) {
+    if let Some(note) = capped_note(&scan.capped_files, scan.facts.display_omitted, req.multiline) {
         notes.push(note);
+    }
+    if req.multiline {
+        notes.push("multiline counts non-overlapping matches; line/col and endLine/endCol delimit exact bytes (1-based lines, 0-based byte columns, exclusive end); text is a UTF-8 excerpt".into());
+    }
+    if scan.facts.display_clipped > 0 {
+        notes.push(format!("{} match/context excerpt(s) clipped for display; full matches remain counted, use their coordinates with forge_read", scan.facts.display_clipped));
+    }
+    if scan.facts.display_omitted > 0 || items.len() > req.limit as usize {
+        notes.push(format!("{}; counts cover all scanned {}, not just this page", scan.facts.total_note(),
+            if req.multiline { "non-overlapping matches" } else { "matching lines" }));
     }
     if scan.live_hits > 0 {
         notes.push(format!(
@@ -716,40 +982,38 @@ fn search_content(
             scan.live_hits,
         ));
     }
+    content_page(req, &items, notes, &scan.facts, cursor_key(req, &query.key()), cursors)
+}
+
+fn continuation_footer(cursor: &str) -> String {
+    format!("\n[nextCursor={cursor}]")
+}
+
+/// The footer reserves the longest u64 cursor id before any row is selected.
+fn content_page(req: &SearchRequest, items: &[GrepItem], notes: Vec<String>, facts: &ScanFacts, key: String, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
     let header: Vec<String> = notes.iter().map(|n| format!("[{n}]")).collect();
-    let render = |slice: &[GrepItem]| render_grep_items(slice, &header);
-    let text_fit = output_fit(&items, |slice| render(slice), PAGE_BYTES);
-    let mut page_notes = notes.clone();
-    let take = (req.limit as usize).min(items.len());
-    if text_fit == 0 {
-        page_notes.push(format!(
-            "one hit renders {} bytes, over the {PAGE_BYTES}-byte page budget — reduce before and after context",
-            text_bytes(&render(&items[..1])),
+    let reserve = continuation_footer("forge_c18446744073709551615");
+    let render = |slice: &[GrepItem]| {
+        let mut text = render_grep_items(slice, &header);
+        if slice.len() < items.len() { text.push_str(&reserve); }
+        text
+    };
+    let candidates = &items[..(req.limit as usize).min(items.len())];
+    let take = output_fit(candidates, render, PAGE_BYTES);
+    if take == 0 && !items.is_empty() {
+        return Err(V2Error::epage(
+            "one hit and its context exceed the search page budget",
+            "reduce before/after context or narrow the query",
         ));
-        let header: Vec<String> = page_notes.iter().map(|n| format!("[{n}]")).collect();
-        let rendered = render_grep_items(&items[..1], &header);
-        let value = json!({
-            "items": items[..1].iter().map(item_value).collect::<Vec<_>>(),
-            "totalMatched": 1,
-            "filesMatched": 1,
-            "notes": page_notes,
-        });
-        return Ok((value, rendered));
     }
-    let take = take.min(text_fit);
     let shown = &items[..take];
-    let rendered = render(shown);
-    let files_matched = shown.iter().map(|i| i.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
-    let mut value = json!({
-        "items": shown.iter().map(item_value).collect::<Vec<_>>(),
-        "totalMatched": shown.len(),
-        "filesMatched": files_matched,
-        "notes": page_notes,
-    });
-    let rest = &items[take..];
-    if !rest.is_empty() {
-        let payload = json!({ "items": rest.iter().map(item_value).collect::<Vec<_>>() });
-        let cursor = cursors.put(cursor_key(req, &query.key()), payload);
+    let mut rendered = render_grep_items(shown, &header);
+    let mut value = json!({ "items": shown.iter().map(item_value).collect::<Vec<_>>(), "notes": notes });
+    facts.apply(&mut value, take == items.len(), false);
+    if take < items.len() {
+        let payload = json!({ "items": items[take..].iter().map(item_value).collect::<Vec<_>>(), "notes": notes, "facts": facts });
+        let cursor = cursors.put(key, payload)?;
+        rendered.push_str(&continuation_footer(&cursor));
         value.as_object_mut().unwrap().insert("nextCursor".into(), json!(cursor));
     }
     Ok((value, rendered))
@@ -759,26 +1023,29 @@ fn search_content(
 /// The page still states its scope, so it renders as one block and never as
 /// "no matches": an empty list is a real answer here.
 fn tally_page(req: &SearchRequest, scan: &FullScan, upgraded_note: bool) -> (Value, String) {
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = scan.facts.issues.note().into_iter().collect();
+    if req.multiline { notes.push("multiline totals count non-overlapping matches, not matching lines".into()); }
     if upgraded_note {
         notes.push("mode=fuzzy cannot carry context lines; answered with plain".to_string());
     }
     let total_matched = scan.total_matched;
     let files_matched = scan.counts.len();
     if req.output_mode == "summary" {
-        notes.push(format!("{total_matched} match(es) in {files_matched} file(s)"));
+        notes.push(scan.facts.total_note());
         let rendered = notes.iter().map(|n| format!("[{n}]")).collect::<Vec<_>>().join("\n");
         // Tally modes carry no items key at all: the totals are the value.
-        let value = json!({ "totalMatched": total_matched, "filesMatched": files_matched, "outputMode": req.output_mode, "notes": notes });
+        let mut value = json!({ "outputMode": req.output_mode, "notes": notes });
+        scan.facts.apply(&mut value, true, false);
         return (value, rendered);
     }
     let body = match req.output_mode.as_str() {
         "files_with_matches" => scan.counts.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>().join("\n"),
         _ => scan.counts.iter().map(|(f, c)| format!("{c}  {f}")).collect::<Vec<_>>().join("\n"),
     };
-    let footer = format!("[{total_matched} match(es) in {files_matched} file(s)]");
+    let footer = format!("[{}]", scan.facts.total_note());
     let mut header: Vec<String> = notes.iter().map(|n| format!("[{n}]")).collect();
-    let budget = PAGE_BYTES.saturating_sub(text_bytes(&footer) + 2 + header.iter().map(|h| text_bytes(h) + 1).sum::<usize>());
+    // Reserve the bounded truncation note before choosing the displayed rows.
+    let budget = PAGE_BYTES.saturating_sub(text_bytes(&footer) + 162 + header.iter().map(|h| text_bytes(h) + 1).sum::<usize>());
     let (kept, cut) = cap_lines(&body, budget);
     let kept_files = if kept.is_empty() { 0 } else { kept.split('\n').count() };
     if cut {
@@ -787,7 +1054,7 @@ fn tally_page(req: &SearchRequest, scan: &FullScan, upgraded_note: bool) -> (Val
     }
     let mut lines = header.clone();
     if kept.is_empty() {
-        lines.push("no files matched".to_string());
+        lines.push(if scan.facts.issues.complete() { "no files matched" } else { "no matching files observed; scan incomplete" }.to_string());
     } else {
         lines.push(kept.clone());
     }
@@ -804,6 +1071,7 @@ fn tally_page(req: &SearchRequest, scan: &FullScan, upgraded_note: bool) -> (Val
         "outputMode": req.output_mode,
         "notes": notes,
     });
+    scan.facts.apply(&mut value, !cut, cut);
     if req.output_mode == "files_with_matches" {
         let files: Vec<&str> = kept.split('\n').filter(|l| !l.is_empty()).collect();
         value.as_object_mut().unwrap().insert("files".into(), json!(files));
@@ -829,16 +1097,19 @@ fn tally_page(req: &SearchRequest, scan: &FullScan, upgraded_note: bool) -> (Val
 pub fn search(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
     let req = parse_request(req)?;
     let root = req.root.clone();
-    let start = start_dir(&root, &req.rel);
-    let files = walk_entries(&start);
-    let matchers = glob_filters(&req.globs)?;
 
-    // Continuation: the stored page carries the remaining items and the exact
-    // query key; any change answers SEARCH_STALE.
+    // Continuations consume stored result pages before any filesystem walk.
     if let Some(id) = &req.cursor {
-        let query = continuation_query(&req)?;
-        let key = cursor_key(&req, &query.key());
+        let key = search_cursor_key(&req)?;
         let payload = cursors.take(id, &key)?;
+        let notes: Vec<String> = payload["notes"].as_array().map(|rows| rows.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+        let facts: ScanFacts = serde_json::from_value(payload["facts"].clone())
+            .map_err(|_| V2Error::ecursor("search cursor is missing scan facts", "restart the search"))?;
+        if req.what != "content" {
+            let items = payload["items"].as_array().cloned().unwrap_or_default();
+            let total = payload["totalMatched"].as_u64().unwrap_or(items.len() as u64) as usize;
+            return listing_page(&req, &items, total, notes, &facts, cursors);
+        }
         let items: Vec<GrepItem> = payload["items"]
             .as_array()
             .map(|rows| {
@@ -847,6 +1118,9 @@ pub fn search(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String),
                         file: row["path"].as_str().unwrap_or("").to_string(),
                         line: row["line"].as_u64().unwrap_or(0),
                         col: row["col"].as_u64().unwrap_or(0) as usize,
+                        end_line: row["endLine"].as_u64(),
+                        end_col: row["endCol"].as_u64().map(|value| value as usize),
+                        text_clipped: row["textClipped"].as_bool().unwrap_or(false),
                         text: row["text"].as_str().unwrap_or("").to_string(),
                         context: row["context"].as_array().map(|rows| {
                             rows.iter()
@@ -860,31 +1134,22 @@ pub fn search(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String),
                     .collect()
             })
             .unwrap_or_default();
-        let take = (req.limit as usize).min(items.len());
-        let text_fit = output_fit(&items, |slice| render_grep_items(slice, &[]), PAGE_BYTES);
-        let take = if text_fit == 0 { 1.min(items.len()) } else { take.min(text_fit) };
-        let shown = &items[..take];
-        let rest_len = items.len() - shown.len();
-        let rendered = render_grep_items(shown, &[]);
-        let mut value = json!({
-            "items": shown.iter().map(item_value).collect::<Vec<_>>(),
-            "totalMatched": shown.len(),
-            "notes": [],
-        });
-        if rest_len > 0 {
-            let rest_items: Vec<Value> = items[shown.len()..].iter().map(item_value).collect();
-            let payload = json!({ "items": rest_items });
-            let cursor = cursors.put(key, payload);
-            value.as_object_mut().unwrap().insert("nextCursor".into(), json!(cursor));
-        }
-        return Ok((value, rendered));
+        return content_page(&req, &items, notes, &facts, key, cursors);
     }
 
+    let start = start_dir(&root, &req.rel);
+    let files = walk_entries(&start);
+    let matchers = glob_filters(&req.globs)?;
     match req.what.as_str() {
-        "name" => search_name(&req, &root, &files),
-        "path" => search_path(&req, &root, &files),
-        _ => search_content(&req, &root, &files, &matchers, cursors),
+        "name" => search_name(&req, &root, &files.files, &files.issues, cursors),
+        "path" => search_path(&req, &root, &files.files, &files.issues, cursors),
+        _ => search_content(&req, &root, &files.files, &matchers, &files.issues, cursors),
     }
+}
+
+fn search_cursor_key(req: &SearchRequest) -> Result<String, V2Error> {
+    let query = if req.what == "content" { continuation_query(req)?.key() } else { req.query.clone().unwrap_or_default() };
+    Ok(cursor_key(req, &query))
 }
 
 /// The content-mode cursor key needs the resolved mode, which the request does
@@ -940,7 +1205,7 @@ fn weak_note_text(pattern: &str) -> String {
 }
 
 /// Fuzzy file-name search with weak-match annotation.
-fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]) -> Result<(Value, String), V2Error> {
+fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)], issues: &ScanIssues, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
     let pattern = req.query.clone().unwrap_or_default();
     let mut rows: Vec<(String, f64, &'static str)> = Vec::new();
     for (file, _) in files {
@@ -959,6 +1224,7 @@ fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
     // at the weak window — beyond a dozen rows the ranking IS the answer, and
     // a coincidence page is weak by construction.
     let mut fallback = false;
+    let mut display_omitted = 0;
     if rows.is_empty() {
         fallback = true;
         for (file, _) in files {
@@ -972,9 +1238,11 @@ fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| path_sort_key(&a.0).cmp(&path_sort_key(&b.0)))
         });
-        rows.truncate(WEAK_MAX_ITEMS.min(req.limit as usize));
+        display_omitted = rows.len().saturating_sub(WEAK_MAX_ITEMS) as u64;
+        rows.truncate(WEAK_MAX_ITEMS);
     }
-    let total_matched = rows.len();
+    let total_matched = rows.len() + display_omitted as usize;
+    let facts = ScanFacts { matched: total_matched as u64, files_matched: total_matched, issues: issues.clone(), display_omitted, ..ScanFacts::default() };
     let take = (req.limit as usize).min(rows.len());
     let kept = &rows[..take];
 
@@ -989,6 +1257,8 @@ fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
         }
         notes.push(note);
     };
+    if let Some(note) = issues.note() { push_note(&mut notes, &mut header, note); }
+    if display_omitted > 0 { push_note(&mut notes, &mut header, format!("{display_omitted} lower-ranked overlap candidates not retained or paged")); }
     if kept.is_empty() {
         if pattern.chars().any(|c| matches!(c, '*' | '?' | '[')) {
             push_note(&mut notes, &mut header, GLOB_LOOKING_PATTERN_NOTE.to_string());
@@ -997,8 +1267,9 @@ fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
         if let Some(note) = absence::explain_absence(root, &pattern, Some(&walk)) {
             push_note(&mut notes, &mut header, note);
         }
-        notes.push("no files matched".to_string());
-        let value = json!({ "items": [], "totalMatched": 0, "notes": notes });
+        notes.push(if issues.complete() { "no files matched" } else { "no matching files observed; scan incomplete" }.to_string());
+        let mut value = json!({ "items": [], "notes": notes });
+        facts.apply(&mut value, true, false);
         return Ok((value, header.join("\n")));
     }
     if fallback || weak_name_match(&pattern, &kept.iter().map(|(p, s, _)| (p.clone(), *s)).collect::<Vec<_>>()) {
@@ -1016,31 +1287,14 @@ fn search_name(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
     if pattern.chars().any(|c| matches!(c, '*' | '?' | '[')) {
         push_note(&mut notes, &mut header, GLOB_LOOKING_PATTERN_NOTE.to_string());
     }
-    if total_matched > kept.len() {
-        push_note(&mut notes, &mut header, format!("showing {} of {total_matched} name matches", kept.len()));
-    }
-    let items: Vec<FindItem> = kept
-        .iter()
-        .map(|(path, score, kind)| FindItem {
-            path: path.clone(),
-            score: *score,
-            frecency: 0.0,
-            git: String::new(),
-            match_kind: kind.to_string(),
-            modified: String::new(),
-        })
+    let value_items: Vec<Value> = rows.iter()
+        .map(|(path, score, kind)| json!({ "path": path, "score": score, "match": kind }))
         .collect();
-    let rendered = render_find_items(&items, &header);
-    let value_items: Vec<Value> = items
-        .iter()
-        .map(|item| json!({ "path": item.path, "score": item.score, "match": item.match_kind }))
-        .collect();
-    let value = json!({ "items": value_items, "totalMatched": total_matched, "notes": notes });
-    Ok((value, rendered))
+    listing_page(req, &value_items, total_matched, notes, &facts, cursors)
 }
 
 /// Glob path listing (globset semantics, `!` excludes, newest first).
-fn search_path(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]) -> Result<(Value, String), V2Error> {
+fn search_path(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)], issues: &ScanIssues, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
     let matchers = glob_filters(&req.globs)?;
     let mut rels: Vec<(String, SystemTime)> = Vec::new();
     for (file, modified) in files {
@@ -1051,9 +1305,10 @@ fn search_path(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
     // Old glob order: newest first, then host-equal path order.
     rels.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| path_sort_key(&a.0).cmp(&path_sort_key(&b.0))));
     let total_matched = rels.len();
-    let take = (req.limit as usize).min(rels.len());
-    let kept: Vec<String> = rels[..take].iter().map(|(rel, _)| rel.clone()).collect();
-    let mut header: Vec<String> = Vec::new();
+    let facts = ScanFacts { matched: total_matched as u64, files_matched: total_matched, issues: issues.clone(), ..ScanFacts::default() };
+    let notes: Vec<String> = issues.note().into_iter().collect();
+    let kept: Vec<String> = rels.iter().map(|(rel, _)| rel.clone()).collect();
+    let mut header: Vec<String> = notes.iter().map(|note| format!("[{note}]")).collect();
     if kept.is_empty() {
         let needle = req
             .globs
@@ -1067,13 +1322,51 @@ fn search_path(req: &SearchRequest, root: &Path, files: &[(PathBuf, SystemTime)]
                 header.push(note);
             }
         }
-        header.push("no files matched".to_string());
-        let value = json!({ "items": [], "totalMatched": 0, "notes": [] });
+        header.push(if issues.complete() { "no files matched" } else { "no matching files observed; scan incomplete" }.to_string());
+        let mut value = json!({ "items": [], "notes": notes });
+        facts.apply(&mut value, true, false);
         return Ok((value, header.join("\n")));
     }
-    let rendered = crate::render::render_path_items(&kept, &header);
     let items: Vec<Value> = kept.iter().map(|path| json!({ "path": path })).collect();
-    let value = json!({ "items": items, "totalMatched": total_matched, "notes": [] });
+    listing_page(req, &items, total_matched, notes, &facts, cursors)
+}
+
+/// Name/path lists use the same rendered budget and cursor store as content.
+fn listing_page(req: &SearchRequest, items: &[Value], total: usize, notes: Vec<String>, facts: &ScanFacts, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
+    let header: Vec<String> = notes.iter().map(|n| if n.starts_with('[') { n.clone() } else { format!("[{n}]") }).collect();
+    let render = |slice: &[Value]| {
+        if req.what == "name" {
+            let rows: Vec<FindItem> = slice.iter().map(|item| FindItem {
+                path: item["path"].as_str().unwrap_or("").to_string(),
+                score: item["score"].as_f64().unwrap_or(0.0),
+                match_kind: item["match"].as_str().unwrap_or("").to_string(),
+                frecency: 0.0, git: String::new(), modified: String::new(),
+            }).collect();
+            render_find_items(&rows, &header)
+        } else {
+            let rows: Vec<String> = slice.iter().map(|item| item["path"].as_str().unwrap_or("").to_string()).collect();
+            crate::render::render_path_items(&rows, &header)
+        }
+    };
+    let reserve = continuation_footer("forge_c18446744073709551615");
+    let candidates = &items[..(req.limit as usize).min(items.len())];
+    let take = output_fit(candidates, |slice| {
+        let mut text = render(slice);
+        if slice.len() < items.len() { text.push_str(&reserve); }
+        text
+    }, PAGE_BYTES);
+    if take == 0 && !items.is_empty() {
+        return Err(V2Error::epage("one path and its notes exceed the search page budget", "narrow the path or name pattern"));
+    }
+    let mut rendered = render(&items[..take]);
+    let mut value = json!({ "items": items[..take], "totalMatched": total, "notes": notes });
+    facts.apply(&mut value, take == items.len(), false);
+    if take < items.len() {
+        let payload = json!({ "items": items[take..], "totalMatched": total, "notes": notes, "facts": facts });
+        let cursor = cursors.put(search_cursor_key(req)?, payload)?;
+        rendered.push_str(&continuation_footer(&cursor));
+        value.as_object_mut().unwrap().insert("nextCursor".into(), json!(cursor));
+    }
     Ok((value, rendered))
 }
 
@@ -1284,6 +1577,233 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_counts_exceed_display_cap_and_survive_content_pages() {
+        let root = temp_root("full-count");
+        std::fs::write(root.join("hits.txt"), "needle\n".repeat(2001)).unwrap();
+        std::fs::write(root.join("outside.txt"), "needle\n").unwrap();
+        let mut cursors = CursorStore::default();
+        for mode in ["summary", "count"] {
+            let (value, rendered) = search(&req(&root, json!({
+                "what": "content", "rel": "hits.txt", "pattern": "needle", "mode": "plain", "outputMode": mode,
+            })), &mut cursors).unwrap();
+            assert_eq!(value["totalMatched"], 2001);
+            assert_eq!(value["matchedObserved"], 2001);
+            assert_eq!(value["matchedTotal"], 2001);
+            assert_eq!(value["scanComplete"], true);
+            assert_eq!(value["skipReasons"], json!({}));
+            assert_eq!(value["pageComplete"], true);
+            assert_eq!(value["displayTruncated"], false);
+            if mode == "count" { assert_eq!(value["counts"][0]["count"], 2001); }
+            assert!(rendered.contains("2001"), "{rendered}");
+        }
+        let (value, _) = search(&req(&root, json!({
+            "what": "content", "rel": "hits.txt", "pattern": "^", "mode": "regex", "outputMode": "summary",
+        })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 2001, "a final newline is not an extra matching line");
+        let mut request = req(&root, json!({
+            "what": "content", "rel": "hits.txt", "pattern": "needle", "mode": "plain", "limit": 500,
+        }));
+        let mut shown = 0;
+        loop {
+            let (value, rendered) = search(&request, &mut cursors).unwrap();
+            assert_eq!(value["matchedTotal"], 2001);
+            assert_eq!(value["totalMatched"], 2001);
+            assert_eq!(value["scanComplete"], true);
+            assert_eq!(value["displayTruncated"], true);
+            assert!(rendered.contains("1 further matching line(s) counted but not retained or paged"));
+            assert!(rendered.len() <= PAGE_BYTES);
+            shown += value["items"].as_array().unwrap().len();
+            if let Some(cursor) = value.get("nextCursor") {
+                assert_eq!(value["pageComplete"], false);
+                request["cursor"] = cursor.clone();
+            } else {
+                assert_eq!(value["pageComplete"], true);
+                break;
+            }
+        }
+        assert_eq!(shown, 2000);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scan_gaps_are_lower_bounds_in_all_modes_and_on_continuations() {
+        let root = temp_root("scan-gaps");
+        std::fs::write(root.join("ok.txt"), "needle\nneedle\n").unwrap();
+        std::fs::write(root.join("no-hit.txt"), "unrelated\n").unwrap();
+        std::fs::write(root.join("nul.bin"), b"needle\0").unwrap();
+        std::fs::write(root.join("invalid.txt"), b"needle\xff").unwrap();
+        std::fs::File::create(root.join("oversized.txt")).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        let mut cursors = CursorStore::default();
+        for mode in ["summary", "count", "files_with_matches", "content"] {
+            let mut request = req(&root, json!({
+                "what": "content", "pattern": "needle", "mode": "plain", "outputMode": mode, "limit": 1,
+            }));
+            loop {
+                let (value, rendered) = search(&request, &mut cursors).unwrap();
+                assert_eq!(value["scanComplete"], false);
+                assert_eq!(value["matchedObserved"], 2);
+                assert_eq!(value["totalMatched"], 2);
+                assert!(value.get("matchedTotal").is_none());
+                assert_eq!(value["skipReasons"], json!({ "binaryNul": 1, "invalidUtf8": 1, "oversized": 1 }));
+                assert!(rendered.contains("scan incomplete"), "{rendered}");
+                assert!(rendered.contains("lower bounds"), "{rendered}");
+                if let Some(cursor) = value.get("nextCursor") { request["cursor"] = cursor.clone(); }
+                else { break; }
+            }
+        }
+        // A file disappearing after enumeration is a read gap, not zero matches.
+        let missing = root.join("missing.txt");
+        let matcher = grep_regex::RegexMatcher::new("needle").unwrap();
+        let overlay = overlay_from(&root, None).unwrap();
+        let scan = scan_tree(&root, &[(missing.clone(), SystemTime::UNIX_EPOCH)], &[], &overlay, &matcher, 0, 0, None, false, false, &ScanIssues::default());
+        let request = parse_request(&req(&root, json!({ "what": "content", "pattern": "needle", "outputMode": "summary" }))).unwrap();
+        let (value, rendered) = tally_page(&request, &scan, false);
+        assert_eq!(value["skipReasons"]["readError"], 1);
+        assert_eq!(value["scanComplete"], false);
+        assert!(value.get("matchedTotal").is_none());
+        assert!(rendered.contains("at least 0"));
+        // An unreadable/nonexistent walk root must not silently search its parent.
+        let (value, rendered) = search(&req(&root, json!({
+            "what": "content", "rel": "missing.txt", "pattern": "needle", "mode": "plain", "outputMode": "summary",
+        })), &mut cursors).unwrap();
+        assert_eq!(value["skipReasons"]["walkError"], 1);
+        assert_eq!(value["matchedObserved"], 0);
+        assert!(value.get("matchedTotal").is_none());
+        assert!(rendered.contains("scan incomplete"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiline_match_coordinates_and_context_preserve_source_bytes() {
+        let root = temp_root("multiline-context");
+        std::fs::write(root.join("f.txt"), "before\r\n甲 alpha\r\nbeta tail\r\nafter\r\n").unwrap();
+        let mut cursors = CursorStore::default();
+        let (value, rendered) = search(&req(&root, json!({
+            "what": "content", "pattern": "alpha\\r?\\nbeta", "mode": "regex", "multiline": true,
+            "before": 1, "after": 1,
+        })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 1);
+        let item = &value["items"][0];
+        assert_eq!(item["line"], 2); assert_eq!(item["endLine"], 3);
+        assert_eq!(item["col"], 4); assert_eq!(item["endCol"], 4);
+        assert_eq!(item["text"], "alpha\r\nbeta");
+        assert_eq!(item["textClipped"], false);
+        assert_eq!(item["context"], json!([{ "line": 1, "text": "before" }, { "line": 4, "text": "after" }]));
+        assert!(rendered.contains("f.txt:2:4-3:4"));
+        assert_eq!(value["displayTruncated"], false);
+        // A literal ending at a newline keeps the exclusive endpoint but its
+        // following context begins on the next physical line, not one later.
+        let (value, _) = search(&req(&root, json!({
+            "what": "content", "pattern": "alpha\r\n", "mode": "plain", "multiline": true, "after": 1,
+        })), &mut cursors).unwrap();
+        assert_eq!(value["items"][0]["endLine"], 3);
+        assert_eq!(value["items"][0]["endCol"], 0);
+        assert_eq!(value["items"][0]["context"][0]["line"], 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiline_counts_matches_while_default_counts_matching_lines() {
+        let root = temp_root("multiline-counts");
+        std::fs::write(root.join("f.txt"), "aa aa\nbb\naa\nbb\n").unwrap();
+        let mut cursors = CursorStore::default();
+        for output in ["content", "count", "summary"] {
+            let (value, _) = search(&req(&root, json!({
+                "what": "content", "pattern": "aa", "mode": "plain", "multiline": true, "outputMode": output,
+            })), &mut cursors).unwrap();
+            assert_eq!(value["matchedTotal"], 3);
+            if output == "count" { assert_eq!(value["counts"][0]["count"], 3); }
+            if output == "content" {
+                assert_eq!(value["items"][0]["col"], 0);
+                assert_eq!(value["items"][1]["col"], 3);
+                assert_eq!(value["items"][2]["line"], 3);
+            }
+        }
+        let (value, _) = search(&req(&root, json!({ "what": "content", "pattern": "aa", "mode": "plain", "outputMode": "summary" })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 2);
+        let (value, _) = search(&req(&root, json!({ "what": "content", "pattern": "aa\\nbb", "mode": "regex" })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 0);
+        let (value, _) = search(&req(&root, json!({ "what": "content", "pattern": "aa\\nbb", "mode": "regex", "multiline": true })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 2);
+        // Overlapping candidates are not multiple matches; empty matches use
+        // the matcher iterator's progress rule rather than a custom loop.
+        let (value, _) = search(&req(&root, json!({ "what": "content", "pattern": "a{1,2}", "mode": "regex", "multiline": true, "outputMode": "summary" })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 3);
+        let (value, _) = search(&req(&root, json!({ "what": "content", "pattern": "\\A|\\z", "mode": "regex", "multiline": true, "outputMode": "summary" })), &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiline_totals_survive_display_caps_and_cursor_pages() {
+        let root = temp_root("multiline-pages");
+        std::fs::write(root.join("f.txt"), "start\nend\n".repeat(2001)).unwrap();
+        let mut cursors = CursorStore::default();
+        for output in ["summary", "count"] {
+            let (value, rendered) = search(&req(&root, json!({
+                "what": "content", "pattern": "start\\nend", "mode": "regex", "multiline": true, "outputMode": output,
+            })), &mut cursors).unwrap();
+            assert_eq!(value["matchedTotal"], 2001);
+            assert_eq!(value["displayTruncated"], false);
+            assert!(rendered.contains("non-overlapping matches"));
+        }
+        let mut request = req(&root, json!({
+            "what": "content", "pattern": "start\\nend", "mode": "regex", "multiline": true, "limit": 500,
+        }));
+        let mut shown = 0u64;
+        loop {
+            let (value, rendered) = search(&request, &mut cursors).unwrap();
+            assert_eq!(value["matchedTotal"], 2001);
+            assert_eq!(value["scanComplete"], true);
+            assert_eq!(value["displayTruncated"], true);
+            assert!(rendered.contains("1 further non-overlapping match(es)"));
+            assert!(rendered.len() <= PAGE_BYTES);
+            for item in value["items"].as_array().unwrap() {
+                assert_eq!(item["line"], shown * 2 + 1);
+                assert_eq!(item["endLine"], shown * 2 + 2);
+                assert_eq!(item["endCol"], 3);
+                shown += 1;
+            }
+            if let Some(cursor) = value.get("nextCursor") {
+                assert_eq!(value["pageComplete"], false);
+                let mut changed = request.clone(); changed["multiline"] = json!(false); changed["cursor"] = cursor.clone();
+                assert_eq!(search(&changed, &mut cursors).unwrap_err().code, "ECURSOR");
+                request["cursor"] = cursor.clone();
+            } else { assert_eq!(value["pageComplete"], true); break; }
+        }
+        assert_eq!(shown, 2000);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multiline_oversized_excerpt_and_invalid_modes_are_explicit() {
+        let root = temp_root("multiline-clip");
+        std::fs::write(root.join("f.txt"), format!("BEGIN\n{}\nEND", "中".repeat(20000))).unwrap();
+        let mut cursors = CursorStore::default();
+        let request = req(&root, json!({ "what": "content", "pattern": "(?s)BEGIN.*END", "mode": "regex", "multiline": true }));
+        let (value, rendered) = search(&request, &mut cursors).unwrap();
+        assert_eq!(value["matchedTotal"], 1);
+        assert_eq!(value["scanComplete"], true);
+        assert_eq!(value["pageComplete"], true);
+        assert_eq!(value["displayTruncated"], true);
+        assert_eq!(value["items"][0]["textClipped"], true);
+        assert_eq!(value["items"][0]["endLine"], 3);
+        assert_eq!(value["items"][0]["endCol"], 3);
+        assert!(rendered.contains("excerpt(s) clipped"));
+        assert!(rendered.len() < PAGE_BYTES);
+        for body in [
+            json!({ "what": "content", "pattern": "start", "multiline": true }),
+            json!({ "what": "content", "pattern": "start", "mode": "fuzzy", "multiline": true }),
+            json!({ "what": "content", "patterns": ["start", "end"], "multiline": true }),
+            json!({ "what": "path", "pattern": "*", "multiline": true }),
+            json!({ "what": "content", "pattern": "start", "mode": "regex", "multiline": "true" }),
+        ] {
+            assert_eq!(search(&req(&root, body), &mut cursors).unwrap_err().code, "EPARAM");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn content_search_output_modes() {
         let root = temp_root("modes");
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -1388,6 +1908,70 @@ mod tests {
         assert!(out.1.contains("per-file cap"), "{}", out.1);
         assert!(out.0["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("per-file cap")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn name_and_path_pages_fit_the_budget_and_preserve_all_rows() {
+        let root = temp_root("listing-pages");
+        for i in 0..200 {
+            let name = format!("entry-{i:03}-{}.ts", "x".repeat(180));
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        for (what, pattern) in [("name", "entry"), ("path", "*.ts")] {
+            let mut cursors = CursorStore::default();
+            let mut request = req(&root, json!({ "what": what, "pattern": pattern, "limit": 500 }));
+            let mut seen = std::collections::BTreeSet::new();
+            let mut pages = 0;
+            loop {
+                let (value, rendered) = search(&request, &mut cursors).unwrap();
+                assert!(rendered.len() <= PAGE_BYTES, "{what}: {}", rendered.len());
+                assert_eq!(value["totalMatched"], json!(200));
+                let rows = value["items"].as_array().unwrap();
+                assert!(!rows.is_empty());
+                for item in rows { assert!(seen.insert(item["path"].as_str().unwrap().to_string())); }
+                pages += 1;
+                assert!(pages < 10);
+                let Some(cursor) = value["nextCursor"].as_str() else { break };
+                assert!(rendered.contains(cursor));
+                // Query binding still applies to the new listing cursor type.
+                let changed = req(&root, json!({ "what": what, "pattern": "changed", "limit": 500, "cursor": cursor }));
+                assert_eq!(search(&changed, &mut cursors).unwrap_err().code, "ECURSOR");
+                request["cursor"] = json!(cursor);
+            }
+            assert!(pages > 1);
+            assert_eq!(seen.len(), 200);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_search_refuses_unbufferable_remainder_before_issuing_a_cursor() {
+        let root = temp_root("oversized-cursor");
+        let line = format!("needle {}\n", "x".repeat(480));
+        let body = line.repeat(1000);
+        for i in 0..18 { std::fs::write(root.join(format!("f{i}.txt")), &body).unwrap(); }
+        let mut cursors = CursorStore::default();
+        let request = req(&root, json!({ "what": "content", "pattern": "needle", "mode": "plain", "limit": 1 }));
+        let err = search(&request, &mut cursors).unwrap_err();
+        assert_eq!(err.code, "EPAGE");
+        assert!(err.message.contains("no cursor issued"));
+        assert!(err.recover.contains("narrow"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_search_refuses_a_single_context_group_over_the_page_budget() {
+        let root = temp_root("wide-context");
+        let context = "中".repeat(500);
+        let mut lines = vec![context; 41];
+        lines[20] = "needle".into();
+        std::fs::write(root.join("f.txt"), lines.join("\n")).unwrap();
+        let mut cursors = CursorStore::default();
+        let request = req(&root, json!({ "what": "content", "pattern": "needle", "mode": "plain", "before": 20, "after": 20 }));
+        let err = search(&request, &mut cursors).unwrap_err();
+        assert_eq!(err.code, "EPAGE");
+        assert!(err.recover.contains("context"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

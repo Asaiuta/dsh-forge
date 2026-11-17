@@ -16,6 +16,8 @@
 
 use crate::budget::V2Error;
 use crate::guard::sha256_hex;
+use crate::metadata::{self, PreservedAttributes};
+use sha2::{Digest, Sha256};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -118,25 +120,53 @@ pub fn ensure_workspace_meta(store: &StorePaths) -> Result<(), V2Error> {
 
 /// Replace one file via a flushed sibling; the original survives failed writes.
 pub fn atomic_write(file: &Path, bytes: &[u8]) -> Result<(), V2Error> {
+    let preserved = match std::fs::metadata(file) {
+        Ok(_) => Some(PreservedAttributes::capture(file)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    atomic_write_preserved(file, bytes, preserved.as_ref())
+}
+
+fn retryable_replace(error: &std::io::Error) -> bool {
+    cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+fn atomic_write_preserved(file: &Path, bytes: &[u8], preserved: Option<&PreservedAttributes>) -> Result<(), V2Error> {
+    metadata::ensure_writable(file)?;
+    let absent = match std::fs::symlink_metadata(file) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| V2Error::eio(format!("create parent of {}: {e}", file.display()), "check the directory is writable"))?;
     }
     let temp = file.with_extension(format!("forge-{}-{}.tmp", std::process::id(), ticket_counter()));
-    {
-        let mut f = std::fs::File::create(&temp)
+    let staged = (|| -> Result<(), V2Error> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)
             .map_err(|e| V2Error::eio(format!("create {}: {e}", temp.display()), "check the directory is writable"))?;
         f.write_all(bytes).map_err(|e| V2Error::eio(format!("write {}: {e}", temp.display()), "check disk space and permissions"))?;
-        f.sync_all().ok();
+        if let Some(attributes) = preserved { attributes.apply_to(&temp)?; }
+        f.sync_all().map_err(Into::into)
+    })();
+    if let Err(error) = staged {
+        let _ = metadata::remove_owned(&temp);
+        return Err(error);
+    }
+    if absent {
+        let result = metadata::publish_no_replace(&temp, file);
+        if result.is_err() { let _ = metadata::remove_owned(&temp); }
+        return result;
     }
     // Windows may briefly deny replacement while another handle is closing;
-    // retry only these transient codes, with a short bounded total delay.
+    // retry only that transient code, with a short bounded total delay.
     for attempt in 0..4u32 {
         match std::fs::rename(&temp, file) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let transient = cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(1314));
-                if !transient || attempt == 3 {
-                    let _ = std::fs::remove_file(&temp);
+                if !retryable_replace(&e) || attempt == 3 {
+                    let _ = metadata::remove_owned(&temp);
                     return Err(V2Error::eio(format!("replace {}: {e}", file.display()), "close any program holding the file, then retry"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
@@ -144,6 +174,258 @@ pub fn atomic_write(file: &Path, bytes: &[u8]) -> Result<(), V2Error> {
         }
     }
     unreachable!("retry loop returns on its last attempt");
+}
+
+// ---------------------------------------------------------------------------
+// Recoverable file transactions
+// ---------------------------------------------------------------------------
+
+/// One target's exact before/after bytes; None denotes an absent file.
+pub struct FileChange {
+    pub path: PathBuf,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
+}
+
+/// Reject aliases before any target is changed. Existing targets are canonicalized;
+/// missing targets use their normalized absolute path (and canonical parent).
+pub fn reject_duplicate_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), V2Error> {
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let absolute = std::path::absolute(path)?;
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::CurDir => {},
+                std::path::Component::ParentDir => { normalized.pop(); },
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        let canonical = std::fs::canonicalize(&normalized).unwrap_or_else(|_| {
+            normalized.parent().and_then(|parent| std::fs::canonicalize(parent).ok())
+                .and_then(|parent| normalized.file_name().map(|name| parent.join(name)))
+                .unwrap_or(normalized)
+        });
+        let key = if cfg!(windows) { canonical.to_string_lossy().to_lowercase() } else { canonical.to_string_lossy().into_owned() };
+        if !seen.insert(key) {
+            return Err(V2Error::eparam(format!("duplicate transaction target: {}", path.display()), "combine changes for the same file into one steps entry"));
+        }
+    }
+    Ok(())
+}
+
+pub fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, V2Error> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(V2Error::eio(format!("read {}: {error}", path.display()), "inspect the target before retrying")),
+    }
+}
+
+fn check_file_state(path: &Path, expected: &Option<Vec<u8>>) -> Result<(), V2Error> {
+    if read_optional_file(path)? != *expected {
+        return Err(V2Error::erev(format!("file changed while planning: {}", path.display()), "re-read the file and redo the operation"));
+    }
+    Ok(())
+}
+
+fn set_file_state(path: &Path, bytes: &Option<Vec<u8>>) -> Result<(), V2Error> {
+    match bytes {
+        Some(bytes) => atomic_write(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(V2Error::eio(format!("remove {}: {error}", path.display()), "inspect the file before retrying")),
+        },
+    }
+}
+
+enum AppliedChange {
+    File(usize),
+    Rename { source: usize, destination: usize },
+}
+
+pub struct FileTransaction<'a> {
+    changes: &'a [FileChange],
+    applied: Vec<AppliedChange>,
+}
+
+impl FileTransaction<'_> {
+    /// Recheck at each mutation fence; earlier targets are restored on failure.
+    pub fn apply(&mut self, index: usize) -> Result<(), V2Error> {
+        let change = &self.changes[index];
+        check_file_state(&change.path, &change.before)?;
+        metadata::ensure_writable(&change.path)?;
+        set_file_state(&change.path, &change.after)?;
+        self.applied.push(AppliedChange::File(index));
+        Ok(())
+    }
+
+    /// Preserve the existing rename semantics for fileops move.
+    pub fn rename(&mut self, source: usize, destination: usize) -> Result<(), V2Error> {
+        let src = &self.changes[source];
+        let dst = &self.changes[destination];
+        check_file_state(&src.path, &src.before)?;
+        check_file_state(&dst.path, &dst.before)?;
+        metadata::ensure_writable(&src.path)?;
+        std::fs::rename(&src.path, &dst.path).map_err(|error| V2Error::eio(
+            format!("move {} -> {}: {error}", src.path.display(), dst.path.display()),
+            "check both paths and volumes before retrying",
+        ))?;
+        self.applied.push(AppliedChange::Rename { source, destination });
+        Ok(())
+    }
+}
+
+/// Restore only targets this operation changed, never a later external write.
+/// This handles returned I/O errors; it is not a crash-recovery journal.
+pub fn with_file_transaction<T>(changes: &[FileChange], operation: impl FnOnce(&mut FileTransaction<'_>) -> Result<T, V2Error>) -> Result<T, V2Error> {
+    reject_duplicate_paths(changes.iter().map(|change| change.path.as_path()))?;
+    for change in changes { check_file_state(&change.path, &change.before)?; }
+    let preserved: Vec<Option<PreservedAttributes>> = changes.iter().map(|change| {
+        if change.before.is_some() { PreservedAttributes::capture(&change.path).map(Some) } else { Ok(None) }
+    }).collect::<Result<_, _>>()?;
+    let mut transaction = FileTransaction { changes, applied: Vec::new() };
+    match operation(&mut transaction) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let changed = transaction.applied.len();
+            let mut failures = Vec::new();
+            for applied in transaction.applied.into_iter().rev() {
+                let restored = match applied {
+                    AppliedChange::File(index) => {
+                        let change = &changes[index];
+                        check_file_state(&change.path, &change.after).and_then(|_| match &change.before {
+                            Some(bytes) => atomic_write_preserved(&change.path, bytes, preserved[index].as_ref()),
+                            None => set_file_state(&change.path, &change.before),
+                        })
+                    },
+                    AppliedChange::Rename { source, destination } => {
+                        let src = &changes[source];
+                        let dst = &changes[destination];
+                        check_file_state(&src.path, &src.after)
+                            .and_then(|_| check_file_state(&dst.path, &dst.after))
+                            .and_then(|_| std::fs::rename(&dst.path, &src.path).map_err(|error| V2Error::eio(
+                                format!("restore move {} -> {}: {error}", dst.path.display(), src.path.display()), "inspect both targets",
+                            )))
+                    },
+                };
+                if let Err(restore_error) = restored { failures.push(restore_error.to_string()); }
+            }
+            if !failures.is_empty() {
+                return Err(V2Error::eio(format!("{error}; restoration incomplete: {}", failures.join("; ")), "inspect the listed targets and ledger before retrying; partial changes may remain"));
+            }
+            let effect = if changed == 0 { "no target changes committed".to_string() } else { format!("restored {changed} changed target(s)") };
+            Err(V2Error::new(error.code, format!("{}; {effect}", error.message), error.recover))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming copy publication
+// ---------------------------------------------------------------------------
+
+struct OwnedStage(PathBuf);
+impl Drop for OwnedStage {
+    fn drop(&mut self) { let _ = metadata::remove_owned(&self.0); }
+}
+
+fn same_stamp(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    let same = a.len() == b.len() && a.modified().ok() == b.modified().ok() && a.created().ok() == b.created().ok();
+    #[cfg(unix)]
+    { use std::os::unix::fs::MetadataExt; same && a.dev() == b.dev() && a.ino() == b.ino() }
+    #[cfg(not(unix))]
+    { same }
+}
+
+/// Hash original bytes with a fixed buffer and reject an ordinary concurrent write.
+pub fn file_digest(path: &Path) -> Result<(String, u64, std::fs::Metadata), V2Error> {
+    let mut input = std::fs::File::open(path)?;
+    let before = input.metadata()?;
+    if !before.is_file() { return Err(V2Error::eparam("expected a regular file", "choose one file, not a directory")); }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        hasher.update(&buffer[..count]); bytes += count as u64;
+    }
+    if bytes != before.len() || !same_stamp(&before, &input.metadata()?) || !same_stamp(&before, &std::fs::metadata(path)?) {
+        return Err(V2Error::erev(format!("file changed while hashing {}", path.display()), "retry against a stable file"));
+    }
+    Ok((format!("{:x}", hasher.finalize()), bytes, before))
+}
+
+/// Stream a source into a private sibling, publish no-clobber, then append the
+/// caller's ledger record. Failed bookkeeping removes only our unchanged copy.
+pub fn copy_file_recorded<T>(source: &Path, destination: &Path, expected: &str,
+    commit: impl FnOnce(&Path, &str, u64) -> Result<T, V2Error>) -> Result<T, V2Error> {
+    let preserved = PreservedAttributes::capture(source)?;
+    let mut input = std::fs::File::open(source)?;
+    let before = input.metadata()?;
+    if !before.is_file() { return Err(V2Error::eparam("copy needs a regular file", "directories are not copied recursively")); }
+    let stage = OwnedStage(destination.with_extension(format!("forge-copy-{}.tmp", ticket_counter())));
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&stage.0)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        output.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]); bytes += count as u64;
+    }
+    let revision = format!("{:x}", hasher.finalize());
+    if revision != expected.to_lowercase() || bytes != before.len() || !same_stamp(&before, &input.metadata()?) {
+        return Err(V2Error::erev("copy source changed or its revision does not match", "stat the source and retry with its current revision"));
+    }
+    preserved.apply_to(&stage.0)?;
+    output.sync_all()?;
+    drop(output);
+    let (current, _, _) = file_digest(source)?;
+    if current != revision {
+        return Err(V2Error::erev("copy source changed before publication", "stat the source and retry with its current revision"));
+    }
+    metadata::publish_no_replace(&stage.0, destination)?;
+    match commit(destination, &revision, bytes) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let rollback = file_digest(destination).and_then(|(current, _, _)| {
+                if current != revision { return Err(V2Error::erev("new copy was changed by another writer", "inspect destination before retrying")); }
+                metadata::remove_owned(destination).map_err(Into::into)
+            });
+            match rollback {
+                Ok(()) => Err(V2Error::new(error.code, format!("{}; restored newly copied destination to absent", error.message), error.recover)),
+                Err(restore) => Err(V2Error::eio(format!("{error}; restoration incomplete: {restore}"), "inspect destination and ledger; copied bytes may remain")),
+            }
+        }
+    }
+}
+
+/// Copy snapshots use streaming gzip so large binary artifacts never become a
+/// Vec proportional to the file size just to enter the ledger.
+pub fn put_file_blob(store: &StorePaths, source: &Path, expected: &str) -> Result<(), V2Error> {
+    std::fs::create_dir_all(&store.blobs_dir)?;
+    let target = store.blobs_dir.join(format!("{expected}.gz"));
+    if target.is_file() { return Ok(()); }
+    let stage = OwnedStage(target.with_extension(format!("forge-{}.tmp", ticket_counter())));
+    let output = std::fs::OpenOptions::new().write(true).create_new(true).open(&stage.0)?;
+    let mut encoder = GzEncoder::new(output, Compression::new(6));
+    let mut input = std::fs::File::open(source)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 { break; }
+        encoder.write_all(&buffer[..count])?; hasher.update(&buffer[..count]);
+    }
+    if format!("{:x}", hasher.finalize()) != expected {
+        return Err(V2Error::erev("copied file changed before snapshot", "inspect destination before retrying"));
+    }
+    encoder.finish()?.sync_all()?;
+    std::fs::rename(&stage.0, &target)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -277,8 +559,13 @@ pub fn append_batch(
         .append(true)
         .open(&store.ledger_file)
         .map_err(|e| V2Error::eio(format!("open ledger: {e}"), "check DSH_FORGE_DATA_DIR points at a writable directory"))?;
-    file.write_all(line.as_bytes()).and_then(|_| file.write_all(b"\n")).and_then(|_| file.sync_all())
-        .map_err(|e| V2Error::eio(format!("append ledger: {e}"), "retry; the file changes were committed but are not yet recorded"))?;
+    let original_len = file.metadata().map_err(|e| V2Error::eio(format!("stat ledger: {e}"), "check the ledger before retrying"))?.len();
+    if let Err(error) = file.write_all(line.as_bytes()).and_then(|_| file.write_all(b"\n")).and_then(|_| file.sync_all()) {
+        if let Err(restore_error) = file.set_len(original_len).and_then(|_| file.sync_all()) {
+            return Err(V2Error::eio(format!("append ledger failed ({error}); ledger restoration failed ({restore_error})"), "inspect the ledger tail before retrying; its state is uncertain"));
+        }
+        return Err(V2Error::eio(format!("append ledger: {error}; original ledger length restored"), "check disk space and permissions before retrying"));
+    }
     Ok(batch)
 }
 
@@ -425,6 +712,15 @@ pub fn load_ticket(id: &str) -> Result<Value, V2Error> {
 }
 
 pub fn load_ticket_in(dir: &Path, id: &str) -> Result<Value, V2Error> {
+    read_ticket_in(dir, id, true)
+}
+
+/// Preview validates expiry without deleting persisted ticket evidence.
+pub fn load_ticket_readonly(id: &str) -> Result<Value, V2Error> {
+    read_ticket_in(&tickets_dir(), id, false)
+}
+
+fn read_ticket_in(dir: &Path, id: &str, prune_expired: bool) -> Result<Value, V2Error> {
     if !id.starts_with("forge_t") || id.len() > 64 || !id[7..].chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(V2Error::eparam(format!("malformed ticket id \"{id}\""), "copy the id from the ticket reply exactly"));
     }
@@ -434,7 +730,7 @@ pub fn load_ticket_in(dir: &Path, id: &str) -> Result<Value, V2Error> {
     let ticket: Value = serde_json::from_str(&raw)
         .map_err(|e| V2Error::eambig(format!("ticket {id} is corrupted ({e}) — re-send the edit"), "re-send the original edit call"))?;
     if ticket["expiresAt"].as_u64().map(|exp| now_ms() > exp).unwrap_or(true) {
-        let _ = std::fs::remove_file(&file);
+        if prune_expired { let _ = std::fs::remove_file(&file); }
         return Err(V2Error::eambig(format!("ticket {id} expired — re-send the edit"), "re-send the original edit call"));
     }
     Ok(ticket)
@@ -464,6 +760,109 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let store = store_for_in(&base, &root.to_string_lossy());
         (store, root)
+    }
+
+    #[test]
+    fn later_cas_failure_restores_prior_changes_without_clobbering_external_bytes() {
+        let (_, root) = temp_store("transaction-cas");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let changes = [
+            FileChange { path: a.clone(), before: Some(b"a".to_vec()), after: Some(b"A".to_vec()) },
+            FileChange { path: b.clone(), before: Some(b"b".to_vec()), after: Some(b"B".to_vec()) },
+        ];
+        let error = with_file_transaction(&changes, |transaction| {
+            transaction.apply(0)?;
+            std::fs::write(&b, b"external").unwrap();
+            transaction.apply(1)
+        }).unwrap_err();
+        assert_eq!(error.code, "EREV");
+        assert!(error.message.contains("restored 1"));
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"external");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A sharing violation clears once the other handle closes. Access-denied
+    /// and privilege-not-held do not: retrying them only blocks the caller.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_sharing_violation_is_retried() {
+        let transient = |code: i32| retryable_replace(&std::io::Error::from_raw_os_error(code));
+        assert!(transient(32));
+        assert!(!transient(5));
+        assert!(!transient(1314));
+    }
+
+    #[test]
+    fn restoration_failure_reports_remaining_changes_without_overwriting_them() {
+        let (_, root) = temp_store("transaction-restore");
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"before").unwrap();
+        let changes = [FileChange { path: file.clone(), before: Some(b"before".to_vec()), after: Some(b"after".to_vec()) }];
+        let error = with_file_transaction(&changes, |transaction| -> Result<(), V2Error> {
+            transaction.apply(0)?;
+            std::fs::write(&file, b"external").unwrap();
+            Err(V2Error::eio("later failure", "inspect"))
+        }).unwrap_err();
+        assert!(error.message.contains("restoration incomplete"));
+        assert!(!error.message.contains("nothing written"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"external");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn metadata_survives_update_and_delete_failure_without_replaying_mtime() {
+        let (_, root) = temp_store("metadata-restore");
+        let path = root.join("script.txt");
+        std::fs::write(&path, b"before").unwrap();
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_time)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o751)).unwrap();
+        }
+        let before_permissions = std::fs::metadata(&path).unwrap().permissions();
+        atomic_write(&path, b"after").unwrap();
+        assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > old_time);
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode(), before_permissions.mode()); }
+        #[cfg(not(unix))]
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().readonly(), before_permissions.readonly());
+        let changes = [FileChange { path: path.clone(), before: Some(b"after".to_vec()), after: None }];
+        let error = with_file_transaction(&changes, |transaction| -> Result<(), V2Error> {
+            transaction.apply(0)?;
+            Err(V2Error::eio("ledger failure", "test"))
+        }).unwrap_err();
+        assert!(error.message.contains("restored 1"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode(), before_permissions.mode()); }
+        let mut readonly = std::fs::metadata(&path).unwrap().permissions(); readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        assert!(atomic_write(&path, b"forbidden").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"after");
+        metadata::remove_owned(&path).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn readonly_ticket_loading_does_not_prune_expired_records() {
+        let (_, root) = temp_store("ticket-readonly");
+        let id = create_ticket_in(&root, &json!({ "test": true })).unwrap();
+        let path = root.join(format!("{id}.json"));
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["expiresAt"] = json!(0);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(read_ticket_in(&root, &id, false).is_err());
+        assert!(path.exists());
+        assert!(load_ticket_in(&root, &id).is_err());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
