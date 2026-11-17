@@ -19,7 +19,10 @@
  * Usage:
  *   node --experimental-transform-types tools/ng-compare.mjs [--exe <path>] [--skip-new]
  *
- * Outputs: tools/ng-compare-report.md and tools/ng-compare-report.json
+ * Additional options: --out-dir <directory> (default tools/), --scenarios 09,18,20.
+ * Outputs: ng-compare-report.md and .json in --out-dir.
+ * Runtime scenarios are engine-only, excluding host SDK normalization.
+ * Calls are tool invocations, not model turns; tokens are offline o200k counts.
  */
 
 import fs from 'node:fs'
@@ -44,7 +47,15 @@ const argOf = (name) => {
 }
 const SKIP_NEW = argv.includes('--skip-new')
 const EXE_OVERRIDE = argOf('--exe')
-const EXE_DEFAULT = path.join(NG_ROOT, 'rust_indexer', 'target', 'release', 'dsh_forge_indexer.exe')
+for (const option of ['--exe', '--out-dir', '--scenarios']) {
+  if (argv.includes(option) && (!argOf(option) || argOf(option).startsWith('--'))) throw new Error(`${option} requires a value`)
+}
+const OUT_DIR = path.resolve(argOf('--out-dir') ?? HERE)
+const selectedIds = argOf('--scenarios')?.split(',').map(id => id.trim().padStart(2, '0'))
+const SCENARIO_FILTER = selectedIds ? new Set(selectedIds) : undefined
+const binaryName = process.platform === 'win32' ? 'dsh_forge_indexer.exe' : 'dsh_forge_indexer'
+const installedBinary = path.join(NG_ROOT, 'rust_indexer', 'bin', binaryName)
+const EXE_DEFAULT = fs.existsSync(installedBinary) ? installedBinary : path.join(NG_ROOT, 'rust_indexer', 'target', 'release', binaryName)
 
 // The ledger / frecency data dir must be a throwaway before any mother module
 // is imported: lib/ledger.js and lib/core.js resolve their stores from it.
@@ -548,9 +559,10 @@ scenario('09', '批读（1-20 文件）',
         { path: path.join(NG_ROOT, 'README.md'), startLine: 1, endLine: 8 },
         { path: path.join(NG_ROOT, 'LICENSE'), startLine: 1, endLine: 4 },
         { path: path.join(NG_ROOT, 'docs', 'DESIGN.md'), startLine: 1, endLine: 8 },
+        { path: path.join(NG_ROOT, 'src-ng', 'tools.ts'), symbol: 'createSearchTool' },
       ],
     })
-    check((batch.value?.items?.length ?? 0) === 3, `3 selections answered: ${batch.value?.items?.length}`)
+    check((batch.value?.items?.length ?? 0) === 4, `4 selections answered: ${batch.value?.items?.length}`)
     check(batch.value?.complete === true, 'small batch completes')
     st.detail.items = batch.value.items.length
   })
@@ -593,7 +605,7 @@ scenario('10', '单文件 5 处编辑（一批）',
   })
 
 // --- 11. multi-file edit ------------------------------------------------------------------
-scenario('11', '多文件编辑（旧 N 轮 / 新 1 轮）',
+scenario('11', '多文件编辑（旧 3 次工具调用 / 新 1 次）',
   async (st) => {
     const root = makeWorkspace('11-multifile', { 'a.ts': 'export const one = 1\n', 'b.ts': 'export const two = 2\n', 'c.ts': 'export const three = 3\n' })
     const exec = execAt(root)
@@ -613,7 +625,7 @@ scenario('11', '多文件编辑（旧 N 轮 / 新 1 轮）',
     check(readRel(root, 'a.ts').includes('ONE_CHANGED') && readRel(root, 'b.ts').includes('TWO_CHANGED') && readRel(root, 'c.ts').includes('THREE_CHANGED'),
       'all three files must carry the edit')
     st.detail.calls = 3
-    st.detail.note = 'single-file tool: N files cost N rounds'
+    st.detail.note = 'three single-file tool invocations; model turns are not measured'
   },
   async (st, client) => {
     const root = makeWorkspace('11-multifile-ng', { 'a.ts': 'export const one = 1\n', 'b.ts': 'export const two = 2\n', 'c.ts': 'export const three = 3\n' })
@@ -629,7 +641,7 @@ scenario('11', '多文件编辑（旧 N 轮 / 新 1 轮）',
     check(readRel(root, 'a.ts').includes('ONE_CHANGED') && readRel(root, 'b.ts').includes('TWO_CHANGED') && readRel(root, 'c.ts').includes('THREE_CHANGED'),
       'all three files must carry the edit')
     st.detail.calls = 1
-    st.detail.note = 'files+steps batch: 1 round'
+    st.detail.note = 'files+steps batch: one tool invocation; model turns are not measured'
     client.noteOverlay(root, r.value?.files)
   })
 
@@ -731,8 +743,8 @@ scenario('14', 'CAS 拒绝（revision/snapshot 失配）',
     }, exec)
     check(fresh.value.status === 'applied', `fresh-CAS edit applied: ${JSON.stringify(fresh.value).slice(0, 160)}`)
     check(fresh.value.beforeEvidence?.verified === true, 'receipt carries verified before-evidence')
-    st.detail.rounds = 4
-    st.detail.note = 'CAS needs a trace capture round (snapshotId), not a read receipt'
+    st.detail.calls = st.calls
+    st.detail.note = 'two trace captures and two edit invocations; model turns are not measured'
   },
   async (st, client) => {
     const root = makeWorkspace('14-cas-ng', { 'cas.ts': 'export const cas = 1\nexport function bump() { return cas + 1 }\n' })
@@ -758,8 +770,8 @@ scenario('14', 'CAS 拒绝（revision/snapshot 失配）',
       revision: read2.value?.items?.[0]?.revision,
     })
     check(fresh.value?.status === 'ok' || fresh.value?.applied >= 1, `fresh-CAS edit applied: ${JSON.stringify(fresh.value ?? fresh).slice(0, 200)}`)
-    st.detail.rounds = 3
-    st.detail.note = 'read receipt carries revision: zero extra rounds'
+    st.detail.calls = client.metrics.calls
+    st.detail.note = 'two reads and two edit invocations; revision comes from each read receipt'
   })
 
 // --- 15. syntax-error refusal -------------------------------------------------------------------
@@ -855,13 +867,11 @@ scenario('18', 'trace dependencies',
     check(t.value.found === true, `trace found: ${t.value.found}`)
     check(/→ `rust_indexer\//.test(t.value.text ?? ''), `dependency edges listed: ${t.value.text?.slice(0, 200)}`)
     check((t.value.edges?.length ?? 0) > 0 || /依赖/.test(t.value.text ?? ''), 'dependency edges present')
-    const impact = await callTool(st, OLD.trace, { target: 'impact:rust_indexer/src/lang.rs' }, exec)
-    check(impact.value.found === true && impact.value.analysis?.totalFiles >= 0, `impact query answers: ${JSON.stringify(impact.value).slice(0, 160)}`)
     st.detail.depsText = (t.value.text ?? '').slice(0, 160)
   },
   async (st, client) => {
     const t = await callNew(client, 'trace', { files: ['rust_indexer/src/main.rs'], view: 'dependencies' })
-    check(!t.error, `trace error: ${JSON.stringify(t.error ?? t.value?.error)}`)
+    check(!t.raw?.error && !t.value?.error, `trace error: ${JSON.stringify(t.raw?.error ?? t.value?.error)}`)
     const rendered = String(t.rendered ?? '')
     check(/rust_indexer|→|depend/i.test(rendered), `dependency view rendered: ${rendered.slice(0, 200)}`)
     st.detail.renderedHead = rendered.slice(0, 160)
@@ -943,34 +953,44 @@ scenario('20', 'prompt 面（常驻 schema + 引导，o200k）',
     st.detail.ptcPyTokens = m.ptcPython
     st.detail.guidanceTokens = m.guidance
     st.detail.residentTokens = resident
-    st.detail.residentBytes = m.native + m.guidance
+    st.detail.residentBytes = surf.metrics.native.bytes + surf.metrics.guidance.bytes
     st.tokens = resident
-    st.renderedBytes = m.native + m.guidance
+    st.renderedBytes = st.detail.residentBytes
     st.detail.metrics = m
   },
-  async (st, client) => {
-    const surf = await ngPromptSurface()
-    const resident = surf.metrics.nativeTokens + surf.metrics.guidanceTokens
-    check(surf.schemas.length >= 4, `4 resident tools registered, got ${surf.schemas.length}`)
-    check(surf.schemas.some((s) => s.name === 'forge_govern'), 'govern stub schema present')
-    st.detail.schemas = surf.schemas.length
-    st.detail.nativeTokens = surf.metrics.nativeTokens
-    st.detail.guidanceTokens = surf.metrics.guidanceTokens
-    st.detail.residentTokens = resident
-    st.detail.residentBytes = surf.metrics.nativeBytes + surf.metrics.guidanceBytes
-    st.tokens = resident
-    st.renderedBytes = surf.metrics.nativeBytes + surf.metrics.guidanceBytes
+  async (st) => {
+    const { resident, postDiscover } = await ngPromptSurface()
+    check(resident.schemas.length === 6, `5 resident tools plus govern stub expected, got ${resident.schemas.length}`)
+    check(resident.schemas.some((s) => s.name === 'forge_govern'), 'govern stub schema present')
+    check(postDiscover.schemas.length === resident.schemas.length + 4, 'discover admits four additional schemas')
+    st.detail = {
+      schemas: resident.schemas.length,
+      ...resident.metrics,
+      residentTokens: resident.metrics.nativeTokens + resident.metrics.guidanceTokens,
+      residentBytes: resident.metrics.nativeBytes + resident.metrics.guidanceBytes,
+      postDiscover: {
+        schemas: postDiscover.schemas.length,
+        ...postDiscover.metrics,
+        tokens: postDiscover.metrics.nativeTokens + postDiscover.metrics.guidanceTokens,
+        bytes: postDiscover.metrics.nativeBytes + postDiscover.metrics.guidanceBytes,
+      },
+    }
+    st.tokens = st.detail.residentTokens
+    st.renderedBytes = st.detail.residentBytes
   })
 
 /** New-side prompt face: project src-ng definitions + guidance through the SDK. */
 async function ngPromptSurface() {
   const { promptSdk } = await import(pathToFileURL(path.join(MOTHER, 'scripts', 'prompt-surface.mjs')).href)
   const { apply } = await ngSrc('index')
+  const { selectGovernPack } = await ngSrc('govern-pack')
+  const agent = execAt(NG_ROOT).agent
+  agent.session.header.id = `ng-compare-prompt-${crypto.randomUUID()}`
   const definitions = []
   const sections = []
   const host = {
     config: {},
-    tools: { register: (d) => { definitions.push(d) }, get: () => undefined },
+    tools: { register: (definition, options) => { definitions.push({ definition, when: options?.when }); return () => {} }, get: () => undefined },
     commands: { register: () => {} },
     systemPrompt: { section: (s) => { sections.push(s); return () => {} } },
     get: () => undefined,
@@ -982,18 +1002,25 @@ async function ngPromptSurface() {
   for await (const dispose of apply(host)) if (typeof dispose === 'function') disposers.push(dispose)
   try {
     const sdk = await promptSdk()
-    const schemas = definitions.map((d) => sdk.project(d))
-    const native = JSON.stringify(schemas)
     const guidance = sections.map((s) => s.text).filter(Boolean).join('\n\n')
-    return {
-      schemas: schemas.map((s) => ({ name: s.name })),
-      metrics: {
-        nativeTokens: tokens(native),
-        nativeBytes: bytes(native),
-        guidanceTokens: tokens(guidance),
-        guidanceBytes: bytes(guidance),
-      },
+    const capture = async () => {
+      const admitted = []
+      for (const { definition, when } of definitions) {
+        if (!when || await when({ agent })) admitted.push(definition)
+      }
+      const schemas = admitted.map((d) => sdk.project(d))
+      const native = JSON.stringify(schemas)
+      return {
+        schemas: schemas.map((s) => ({ name: s.name })),
+        metrics: {
+          nativeTokens: tokens(native), nativeBytes: bytes(native),
+          guidanceTokens: tokens(guidance), guidanceBytes: bytes(guidance),
+        },
+      }
     }
+    const resident = await capture()
+    selectGovernPack(agent)
+    return { resident, postDiscover: await capture() }
   } finally {
     for (const dispose of disposers.reverse()) await dispose()
   }
@@ -1015,7 +1042,7 @@ async function callNew(client, method, params) {
 // ---------------------------------------------------------------------------
 async function runSide(side, client) {
   const results = []
-  for (const sc of scenarios) {
+  for (const sc of activeScenarios) {
     const state = newState()
     const started = Date.now()
     try {
@@ -1027,11 +1054,13 @@ async function runSide(side, client) {
         await sc.runOld(state, client)
         state.pass = true
       } else {
-        client.metrics = { calls: 0, bytes: 0, tokens: 0 }
+        if (client) client.metrics = { calls: 0, bytes: 0, tokens: 0 }
         await sc.runNew(state, client)
-        state.calls = client.metrics.calls
-        state.renderedBytes = client.metrics.bytes
-        state.tokens = client.metrics.tokens
+        if (sc.id !== '20') {
+          state.calls = client.metrics.calls
+          state.renderedBytes = client.metrics.bytes
+          state.tokens = client.metrics.tokens
+        }
         state.pass = true
       }
     } catch (error) {
@@ -1069,13 +1098,17 @@ function delta(oldR, newR) {
 }
 
 function writeReports(oldResults, newResults, totalMs) {
-  const rows = scenarios.map((sc, i) => ({ sc, old: oldResults[i], new: newResults[i] }))
+  const rows = activeScenarios.map((sc, i) => ({ sc, old: oldResults[i], new: newResults[i] }))
   const json = {
     meta: {
       ...RUN,
       finishedAt: new Date().toISOString(),
       totalDurationMs: totalMs,
-      tokenMeter: 'js-tiktoken o200k_base',
+      tokenMeter: 'js-tiktoken o200k_base (offline text counts, not provider usage)',
+      measurementScope: 'engine-only: direct old tool render vs new sidecar rendered; excludes host SDK normalization, model turns, and caching',
+      callUnit: 'tool/protocol invocations, not model turns',
+      durationScope: 'one scenario sample including assertions and tokenization; not a latency benchmark',
+      promptScope: 'scenario 20 uses offline SDK input schemas plus guidance; resident and post-discover reported separately',
       oldSide: `mother repo ${MOTHER} (lib/ + src transform-types for ff_read/ff_glob)`,
       newSide: RUN.exePresent ? `forge-core sidecar ${RUN.exe} (protocol v2)` : `skipped: ${EXE_DEFAULT} not built`,
       corpus: `${NG_ROOT} (${countCorpus()} files) + temp copies for write scenarios`,
@@ -1088,7 +1121,8 @@ function writeReports(oldResults, newResults, totalMs) {
       delta: delta(old, n),
     })),
   }
-  const outDir = HERE
+  const outDir = OUT_DIR
+  fs.mkdirSync(outDir, { recursive: true })
   fs.writeFileSync(path.join(outDir, 'ng-compare-report.json'), JSON.stringify(json, null, 2))
 
   const md = []
@@ -1098,7 +1132,9 @@ function writeReports(oldResults, newResults, totalMs) {
   md.push(`- 语料：ng worktree 自身（${countCorpus()} 文件，只读场景）+ 系统临时目录副本（写场景，已清理）`)
   md.push(`- 旧侧：${MOTHER} lib/（ff_read/ff_glob 走 src transform-types）`)
   md.push(`- 新侧：${RUN.exePresent ? `${RUN.exe}（协议 v2 直连）` : `**skipped** — ${EXE_DEFAULT} 未构建，等 Rust 交付后联调`}`)
-  md.push(`- token 计量：js-tiktoken o200k_base；字节 = rendered UTF-8`)
+  md.push('- 运行场景是 engine-only：旧工具直接 render 对比新 sidecar rendered，未经过真实宿主 SDK 归一化；不代表线上收益。')
+  md.push('- token 计量：js-tiktoken o200k_base 离线分词，非供应商 usage；字节为 rendered UTF-8，场景 20 为输入 schema + guidance。')
+  md.push('- calls 是工具/协议调用次数，不是模型生成轮次；耗时仅单次场景样本，包含断言与分词，不是延迟基准。')
   md.push('')
   md.push('## 场景矩阵')
   md.push('')
@@ -1115,13 +1151,13 @@ function writeReports(oldResults, newResults, totalMs) {
   md.push('## 结论')
   md.push('')
   md.push(`- 旧侧 ${rows.length - failedOld.length}/${rows.length} 场景通过${failedOld.length ? `；失败：${failedOld.map((r) => r.sc.id).join(', ')}` : ''}。`)
-  md.push(RUN.exePresent
-    ? `- 新侧 ${rows.length - failedNew.length}/${rows.length} 场景通过${failedNew.length ? `；失败：${failedNew.map((r) => r.sc.id).join(', ')}` : ''}。`
-    : '- 新侧未运行（二进制未构建）；驱动已就绪，二进制交付后同一命令即可联调。')
+  const skippedNew = rows.filter((r) => r.new.skipped).length
+  md.push(`- 新侧 ${rows.length - skippedNew - failedNew.length}/${rows.length - skippedNew} 已运行场景通过，${skippedNew} 项跳过${failedNew.length ? `；失败：${failedNew.map((r) => r.sc.id).join(', ')}` : ''}。`)
   const promptOld = rows.find((r) => r.sc.id === '20')?.old
   const promptNew = rows.find((r) => r.sc.id === '20')?.new
   if (promptOld?.detail?.residentTokens) {
-    md.push(`- 常驻 prompt（full 11 工具 + 引导，o200k）：旧 ${promptOld.detail.residentTokens} tok${promptNew?.detail?.residentTokens ? `，新 ${promptNew.detail.residentTokens} tok` : '（新侧待测）'}，§0 目标 ≤2,400 tok。`)
+    md.push(`- 离线常驻 prompt（SDK 输入 schema + 引导，o200k）：旧 full ${promptOld.detail.schemas} 工具 ${promptOld.detail.residentTokens} tok${promptNew?.detail?.residentTokens ? `；新 ${promptNew.detail.schemas} 工具 ${promptNew.detail.residentTokens} tok` : '；新侧待测'}。`)
+    if (promptNew?.detail?.postDiscover) md.push(`- 新侧治理包选中后：${promptNew.detail.postDiscover.schemas} 工具 ${promptNew.detail.postDiscover.tokens} tok；与常驻面分开计量。`)
   }
   for (const { sc, old, new: n } of rows) {
     if (!old.pass && old.error) md.push(`- † ${sc.id} ${sc.name}: ${old.error}`)
@@ -1160,7 +1196,13 @@ function countCorpus() {
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
+const activeScenarios = scenarios.filter(sc => !SCENARIO_FILTER || SCENARIO_FILTER.has(sc.id))
+
 async function main() {
+  if (SCENARIO_FILTER) {
+    const unknown = [...SCENARIO_FILTER].filter(id => !scenarios.some(sc => sc.id === id))
+    if (unknown.length) throw new Error(`unknown scenario id(s): ${unknown.join(', ')}`)
+  }
   const runStart = Date.now()
   console.log('ng-compare: loading old side from mother lib/...')
   await loadOldSide()

@@ -17,7 +17,7 @@
 
 ## 1. 工具面（TS 壳注册，共 5 常驻 + 1 发现包）
 
-> cutover 修订：常驻面为 **6 工具**——`forge_file`（create/remove/move + CAS revision，补齐旧 ff_file 的写文件能力，隐藏内置 write 的前提）加入原 4 个检索/施工工具与 govern 存根之后，prompt 面 2,181→~2,320 tok，仍远低于 ≤2,400 目标。
+> 当前常驻面为 **6 工具**：search/read/edit/file/symbols/govern；治理包再按需挂载4个工具。上表是重写初期目标，不代表当前实测；新增读取格式复用read入口，实际prompt成本须按当前schema和guidance重新计量。
 
 常驻（retrieval 面）：
 
@@ -25,14 +25,23 @@
    - `name`：模糊文件名（容错拼写、frecency）；`path`：glob 模式（globset 语义，`!` 排除）；`content`：fuzzy/plain/regex + `patterns`(2-16 字面量 OR)。
    - 共用：`path` 根约束、`outputMode: 'content'|'files_with_matches'|'count'|'summary'`、`beforeContext/afterContext`(0-20)、`limit`(默认 100，max 500)、`cursor`。
    - 语义移植自旧 ff_find/ff_glob/ff_grep：weakNameMatch 标注、glob 形状提示、缺席诊断（absence walk）、overlay 遮蔽（本会话写入优先于索引）。
+   - 内容计数独立于每文件正文展示上限；`summary/count` 扫描到文件结束。`scanComplete`、`skipReasons`、`matchedObserved` 标明遍历/读取缺口；仅完整扫描返回 `matchedTotal`，兼容字段 `totalMatched` 在缺口时仅为已观察下界。正文展示截断须明确提示，不能冒充精确全量结果。
+   - `multiline:true`（content + plain/regex）按整文件非重叠匹配计数，返回起止行/字节列；默认false仍按匹配行计数。上下文围绕起始/结束行，展示截断独立于完整计数。
 2. **forge_read** — `path`(+`offset`/`limit`)、`path#Symbol`、`files:[{path,symbol?,startLine?,endLine?}]`(1-20)、`cursor`。
+   - 普通 UTF-8 文件流式扫描：只保留有界页面，完整原始字节 SHA-256 与总行数仍扫描至 EOF；8 MiB 限制仅保留在 AST 符号读取，普通文本不受该物理文件上限限制。
+   - 单文件 `format:auto|text|hex|csv|tsv|docx|pdf`：auto 按扩展名选择文档解析器，其他文件默认 text；hex 每行16字节。CSV/TSV 支持 `encoding:utf-8|utf-16le|utf-16be` 与 `header`；DOCX 读正文与表格坐标；PDF 读文字层，不含 OCR。文档 offset 为记录/段落/页的1基编号，输出明确单位和续页坐标。
+   - 文档支持 `charOffset` 和可选 `revision`：超大记录返回JSON字符片段（`recordEncoding/index/charOffset/charEnd/recordComplete/text`），按nextOffset/nextCharOffset续读，拼接后仅在recordComplete时解析。文档value+rendered合计≤64 KiB；原文≤32 MiB，DOCX主XML/PDF单流解压≤64 MiB。
+   - 批读逐项返回错误，成功邻居继续交付；错误 item 为 `{index,path,error:{code,message,recover}}`，不伪造 revision。游标绑定成功读取的内容版本，错误项可用原选择单独重试。`complete`仅指无续页，`successComplete`还要求累计`failed=0`。
    - 页幅：单文件 64 KiB、批读共享 32 KiB；行号 `N: `；行截断 2000 字符；`offset` 续读；回执含 `revision`(sha256)。
    - 渲染与旧 ff_read byte-equal（`<path>`/`<type>file</type>`/`<content>` 标签）。
 3. **forge_edit** — 单文件：`steps`(1-50，find/replaceWith、start/end/text、after/text、start 删除) 或 `sourceSymbol`+`edit`+`content`；多文件：`files:[{path, steps}]`(1-10 文件)。
    - 保留：块匹配缩进容差、`expect` 漂移重锚 ±20 行、歧义票据、`receipt: 'summary'|'diff'`、语法错误拒绝、台账批次。
    - 新增：`revision`（可选，来自 forge_read 回执；不匹配→拒绝并回新 revision）。
+   - `dryRun:true`复用真实计划器，返回preview/diff/wouldApply，不写文件/台账/外部状态快照，也不消耗票据。
+   - 目录字面量替换：`path + pattern + replacement + glob? + maxReplacements?`，glob复用搜索规则；最多10个匹配文件，替换次数上限默认100、最大100000，超限整批拒绝。宿主先取目标/planRevision，再在目标锁内复核同一计划后事务提交；dryRun预览不要求写意图。
 4. **forge_symbols** — `view: 'outline'|'definitions'|'references'`（移植 ff_symbols）。
-5. **forge_govern**（发现包，discover 拉取）— `action: 'history'|'rollback'|'trace'|'project'`，参数即旧 ff_history/ff_rollback/ff_trace/ff_project 的并集。
+5. **forge_file** — `stat|copy|create|remove|move`。stat只读返回revision/bytes/权限等；copy流式复制原始字节、源CAS、目标no-clobber并记台账。原子替换保留原文件权限/ACL，修改内容刷新mtime；copy使用源权限。平台不支持的元数据必须明确报告，不冒充完整保留。
+6. **forge_govern**（发现包，discover 拉取）— `action: 'history'|'rollback'|'trace'|'project'`，参数即旧 ff_history/ff_rollback/ff_trace/ff_project 的并集。
 
 发现协议（dsh-ops 0.5.0 语义）：常驻 schema 含 `forge_govern` 存根（~120 tok）；调用 `forge_govern {action:'discover'}` 或首次 governance 调用 → 宿主动态挂载完整 schema（DSH `tools_addition`），下一轮生效。挂载由 TS 壳完成，forge-core 不管。
 
@@ -53,14 +62,20 @@
  "before":0,"after":0,"outputMode":"content|files_with_matches|count|summary",
  "limit":100,"cursor":"opaque|null","overlay":{"file":"sha256", ...}|null}
 // -> value: {items:[{path,line?,col?,text,score?,frecency?,git?,context?:[{line,text}]}],
-//            totalMatched, filesMatched?, nextCursor?, notes:[String], cappedFiles?}
+//            totalMatched, filesMatched?, nextCursor?, notes:[String],
+//            scanComplete, skipReasons, matchedObserved, matchedTotal?, pageComplete, displayTruncated}
 // rendered: 分组格式（同文件 2+ 命中：首行 path，其后 "  N: text"；单命中 "path:line: text"）+ header notes
 // 页幅：rendered ≤32 KiB（content），files/count/summary 列表 ≤32 KiB；cursor 翻页（引擎 cursor + 8 MiB 缓冲上限）
 
 // 读（单文件/符号/批）
 {"id":N,"method":"read","path":"/abs","#":"Symbol"?,        // 或
  "files":[{"path":"/abs","symbol"?,"startLine"?,"endLine"?}],"offset":N?,"limit":N?}
-// -> value: {items:[{path,revision,startLine,endLine,total,complete,capped?,offset?,end?,symbol?}], complete, snapshot}
+// -> 文本/批读 value: {items:[{path,revision,startLine,endLine,total,complete,capped?,offset?,end?,symbol?}
+//                          | {index,path,error:{code,message,recover}}], complete, snapshot, failed?, successComplete?}
+// 单文件文档：format=auto|csv|tsv|docx|pdf, encoding?, header?, offset?, limit?, charOffset?, revision?
+// -> {format,path,revision,bytes,total,complete,items:[记录/段落/页或JSON字符片段],notes,
+//     columns?,encoding?,header?,nextOffset?,nextCharOffset?}
+// 单文件二进制：公开format=hex转内部view=hex；每行16字节，snapshot为全文件原始SHA-256。
 //    单文件 items[0].text 携带编号行文本（模型经由 rendered，value.text 仅批读片段需要——见下）
 // rendered: 单文件 = <path>/<type>file</type>/<content>+text+footer；批读 = "path L1-50 [0:2345/2345]\n<text>" ×N + [complete|cursor 行]
 // 页幅：单文件 rendered ≤64 KiB；批读 rendered+value 合计 ≤32 KiB；行截断 2000 chars（截断文案与旧 ff_read 逐字一致）
@@ -96,6 +111,9 @@
 
 ## 3. TS 壳（新 src/，目标 ≤2,000 行）
 
+- 工具路由配置 `preferForgeTools` 默认开启：可逆地隐藏重叠的OPS基础读取入口（ops_inspect_local_file/ops_read_files）；保留有独有搜索控制、排序、完整stat字段、范围或写入能力的OPS入口。replacement不可用或provider不兼容时自动恢复；`hideBuiltinTools`仍独立控制宿主基础工具。
+- `deduplicateReads`默认开启：仅Native forge_read最终正文投影去重，实际权限检查、I/O与结构化value不跳过。只有原完整正文及可信tool-call/result坐标仍存在于当前模型请求，且本次新读正文/参数/工作区一致，才输出带revision/续页信息的引用；上下文压缩、模式变化、PTC、失败、缺少宿主证据时返回全文。
+
 > 分阶段：壳先落 `src-ng/` 暂存目录 + `build-ng.mjs` 产 `lib-ng/`，旧 `src/` 与 `build.mjs` 在对比验收通过前保持原样可构建；cutover（替换 build 入口与 manifest）是验收后的独立步骤。
 
 - `src/index.ts`：bundle patch 生命周期（沿用旧 cordis.patch.yml 形态），注册 5 工具 + 引导段 + http/config 入口。
@@ -127,5 +145,17 @@
 
 ## 6. 验证纪律
 
-- 不跑全量旧测试。定向：forge-core `cargo test`（新模块单测：块匹配/漂移/预算/守卫/台账）、harness 全场景跑通、旧侧关键场景回归（读 parity：新旧 rendered 对同一文件 byte-equal 语义级一致）。
-- 交付判据：harness 20 场景全部 pass + 量化表达到 §0 目标 + `cargo test` 绿。
+- 按风险定向验证：Rust 的事务/回滚/分页用例，加真实 SDK 的 snapshot、输出 schema、render 和宿主读写集成；不以假宿主挂载或引擎直连代替端到端行为。
+- 对比任务必须等价，calls 与模型轮次分开，o200k 离线计数与供应商 usage 分开；常驻与发现包加载后的 prompt 分开。性能目标需要同任务实测，不能仅凭场景 pass 推导。
+
+## 7. 2026-11-15 审查修订
+
+- 相对目录经宿主 `workingDirectory.ensure` 按调用解析；`requests.ts` 在真实 RPC 周围消费宿主观察和写锁。票据目标与回滚预览在同一次工具执行内获取，不增加模型往返。
+- `files[].revision` 优先于顶层 revision；重复目标写前拒绝。文件事务在后续写入或台账失败时逆序恢复已完成写入，恢复失败明确报告；不承诺进程强杀/掉电恢复。
+- `throughBatch` 对边界前未入账的原有文件使用首条后续记录的 before。回滚预览含 `planRevision`，内部执行可用 `expectedPlan` 固定预览内容。
+- SDK snapshot 会改变 value 对象身份；TS 宿主包装在执行时捕获精简 render，按调用参数及结构结果关联最终投影。成功写入、票据、批读、聚合搜索的输出 schema 与 Rust 响应一致。
+- search 的 name/path/content 均遵守最终 rendered 32 KiB，并在正文带 nextCursor。批读正文与 value 合计 32 KiB，计入 JSON 转义、revision 和 cursor；单读 64 KiB 包含页脚和 revision。
+- cursor 单项超 8 MiB 在发出之前拒绝；可继续结果在入库前完成容量淘汰。续页不重新遍历目录。批读保持源内容 hash 的失效校验。
+- symbols 后端提供 outline、精确定义和带词法边界的引用候选；候选包含声明、注释和字符串，不声称解析绑定与别名。
+- sidecar 监听进程退出/管道关闭，清理所有 pending/timer；下次调用启动新进程，不重放旧请求。发送前已取消的请求不执行，已发送的写操作等待结果以维持宿主锁。
+- `pnpm run build:indexer` 安装到 `rust_indexer/bin`；自动发现优先该路径，并按平台选择可执行文件名。`pnpm test` 运行 NG 的真实 SDK 定向回归，旧套件保留为 `test:legacy`。
