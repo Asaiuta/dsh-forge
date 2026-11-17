@@ -12,6 +12,10 @@ export interface NgConfig {
   sidecarPath?: string
   /** Hide built-in read/glob/grep/edit/write where forge_* owns the capability. Default true. */
   hideBuiltinTools: boolean
+  /** Prefer Forge's source/hex reader over overlapping platform entry points. */
+  preferForgeTools: boolean
+  /** Compact repeated Native reads only with current-request evidence. */
+  deduplicateReads: boolean
   /** Register the governance stub + conditional pack. Default true. */
   governPack: boolean
   /** Register the /forge-ng-status command. Default true. */
@@ -21,12 +25,14 @@ export interface NgConfig {
 export const Config: ReturnType<typeof z.object> = z.object({
   sidecarPath: z.string(),
   hideBuiltinTools: z.boolean().default(true),
+  preferForgeTools: z.boolean().default(true),
+  deduplicateReads: z.boolean().default(true),
   governPack: z.boolean().default(true),
   statusCommand: z.boolean().default(true),
 })
 
 export function resolveConfig(raw: unknown): NgConfig {
-  if (raw === undefined || raw === null) return { hideBuiltinTools: true, governPack: true, statusCommand: true }
+  if (raw === undefined || raw === null) return { hideBuiltinTools: true, preferForgeTools: true, deduplicateReads: true, governPack: true, statusCommand: true }
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('dsh-forge-ng: config must be a mapping')
   const source = raw as Record<string, unknown>
   const flag = (key: string): boolean => {
@@ -41,6 +47,8 @@ export function resolveConfig(raw: unknown): NgConfig {
   return {
     ...(sidecarPath !== undefined && sidecarPath !== '' ? { sidecarPath } : {}),
     hideBuiltinTools: flag('hideBuiltinTools'),
+    preferForgeTools: flag('preferForgeTools'),
+    deduplicateReads: flag('deduplicateReads'),
     governPack: flag('governPack'),
     statusCommand: flag('statusCommand'),
   }

@@ -1,7 +1,7 @@
 /**
  * Governance pack: four full-schema tools mounted CONDITIONALLY via the host's
  * `tools.register(definition, { when })` step-time activation contract — the
- * same mechanism dsh-ops 0.5.0 uses for its discoverable pool (host
+ * same mechanism the host provides for discoverable pools (host
  * dsh-tools: register stores `when`, `resolve()` admits the schema only when
  * the predicate holds, so a selection made mid-session is visible on the next
  * model step).
@@ -15,12 +15,15 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
+import { runRequest } from './requests.ts'
+import { defineForgeTool } from './host.ts'
+import type { createExecutionGuard } from './execution.ts'
 
 /** The agent keys whose next step admits the pack. Keyed by session header id. */
 const selected = new Set<string>()
 
 export function sessionKeyOf(agent: NonNullable<ForgeExec['agent']> | undefined): string {
-  return agent?.session?.header?.id ?? 'default'
+  return agent?.id ?? agent?.session?.header?.id ?? 'default'
 }
 
 export function selectGovernPack(agent: NonNullable<ForgeExec['agent']> | undefined): void {
@@ -45,7 +48,7 @@ function forwarder(sidecar: Sidecar, method: string) {
     const session = sessionKeyOf(exec?.agent)
     if (!selected.has(session)) return { status: 'error', error: 'governance pack is not admitted for this scope; call forge_govern action=discover first' }
     try {
-      const { rendered, value } = await sidecar.run({ method, root: workdirOf(exec), ...args }, exec?.signal)
+      const { rendered, value } = await runRequest(sidecar, { method, root: workdirOf(exec), ...args }, exec)
       return { ...value, rendered }
     } catch (error) {
       return { status: 'error', error: error instanceof SidecarCallError ? error.message : String(error) }
@@ -65,7 +68,7 @@ const GOVERN_SCHEMA = {
 } as const
 
 /** Rendered travels in the value on this path (one-off shapes; see discovery.ts). */
-function render(value: { rendered?: string }) {
+function render(_args: unknown, value: { rendered?: string }) {
   return [{ type: 'text' as const, text: value.rendered ?? JSON.stringify(value) }]
 }
 
@@ -97,7 +100,10 @@ const PROJECT_PARAMETERS: ParameterSchemaSpec = {
 }
 
 export interface PackHost {
-  tools: { register(definition: unknown, options?: { when?: (activation: unknown) => boolean | Promise<boolean> }): (() => void) | void }
+  tools: {
+    register(definition: unknown, options?: { when?: (activation: unknown) => boolean | Promise<boolean> }): (() => void) | void
+    view?(agent?: unknown): { registrations?: Map<string, unknown> } | undefined
+  }
   logger?: { warn(message: string): void }
 }
 
@@ -106,7 +112,12 @@ export interface PackHost {
  * them and clears selection; `false` when the host rejected a conditional
  * registration (old SDK) — the caller then keeps stub-only forwarding.
  */
-export function mountGovernPack(host: PackHost, sidecar: Sidecar): boolean | (() => void) {
+export function mountGovernPack(host: PackHost, sidecar: Sidecar, guard?: ReturnType<typeof createExecutionGuard>): boolean | (() => void) {
+  const view = host.tools.view?.()
+  if (view && !view.registrations) {
+    host.logger?.warn('dsh-forge-ng: this SDK has no conditional registration; using forge_govern forwarding')
+    return false
+  }
   const disposers: Array<(() => void) | void> = []
   const packs: Array<{ name: string; description: string; parameters: ParameterSchemaSpec; method: string }> = [
     { name: 'forge_history', method: 'history',
@@ -124,14 +135,14 @@ export function mountGovernPack(host: PackHost, sidecar: Sidecar): boolean | (()
   ]
   try {
     for (const pack of packs) {
-      disposers.push(host.tools.register({
+      disposers.push(host.tools.register(defineForgeTool({
         name: pack.name,
         description: pack.description,
         parameters: pack.parameters,
         output: { schema: GOVERN_SCHEMA, render },
         isConcurrencySafe: () => false,
         execute: forwarder(sidecar, pack.method),
-      }, { when: whenAdmitted as unknown as ((activation: unknown) => boolean) }))
+      }, guard), { when: whenAdmitted as unknown as ((activation: unknown) => boolean) }))
     }
   } catch (error) {
     for (const d of disposers) { try { d?.() } catch { /* best effort */ } }

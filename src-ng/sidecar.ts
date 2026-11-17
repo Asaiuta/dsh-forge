@@ -1,17 +1,7 @@
-/**
- * forge-core sidecar client: spawn the Rust engine, speak protocol v2
- * (docs/ng-rewrite-spec.md §2) — one request per line, one response per line.
- *
- * The sidecar owns search/read/edit/guard/ledger semantics and every byte
- * budget; this client only transports. Responses are `{v:2, rendered, value}`
- * or `{v:2, error:{code, message, recover}}` — never thrown, never truncated
- * by this layer.
- *
- * @module dsh-forge-ng/sidecar
- */
+/** Persistent JSON-lines transport; failed or cancelled mutations are never replayed. */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 
@@ -21,171 +11,164 @@ export interface SidecarError {
   recover: string
 }
 export interface SidecarResponse {
-  v: 2
+  v?: 2
+  ok?: boolean
   rendered?: string
   value?: Record<string, unknown>
-  error?: SidecarError
+  error?: SidecarError | string
 }
 export type SidecarRequest = Record<string, unknown> & { id: number; method: string }
-
 const BOOT_TIMEOUT_MS = 30_000
 const CALL_TIMEOUT_MS = 120_000
 
-/**
- * One long-lived sidecar per plugin mount. A crash restarts once per call
- * attempt; in-flight callers reject with the underlying failure rather than
- * hanging on a dead pipe.
- */
+type Pending = {
+  resolve(response: SidecarResponse): void
+  reject(error: Error): void
+  cleanup(): void
+}
+
+function mutates(request: Omit<SidecarRequest, 'id'>): boolean {
+  return request.method === 'edit' && request.dryRun !== true
+    || request.method === 'fileops' && request.action !== 'stat'
+    || request.method === 'rollback' && request.dryRun === false
+    || request.method === 'project' && ['create', 'task'].includes(String(request.action))
+}
+
 export class Sidecar {
   private child: ChildProcessWithoutNullStreams | undefined
   private nextId = 1
-  private readonly pending = new Map<number, { resolve: (r: SidecarResponse) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>()
+  private readonly pending = new Map<number, Pending>()
   private starting: Promise<void> | undefined
-  /** Set by the first failed boot; retries are pointless until the config changes. */
-  private fatal: string | undefined
+  private disposed = false
 
   constructor(private readonly binaryPath: string) {}
 
   static defaultBinary(): string {
+    const name = process.platform === 'win32' ? 'dsh_forge_indexer.exe' : 'dsh_forge_indexer'
+    const override = process.env.DSH_FORGE_NG_SIDECAR
     const candidates = [
-      path.join(process.env.DSH_FORGE_NG_SIDECAR ?? '', 'dsh_forge_indexer.exe'),
-      path.resolve(import.meta.dirname ?? '.', '../rust_indexer/target/release/dsh_forge_indexer.exe'),
-      path.resolve(import.meta.dirname ?? '.', '../rust_indexer/target/debug/dsh_forge_indexer.exe'),
+      ...(override ? [existsSync(override) && statSync(override).isFile() ? override : path.join(override, name)] : []),
+      path.resolve(import.meta.dirname, '../rust_indexer/bin', name),
+      path.resolve(import.meta.dirname, '../rust_indexer/target/release', name),
+      path.resolve(import.meta.dirname, '../rust_indexer/target/debug', name),
     ]
-    for (const candidate of candidates) {
-      if (candidate !== 'dsh_forge_indexer.exe' && existsSync(candidate)) return candidate
-    }
-    return candidates[1]!
+    return candidates.find(candidate => existsSync(candidate)) ?? candidates[0]!
   }
 
-  /** Raw request. Resolves with the sidecar's response, error payloads included. */
   async call(request: Omit<SidecarRequest, 'id'>, signal?: AbortSignal): Promise<SidecarResponse> {
-    if (this.fatal) throw new Error(`forge-core unavailable: ${this.fatal}`)
+    signal?.throwIfAborted()
+    if (this.disposed) throw new Error('forge-core is disposed')
     await this.ensureStarted()
-    const child = this.child!
-    const id = this.nextId++
-    const response = new Promise<SidecarResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`forge-core ${request.method} timed out after ${CALL_TIMEOUT_MS}ms`))
-      }, CALL_TIMEOUT_MS)
-      this.pending.set(id, { resolve, reject, timer })
-    })
-    const onAbort = () => {
-      const entry = this.pending.get(id)
-      if (entry) {
-        clearTimeout(entry.timer)
-        this.pending.delete(id)
-        entry.reject(new Error('forge-core call aborted'))
-      }
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      child.stdin.write(JSON.stringify({ ...request, id }) + '\n')
-    } catch (error) {
-      this.pending.delete(id)
-      this.dropChild()
-      throw error
-    }
-    try {
-      return await response
-    } finally {
-      signal?.removeEventListener('abort', onAbort)
-    }
+    signal?.throwIfAborted()
+    const child = this.child
+    if (!child) throw new Error('forge-core exited before the request was sent')
+    return this.exchange(child, request, signal)
   }
 
-  /** Convenience wrapper: calls that expect a value reject on error payloads. */
   async run(request: Omit<SidecarRequest, 'id'>, signal?: AbortSignal): Promise<{ rendered: string; value: Record<string, unknown> }> {
     const response = await this.call(request, signal)
-    if (response.error) throw new SidecarCallError(response.error)
-    return { rendered: response.rendered ?? '', value: response.value ?? {} }
+    if (response.error) {
+      if (typeof response.error === 'string') throw new Error(response.error)
+      throw new SidecarCallError(response.error)
+    }
+    if (response.v !== 2 || !response.value) throw new Error(`forge-core ${request.method}: invalid response envelope`)
+    return { rendered: response.rendered ?? '', value: response.value }
   }
 
   async ping(): Promise<boolean> {
-    try {
-      await this.ensureStarted()
-      return true
-    } catch {
-      return false
-    }
+    try { return (await this.call({ method: 'ping' })).ok === true }
+    catch { return false }
   }
 
   dispose(): void {
-    this.fatal = 'disposed'
-    this.dropChild()
+    this.disposed = true
+    this.dropChild(this.child, new Error('forge-core disposed; inspect any in-flight mutation before retrying'))
   }
 
   private async ensureStarted(): Promise<void> {
-    if (this.child !== undefined) return
-    this.starting ??= this.start().catch((error) => {
-      this.starting = undefined
-      throw error
-    })
-    return this.starting
+    if (this.starting) return this.starting
+    if (this.child && this.child.exitCode === null && this.child.signalCode === null && !this.child.killed) return
+    if (this.child) this.dropChild(this.child, new Error('forge-core exited; in-flight effects may be unknown'))
+    const attempt = this.start()
+    this.starting = attempt
+    try { await attempt }
+    finally { if (this.starting === attempt) this.starting = undefined }
   }
 
-  private start(): Promise<void> {
-    if (!existsSync(this.binaryPath)) {
-      this.fatal = `binary missing at ${this.binaryPath} — build with: cargo build --release (in rust_indexer/)`
-      return Promise.reject(new Error(this.fatal))
+  private async start(): Promise<void> {
+    if (!existsSync(this.binaryPath)) throw new Error(`forge-core binary missing at ${this.binaryPath} — build with cargo build --release (in rust_indexer/)`)
+    const child = spawn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }) as ChildProcessWithoutNullStreams
+    this.child = child
+    child.on('error', error => this.dropChild(child, error))
+    child.once('exit', (code, signal) => this.dropChild(child, new Error(`forge-core exited (${signal ?? code}); inspect in-flight mutations before retrying`)))
+    child.stdin.on('error', error => this.dropChild(child, error))
+    child.stderr.on('data', (chunk: Buffer) => { if (process.env.DSH_FORGE_NG_DEBUG) process.stderr.write(`[forge-core] ${chunk}`) })
+    const lines = createInterface({ input: child.stdout })
+    lines.on('line', line => this.onLine(line))
+    lines.once('close', () => this.dropChild(child, new Error('forge-core output closed; in-flight effects may be unknown')))
+    const response = await this.exchange(child, { method: 'ping' }, undefined, BOOT_TIMEOUT_MS)
+    if (response.ok !== true) {
+      const error = new Error('forge-core failed its startup ping')
+      this.dropChild(child, error)
+      throw error
     }
+  }
+
+  private exchange(child: ChildProcessWithoutNullStreams, request: Omit<SidecarRequest, 'id'>, signal?: AbortSignal, timeout = CALL_TIMEOUT_MS): Promise<SidecarResponse> {
+    signal?.throwIfAborted()
+    const id = this.nextId++
+    const wire = JSON.stringify({ ...request, id }) + '\n'
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.dropChild()
-        reject(new Error(`forge-core did not answer ping within ${BOOT_TIMEOUT_MS}ms`))
-      }, BOOT_TIMEOUT_MS)
-      const child = spawn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }) as ChildProcessWithoutNullStreams
-      this.child = child
-      child.on('error', (error) => {
-        clearTimeout(timer)
-        this.dropChild()
-        reject(error)
+      // After dispatch, a mutation must settle before its host lock is released.
+      // Cancellation is checked before sending; it never replays or detaches a write.
+      const abortable = !mutates(request)
+      const onAbort = () => this.settle(id, undefined, new Error('forge-core call aborted'))
+      const timer = setTimeout(() => this.dropChild(child,
+        new Error(`forge-core ${request.method} timed out after ${timeout}ms; in-flight effects may be unknown`)), timeout)
+      this.pending.set(id, {
+        resolve, reject,
+        cleanup: () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort) },
       })
-      child.stderr.on('data', (chunk: Buffer) => process.env.DSH_FORGE_NG_DEBUG && process.stderr.write(`[forge-core] ${chunk}`))
-      createInterface({ input: child.stdout }).on('line', (line) => this.onLine(line))
-      this.call({ method: 'ping' } as SidecarRequest)
-        .then(() => { clearTimeout(timer); resolve() })
-        .catch((error) => { clearTimeout(timer); this.dropChild(); reject(error) })
+      if (abortable) signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        child.stdin.write(wire, error => { if (error) this.dropChild(child, error) })
+      } catch (error) {
+        this.dropChild(child, error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
   private onLine(line: string): void {
-    if (line.trim() === '') return
     let response: SidecarResponse & { id?: number }
-    try {
-      response = JSON.parse(line)
-    } catch {
-      return // a malformed line is never worth crashing the stream for
-    }
-    const entry = this.pending.get(response.id ?? -1)
-    if (!entry) return
-    clearTimeout(entry.timer)
-    this.pending.delete(response.id!)
-    entry.resolve(response)
+    try { response = JSON.parse(line) } catch { return }
+    if (typeof response?.id === 'number') this.settle(response.id, response)
   }
 
-  private dropChild(): void {
-    const child = this.child
+  private settle(id: number, response?: SidecarResponse, error?: Error): void {
+    const entry = this.pending.get(id)
+    if (!entry) return
+    this.pending.delete(id)
+    entry.cleanup()
+    if (error) entry.reject(error)
+    else entry.resolve(response!)
+  }
+
+  private dropChild(child: ChildProcessWithoutNullStreams | undefined, error: Error): void {
+    if (!child || this.child !== child) return
     this.child = undefined
-    if (child === undefined) return
-    for (const [, entry] of this.pending) {
-      clearTimeout(entry.timer)
-      entry.reject(new Error('forge-core restarted; retry the call'))
-    }
-    this.pending.clear()
-    try { child.stdin.end() } catch { /* already dead */ }
-    try { child.kill() } catch { /* already dead */ }
+    this.starting = undefined
+    for (const id of this.pending.keys()) this.settle(id, undefined, error)
+    try { child.stdin.end() } catch { /* already closed */ }
+    try { child.kill() } catch { /* already exited */ }
   }
 }
 
-/** Surface the sidecar's structured error to the model as one actionable line. */
 export class SidecarCallError extends Error {
   constructor(readonly detail: SidecarError) {
     super(`${detail.code}: ${detail.message}${detail.recover ? ` — ${detail.recover}` : ''}`)
   }
 }
 
-/** The data dir the ledger lives under; sidecar and TS agree on this constant. */
 export function forgeDataDir(): string {
   return process.env.DSH_FORGE_DATA_DIR ?? path.join(os.homedir(), '.dsh', 'forge')
 }

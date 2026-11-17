@@ -10,7 +10,7 @@ function pick(value: unknown, keys: readonly string[]): Record<string, EvidenceV
   return Object.fromEntries(keys.filter(key => scalar(source[key])).map(key => [key, source[key] as Scalar]))
 }
 const IDENTITIES = ['id', 'projectId', 'taskId', 'revision', 'taskRevision', 'owner', 'status', 'archived',
-  'batch', 'batchId', 'node', 'file', 'workspace', 'recorded', 'effective', 'applicable', 'persisted', 'provenance', 'linked']
+  'batch', 'batchId', 'node', 'file', 'path', 'workspace', 'recorded', 'effective', 'applicable', 'persisted', 'provenance', 'linked']
 function identity(value: unknown): Record<string, EvidenceValue> {
   const result = pick(value, IDENTITIES), coordination = record(value).coordination
   if (coordination) result.coordination = pick(coordination, ['revision', 'owner', 'evidence'])
@@ -18,10 +18,11 @@ function identity(value: unknown): Record<string, EvidenceValue> {
 }
 
 export function compactionEvidence(tool: string, args: Record<string, unknown>, value: unknown, workspace: string): Record<string, EvidenceValue> | undefined {
-  if (!['ff_edit', 'ff_file', 'ff_history', 'ff_rollback', 'ff_project', 'ff_trace'].includes(tool)) return
+  const canonical = tool === 'forge_govern' ? `ff_${args.action}` : tool.replace(/^forge_/, 'ff_')
+  if (!['ff_edit', 'ff_file', 'ff_history', 'ff_rollback', 'ff_project', 'ff_trace'].includes(canonical)) return
   const source = record(value)
   if (source.error || source.ok === false) return
-  const action = typeof args.action === 'string' ? args.action : tool === 'ff_edit' ? 'edit' : tool
+  const action = typeof args.action === 'string' ? args.action : canonical === 'ff_edit' ? 'edit' : tool
   const request = pick(args, ['action', 'path', 'destination', 'projectId', 'taskId', 'operationId', 'snapshotId',
     'ticket', 'choice', 'batch', 'node', 'detail', 'receiptRef', 'reportId', 'sourceSymbol', 'taskAction', 'nextTaskId'])
   const result = pick(source, ['status', 'ok', 'batch', 'newBatch', 'revertedBatch', 'hash', 'applied', 'skipped',
@@ -37,7 +38,7 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
     const batches = record(source[key]).batches
     if (Array.isArray(batches)) (result[key] as Record<string, EvidenceValue>).batches = batches.filter(scalar)
   }
-  if (Array.isArray(source.files)) result.files = source.files.filter((item): item is string => typeof item === 'string')
+  if (Array.isArray(source.files)) result.files = source.files.map(item => typeof item === 'string' ? item : identity(item))
   if (Array.isArray(source.items)) result.items = source.items.map(item => {
     const row = identity(item), checks = record(item).checks
     if (Array.isArray(checks)) row.checks = checks.map(identity)
@@ -57,9 +58,9 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
   }
   if (Object.keys(payload).length) result.payloadPage = pick(payload, ['complete', 'total', 'returned'])
   const batch = source.newBatch ?? source.batch
-  const mutation = tool === 'ff_edit' && action === 'edit'
-    || tool === 'ff_file' && ['create', 'remove', 'move', 'copy_code', 'move_code'].includes(action)
-    || tool === 'ff_rollback'
+  const mutation = canonical === 'ff_edit' && action === 'edit'
+    || canonical === 'ff_file' && ['create', 'copy', 'remove', 'move', 'copy_code', 'move_code'].includes(action)
+    || canonical === 'ff_rollback'
   return { version: 1, tool, workspace, action, request, result,
     committed: mutation && Number.isSafeInteger(batch) && Number(batch) > 0 && source.dryRun !== true }
 }

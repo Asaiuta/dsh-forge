@@ -6,9 +6,18 @@
  * @module dsh-forge-ng/exec
  */
 
+import path from 'node:path'
+
+export interface WorkingDirectories {
+  ensure(agent: unknown, signal?: AbortSignal): Promise<string>
+}
+
 /** Structural slice of the DSH tool-execution context this shell reads. */
 export interface ForgeExec {
+  /** Resolved once for this invocation through the host's live directory service. */
+  cwd?: string
   agent?: {
+    id?: string
     ctx?: { get(name: string): unknown }
     session?: { header?: { cwd?: string; id?: string } }
     /** Present on the real host agent; optional here — provenance labels
@@ -29,9 +38,18 @@ export interface ToolFailure {
   error: string
 }
 
-/** Same resolution the built-in fs-search tools use. */
+/** Synchronous accessor after the execution guard resolves the live directory. */
 export function workdirOf(exec: ForgeExec | undefined): string {
-  return exec?.agent?.session?.header?.cwd ?? process.cwd()
+  return exec?.cwd ?? exec?.agent?.session?.header?.cwd ?? process.cwd()
+}
+
+export async function resolveWorkdir(exec: ForgeExec | undefined, fallback?: WorkingDirectories): Promise<string> {
+  if (exec?.cwd) return exec.cwd
+  const scoped = exec?.agent?.ctx?.get('workingDirectory') as WorkingDirectories | undefined
+  const service = scoped ?? fallback
+  if (exec?.agent && service?.ensure) return path.resolve(await service.ensure(exec.agent, exec.signal))
+  if (exec?.agent && !exec.agent.session?.header?.cwd) throw new Error('forge: session working directory is unavailable')
+  return path.resolve(workdirOf(exec))
 }
 
 /** Hold DSH's provider locks from write-intent validation through publication. */

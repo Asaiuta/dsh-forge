@@ -4,19 +4,20 @@
  * stay out of the resident schema; this stub forwards every action to the
  * sidecar's govern methods.
  *
- * True dynamic schema mounting (DSH `tools_addition`, dsh-ops semantics) is a
- * cutover step — see the spec §1. The stub already keeps the resident cost at
- * one lean schema while the actions work end-to-end.
+ * True dynamic schema mounting (DSH `tools_addition`, host selection semantics)
+ * is a cutover step — see the spec §1. The stub already keeps the resident cost
+ * at one lean schema while the actions work end-to-end.
  *
  * @module dsh-forge-ng/discovery
  */
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
+import { runRequest } from './requests.ts'
 import { selectGovernPack } from './govern-pack.ts'
 
 const GOVERN_PARAMETERS: ParameterSchemaSpec = {
-  action: { type: 'string', required: true, enum: ['discover', 'history', 'rollback', 'trace', 'project'], description: 'discover: list pack capabilities and parameter summary. history: ledger query. rollback: restore a recorded batch. trace: dependency/impact views. project: private projects/tasks.' },
+  action: { type: 'string', required: true, enum: ['discover', 'history', 'rollback', 'trace', 'project'], description: 'discover: list pack capabilities. history: ledger query. rollback: restore a recorded batch. trace: dependencies. project: private projects/tasks.' },
   // history
   batch: { type: 'integer', description: 'history/rollback: ledger batch number.' },
   pathContains: { type: 'string', description: 'history: list paths containing this substring.' },
@@ -25,9 +26,10 @@ const GOVERN_PARAMETERS: ParameterSchemaSpec = {
   dryRun: { type: 'boolean', description: 'rollback: preview without writing.' },
   // trace
   files: { type: 'array', items: { type: 'string' }, description: 'trace: files to analyze.' },
-  view: { type: 'string', enum: ['dependencies', 'impact', 'ipc', 'exposes', 'ffi'], description: 'trace: evidence view; default dependencies.' },
+  view: { type: 'string', enum: ['dependencies'], description: 'trace: static dependency view.' },
   // project
-  project: { type: 'string', description: 'project: project id.' },
+  projectAction: { type: 'string', enum: ['create', 'task', 'list', 'get'], description: 'project operation; defaults list.' },
+  project: { type: 'string', description: 'Project id for task/get.' },
   task: { type: 'string', description: 'project: task id.' },
   title: { type: 'string', description: 'project: create title.' },
 }
@@ -54,11 +56,12 @@ export function createGovernTool(sidecar: Sidecar) {
       const action = String(args.action ?? 'discover')
       // Any govern call selects the pack: the four full schemas mount via the
       // host's conditional registration and become visible on the NEXT model
-      // step (dsh-ops semantics — selection performs no file action).
+      // step (host selection semantics — selection performs no file action).
       selectGovernPack(exec?.agent)
       try {
-        const { rendered, value } = await sidecar.run({
+        const { rendered, value } = await runRequest(sidecar, {
           method: action,
+          ...(action === 'project' ? { action: args.projectAction ?? 'list' } : {}),
           root: workdirOf(exec),
           ...(args.batch !== undefined ? { batch: args.batch } : {}),
           ...(args.pathContains !== undefined ? { pathContains: args.pathContains } : {}),
@@ -70,7 +73,7 @@ export function createGovernTool(sidecar: Sidecar) {
           ...(args.project !== undefined ? { project: args.project } : {}),
           ...(args.task !== undefined ? { task: args.task } : {}),
           ...(args.title !== undefined ? { title: args.title } : {}),
-        }, exec?.signal)
+        }, exec)
         // rendered rides in the value here: the governance stub returns one-off
         // shapes, so the WeakMap convention buys nothing on this path.
         return { ...value, rendered }

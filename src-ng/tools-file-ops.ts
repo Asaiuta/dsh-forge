@@ -9,15 +9,16 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec, type ToolFailure } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
+import { runRequest } from './requests.ts'
 
 const FILEOPS_PARAMETERS: ParameterSchemaSpec = {
-  action: { type: 'string', required: true, enum: ['create', 'remove', 'move'], description: 'create: write new file (parents auto-made); remove: delete with CAS revision; move: rename, no-clobber destination.' },
+  action: { type: 'string', required: true, enum: ['stat', 'copy', 'create', 'remove', 'move'], description: 'stat: hash/size/permissions without content. copy: raw bytes to absent destination. create: UTF-8 file (parents auto-made). remove/move require source revision.' },
   path: { type: 'string', description: 'Target file, absolute or workspace-relative.' },
   content: { type: 'string', description: 'create only: literal UTF-8 text.' },
-  overwrite: { type: 'boolean', description: 'create/move: allow replacing an existing destination. Default false.' },
-  revision: { type: 'string', description: 'remove/move: required SHA-256 from forge_read; mismatch refuses.' },
-  destination: { type: 'string', description: 'move only: target path; must not exist unless overwrite.' },
-  reason: { type: 'string', description: 'Why; recorded in the ledger. Required.' },
+  overwrite: { type: 'boolean', description: 'create only: allow replacing an existing file. Default false; move never clobbers.' },
+  revision: { type: 'string', description: 'copy/remove/move: required source SHA-256 from stat/read; mismatch refuses.' },
+  destination: { type: 'string', description: 'copy/move: destination must not exist.' },
+  reason: { type: 'string', description: 'Required for mutations; recorded in the ledger. stat needs none.' },
 }
 
 const FILEOPS_SCHEMA = {
@@ -30,6 +31,17 @@ const FILEOPS_SCHEMA = {
     path: { type: 'string' },
     revision: { type: 'string' },
     bytes: { type: 'integer' },
+    created: { type: 'boolean' },
+    overwritten: { type: 'boolean' },
+    parentsMade: { type: 'boolean' },
+    removed: { type: 'boolean' },
+    moved: { type: 'boolean' },
+    copied: { type: 'boolean' },
+    exists: { type: 'boolean' },
+    readonly: { type: 'boolean' },
+    modifiedMs: { type: 'integer' },
+    mode: { type: 'integer' },
+    destination: { type: 'string' },
     notes: { type: 'array', items: { type: 'string' } },
   },
 } as const
@@ -37,13 +49,14 @@ const FILEOPS_SCHEMA = {
 export function createFileOpsTool(sidecar: Sidecar) {
   return {
     name: 'forge_file',
-    description: 'File create/remove/move with ledger records: create makes parents and refuses existing targets unless overwrite; remove/move require the revision from forge_read (CAS). Symbol edits use forge_edit; source reading is forge_read. If a later action is already fully determined, also author <forge_edg>{...}</forge_edg> in reply text beside this call per the HarnessMM author protocol.',
+    description: 'File stat/copy/create/remove/move: stat returns SHA-256 and metadata without content; copy streams binary bytes to an absent destination. Mutations record ledger batches; copy/remove/move require source revision. Replacement preserves permissions/ACL while updating mtime.',
     parameters: FILEOPS_PARAMETERS,
+    hygiene: { keepEmpty: ['content'] },
     output: { schema: FILEOPS_SCHEMA, render: renderStored },
-    isConcurrencySafe: () => false,
+    isConcurrencySafe: (args?: Record<string, unknown>) => args?.action === 'stat',
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       try {
-        const { rendered, value } = await sidecar.run({
+        const { rendered, value } = await runRequest(sidecar, {
           method: 'fileops',
           root: workdirOf(exec),
           action: args.action,
@@ -53,7 +66,7 @@ export function createFileOpsTool(sidecar: Sidecar) {
           ...(args.revision !== undefined ? { revision: args.revision } : {}),
           ...(args.destination !== undefined ? { destination: args.destination } : {}),
           ...(args.reason !== undefined ? { reason: args.reason } : {}),
-        }, exec?.signal)
+        }, exec)
         renderedByValue.set(value, rendered)
         return value
       } catch (error) {

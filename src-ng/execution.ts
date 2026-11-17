@@ -1,7 +1,7 @@
 /** Shared-local provider adapter: policy checks precede byte transactions. */
 import path from 'node:path'
 import { canonicalTarget } from './fs-paths.ts'
-import { workdirOf, type ForgeExec } from './exec.ts'
+import { resolveWorkdir, type WorkingDirectories, type ForgeExec } from './exec.ts'
 
 interface FsTarget { targetKey: unknown; displayPath: string }
 export interface ForgeSandboxPolicy { mode: 'read-only' | 'workspace-write' | 'danger-full-access'; workspaceRoot: string; additionalWritableRoots?: string[] }
@@ -22,7 +22,7 @@ export interface ForgeFsEvents {
   waterfall?(event: 'fs/write-intent', target: FsTarget, actor: unknown, next: () => undefined): Promise<unknown>
   emit?(event: 'fs/observed', target: FsTarget, observation: unknown, actor: unknown): unknown
 }
-export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, events: ForgeFsEvents = {}, hostPolicy?: ForgePolicyService) {
+export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, events: ForgeFsEvents = {}, hostPolicy?: ForgePolicyService, workingDirectories?: WorkingDirectories) {
   return async (exec: ForgeExec | undefined, args: Record<string, unknown>, tool: string): Promise<ForgeExec> => {
     exec?.signal?.throwIfAborted()
     const provider = exec?.agent?.ctx ? exec.agent.ctx.get('fs') as ForgeFileSystem | undefined : hostProvider
@@ -31,7 +31,7 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
     if (typeof provider.resolve !== 'function' || typeof provider.processPath !== 'function' || typeof provider.processPathFromHostPath !== 'function') {
       throw new Error('forge requires a shared-local DSH filesystem provider with native path mapping')
     }
-    const cwd = path.resolve(workdirOf(exec))
+    const cwd = await resolveWorkdir(exec, workingDirectories)
     const policy = provider.sandboxMode === undefined ? undefined : policyService?.resolve({ session: exec?.agent?.session })
     const authorizeNativePaths = async (files: readonly string[]) => {
       for (const file of files) {
@@ -48,7 +48,7 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
     await authorizeNativePaths([cwd])
     for (const key of ['path', 'destination', 'root']) {
       if (typeof args[key] !== 'string' || !String(args[key]).trim()) continue
-      const raw = tool === 'ff_read' && key === 'path' ? String(args[key]).split('#')[0] : String(args[key])
+      const raw = tool === 'forge_read' && key === 'path' ? String(args[key]).split('#')[0] : String(args[key])
       // A glob queries its static directory prefix; never feed wildcards to fs.
       const wildcard = raw.search(/[?*{[]/)
       const prefix = wildcard < 0 ? raw : raw.slice(0, wildcard).replace(/[^\\/]*$/, '') || '.'
@@ -86,7 +86,14 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
         if (current.some((target, i) => target.targetKey !== targets[i].targetKey)) throw new Error('native target changed while waiting for the DSH provider lock')
         await prepareNativeWrite(files)
         exec?.signal?.throwIfAborted()
-        return operation()
+        const result = await operation()
+        if (provider.stat && events.emit) {
+          for (const target of current) {
+            const state = await provider.stat(target)
+            events.emit('fs/observed', target, state ? { kind: 'present', version: state.version } : { kind: 'absent' }, exec)
+          }
+        }
+        return result
       }
       return lock(0)
     }
@@ -107,6 +114,6 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
       // return before the finish check (ABA). DSH's readText uses it too.
       return { path: provider.processPath(target), finish }
     }
-    return { ...exec, authorizeNativePaths, prepareNativeWrite, withNativeWrite, beginNativeRead }
+    return { ...exec, cwd, authorizeNativePaths, prepareNativeWrite, withNativeWrite, beginNativeRead }
   }
 }

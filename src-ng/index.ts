@@ -18,8 +18,9 @@ import { mountGovernPack, type PackHost } from './govern-pack.ts'
 import { installBuiltinWrites, type BuiltinWritesHost } from './builtin-writes.ts'
 import { createExecutionGuard, type ForgeFileSystem, type ForgeFsEvents, type ForgePolicyService } from './execution.ts'
 import { defineForgeTool } from './host.ts'
+import { createReadDedup, type ReadDedupHost } from './read-dedup.ts'
 import { resolveConfig, Config, type NgConfig } from './config.ts'
-import { workdirOf } from './exec.ts'
+import { workdirOf, type WorkingDirectories } from './exec.ts'
 import { NG_GUIDANCE, NG_GUIDANCE_SECTION, NG_GUIDANCE_ORDER } from './guidance.ts'
 
 export const name = 'dsh-forge-ng'
@@ -54,10 +55,13 @@ export async function* apply(ctx: Context & NgHostContext, rawConfig?: unknown) 
   const sidecar = new Sidecar(config.sidecarPath ?? Sidecar.defaultBinary())
   yield () => sidecar.dispose()
 
-  const guard = createExecutionGuard(host.fs, host, optionalService<ForgePolicyService>(host, 'sandboxPolicy'))
+  const guard = createExecutionGuard(host.fs, host, optionalService<ForgePolicyService>(host, 'sandboxPolicy'), optionalService<WorkingDirectories>(host, 'workingDirectory'))
   const owned = new Map<string, unknown>()
+  const readDedup = config.deduplicateReads ? createReadDedup(host as unknown as ReadDedupHost) : undefined
+  if (readDedup) yield () => readDedup.dispose()
   const register = (factory: { name: string } & Record<string, unknown>) => {
-    const definition = defineForgeTool(factory as never, guard, { fs: host.fs, events: host })
+    const original = defineForgeTool(factory as never, guard, { fs: host.fs, events: host })
+    const definition = readDedup?.wrap(original) ?? original
     owned.set(factory.name, definition)
     host.tools.register(definition)
   }
@@ -71,7 +75,7 @@ export async function* apply(ctx: Context & NgHostContext, rawConfig?: unknown) 
     // Conditional mounting: the four full schemas stay invisible until a
     // forge_govern call selects the pack (host `register(def, { when })`).
     // An old host without the options form falls back to stub-only forwarding.
-    const mounted = mountGovernPack(host as unknown as PackHost, sidecar)
+    const mounted = mountGovernPack(host as unknown as PackHost, sidecar, guard)
     if (typeof mounted === 'function') yield () => mounted()
   }
   yield () => { owned.clear() }
@@ -89,11 +93,11 @@ export async function* apply(ctx: Context & NgHostContext, rawConfig?: unknown) 
   }
 
   if (config.statusCommand && host.commands) {
-    yield host.commands.register(createNgStatusCommand(sidecar, owned.size))
+    yield host.commands.register(createNgStatusCommand(sidecar, owned.size, config))
   }
 }
 
-function createNgStatusCommand(sidecar: Sidecar, toolCount: number) {
+function createNgStatusCommand(sidecar: Sidecar, toolCount: number, config: NgConfig) {
   return {
     name: 'forge-ng-status',
     description: '查看 dsh-forge-ng 引擎状态（sidecar 连通性、常驻工具面、内置隐藏）。',
@@ -104,6 +108,7 @@ function createNgStatusCommand(sidecar: Sidecar, toolCount: number) {
       const lines = [
         `dsh-forge-ng ${alive ? 'sidecar: connected' : 'sidecar: UNAVAILABLE（检查 rust_indexer/target/release 构建）'}`,
         `常驻工具：${toolCount}（forge_search / forge_read / forge_edit / forge_file / forge_symbols${toolCount > 5 ? ' + forge_govern' : ''}）`,
+        `重复读取去重：${config.deduplicateReads ? '开启（需要当前模型请求中的原文证据）' : '关闭'}`,
         '协议：forge-core v2（docs/ng-rewrite-spec.md §2）',
       ]
       return { kind: 'success' as const, text: lines.join('\n') }

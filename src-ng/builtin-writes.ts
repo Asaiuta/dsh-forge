@@ -24,7 +24,7 @@ export interface BuiltinWritesHost {
 const replacements = { edit: 'forge_edit', write: 'forge_file', read: 'forge_read', glob: 'forge_search', grep: 'forge_search' } as const
 type Name = keyof typeof replacements
 interface Mask { lift: () => void }
-interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string> }
+interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string>; engineUnavailable?: boolean }
 
 /** Diagnostics share masking readiness; never create an index or write files. */
 function providerReason(agent: Agent, mutates: boolean): string | undefined {
@@ -50,12 +50,10 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
   const entries = new Map<Agent, Entry>()
   const listeners: Array<() => void> = []
   let stopped = false, reconciling = false
-  // Retrieval masks too: read, glob and grep are mounted on both surfaces, so a
-  // retrieval scope that left their built-ins visible paid for two schemas and
-  // answered every question twice.
-  // The ng resident surface always covers all five capabilities.
-  const maskedNames = (): Name[] => Object.keys(replacements) as Name[]
-  const enabled = config.hideBuiltinTools
+  // Masking only affects Native request schemas, not registry authority or
+  // PTC dispatch. Legacy built-ins retain their independent reversible masks.
+  const maskedNames = (): Name[] => config.hideBuiltinTools ? Object.keys(replacements) as Name[] : []
+  const enabled = config.hideBuiltinTools || config.preferForgeTools
   const release = (entry: Entry, name: Name) => {
     const mask = entry.masks.get(name)
     if (mask) { mask.lift(); entry.masks.delete(name) }
@@ -75,7 +73,7 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
         try { common.set(name, providerReason(agent, mutates[name])) } catch { common.set(name, 'filesystem readiness unavailable') }
       }
       for (const name of maskedNames()) {
-        let reason = common.get(name)
+        let reason = entry.engineUnavailable ? 'Forge engine unavailable; fallback retained' : common.get(name)
         try {
           const view = host.tools.view?.(agent)
           const replacement = replacements[name]
@@ -110,7 +108,14 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
     // observer runs synchronously, including before a step collects schemas.
     const off = host.on('internal/dispatch', (_type: unknown, event: string, args: any[]) => {
       if (stopped || reconciling) return
-      if (event === 'agent/disposed') {
+      if (event === 'tools/result') {
+        const [exec, result] = args
+        const agent = exec?.agent as Agent | undefined, entry = agent && entries.get(agent)
+        if (!agent || !entry || !owned.has(exec.name)) return
+        const transportFailure = result?.isError && /forge-core.*(?:binary missing|exited|timed out|startup|disposed|invalid response)/i.test(String(result.error?.message ?? ''))
+        if (transportFailure) { entry.engineUnavailable = true; reconcile(agent) }
+        else if (result && !result.isError && entry.engineUnavailable) { entry.engineUnavailable = false; reconcile(agent) }
+      } else if (event === 'agent/disposed') {
         const agent = args[0]?.agent as Agent, entry = entries.get(agent)
         if (entry) {
           entries.delete(agent)
@@ -127,7 +132,7 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
   }
   return {
     status(agent?: Agent): string {
-      if (!config.hideBuiltinTools) return '内置工具隐藏：关闭'
+      if (!enabled) return '工具路由：关闭'
       if (!host.on) return '内置工具隐藏：宿主缺少生命周期事件，保留内置工具'
       if (agent) reconcile(agent)
       const entry = agent && entries.get(agent)
