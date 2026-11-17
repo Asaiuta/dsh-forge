@@ -30,7 +30,10 @@ jobs:
 
       - run: pnpm run test:settings
 
-      # The integration suites are intentionally not wired in yet. 49 of their
-      # assertions branch on win32/posix paths, and none of them has been run on
-      # Linux, so a red matrix here would say nothing about the code. Probe with
-      # `pnpm test` on a Linux box first, then add the suites group by group.
+      # NG ships a Rust engine; validate its real SDK boundary as well as TS.
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path rust_indexer/Cargo.toml
+      - run: cargo build --locked --manifest-path rust_indexer/Cargo.toml
+      - run: pnpm run test:ng
+        env:
+          DSH_FORGE_NG_SIDECAR: ${{ github.workspace }}/rust_indexer/target/debug/dsh_forge_indexer
