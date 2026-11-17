@@ -50,7 +50,9 @@ interface Host {
   logger?: { warn(text: string): void }
 }
 interface Step { agent: Agent; turn: number; step: number; messages: unknown[]; signal: AbortSignal }
-interface Entry { agent: Agent; turn: number; step: number; revision: number; checkpoint?: string; signal: AbortSignal; controller: HarnessController; close(): void; lastSlowUsage?: number }
+interface WorkingDirectories { ensure(agent: Agent, signal?: AbortSignal): Promise<string> }
+interface DirectoryBinding { service: WorkingDirectories; cwd: string }
+interface Entry { agent: Agent; turn: number; step: number; revision: number; checkpoint?: string; signal: AbortSignal; controller: HarnessController; close(): void; lastSlowUsage?: number; continuation?: { callId: string; directory: DirectoryBinding } }
 
 /** Selector request output cap; the runtime admission gate subtracts it from the slow call's usage. */
 const SELECTOR_MAX_TOKENS = 32
@@ -59,9 +61,9 @@ const SYNTHETIC_THINKING = 'Dispatched by the guarded continuation scheduler: th
 
 export const AUTHOR_INSTRUCTIONS = `HarnessMM executable continuations: before a tool call, check whether any later action is already fully determined (for example, an edit followed by a known validation command). If so, emit <forge_edg>JSON</forge_edg> in ordinary assistant TEXT alongside exactly ONE current tool call. Reasoning-only plans and tool arguments do not submit a graph. If later arguments depend on unseen data, use tools normally.
 Schema: {"version":1,"root":{"action":{"name":"CURRENT_TOOL","args":{}},"accept":[{"path":["isError"],"equals":false}]},"nodes":[{"id":"next","after":["root"],"action":{"name":"NEXT_TOOL","args":{}},"when":[{"node":"root","path":["isError"],"equals":false}],"accept":[{"path":["isError"],"equals":false}],"watches":[]}]}.
-Replace names/args with exact native calls. Use 1..8 nodes in dependency order; unique IDs; after references root or earlier nodes. Each node requires after/when/accept and watches (use [] when unnecessary). Guards compare own-property paths to literal scalars; unknown or false stops reuse. Build/test success must check the actual exit code under value, not only isError. Watches use {"path":"file","sha256":"FULL_RAW_BYTE_SHA256"}, never a short edit hash. New input, changed execution context or cancellation invalidates the graph.
+Replace names/args with exact native calls. Use 1..8 nodes in dependency order; unique IDs; after references root or earlier nodes. Each node requires after/when/accept and watches (use [] when unnecessary). Guards compare own-property paths to literal scalars; unknown or false stops reuse. isError:false means transport success, not business completion. For forge_edit, a committed edit returns value.status:"ok"; value.status:"ticket" (an ambiguous real edit) or value.status:"ambiguous" (an ambiguous preview) has not committed, and value.status:"preview" is usable only for a follow-up that intentionally consumes a dryRun preview. Include reason for real edits. For a batch forge_read, require value.failed:0 and value.successComplete:true only when the next action needs every selection finished successfully; value.complete:false can simply mean another page is needed. For forge_search, require value.scanComplete:true when the next action relies on exhaustive results or exact totals; display truncation or an unfinished result page is not a failed scan. Put the intended business conditions in accept and successor when, rather than universally rejecting partial or paged results. Build/test success must check the actual exit code under value, not only isError. Watches use {"path":"file","sha256":"FULL_RAW_BYTE_SHA256"}, never a short edit hash. New input, changed execution context or cancellation invalidates the graph.
 Use only available outer tools. In PTC each action is a complete literal run_code; returned data is value.result and logs are value.logs. Preserve natural batching: never split a deterministic program or separate independent calls just to create a graph. After context compaction, inspect the retained task and retrieve current Forge state or receipts as needed before authoring a new graph. Checkpoint text does not restore an old graph or grant permission. Omit needless branches; multiple ready nodes can defer. Keep graphs concise, preserve user budgets and finish with normal verification. Graphs certify execution consistency, not task correctness.
-Example — the task is "fix src/sum.ts, then run its tests". While making the real forge_edit call, also emit this in reply text: <forge_edg>{"version":1,"root":{"action":{"name":"forge_edit","args":{"path":"src/sum.ts","steps":[{"find":"return a-b","replaceWith":"return a+b"}]}},"accept":[{"path":["isError"],"equals":false}]},"nodes":[{"id":"verify","after":["root"],"action":{"name":"bash","args":{"command":"node --test src/sum.test.mjs","description":"Run the sum tests"}},"when":[{"node":"root","path":["isError"],"equals":false}],"accept":[{"path":["value","exitCode"],"equals":0}],"watches":[]}]}</forge_edg> plus exactly one tool call whose arguments equal root.action.args verbatim. Omit the envelope whenever a later argument is not yet known.`
+Example — the task is "fix src/sum.ts, then run its tests". A known validation command after an edit is a useful continuation. While making the real forge_edit call, also emit this in reply text: <forge_edg>{"version":1,"root":{"action":{"name":"forge_edit","args":{"path":"src/sum.ts","steps":[{"find":"return a-b","replaceWith":"return a+b"}],"reason":"Fix sum to add both operands"}},"accept":[{"path":["isError"],"equals":false},{"path":["value","status"],"equals":"ok"}]},"nodes":[{"id":"verify","after":["root"],"action":{"name":"bash","args":{"command":"node --test src/sum.test.mjs","description":"Run the sum tests"}},"when":[{"node":"root","path":["isError"],"equals":false},{"node":"root","path":["value","status"],"equals":"ok"}],"accept":[{"path":["value","exitCode"],"equals":0}],"watches":[]}]}</forge_edg> plus exactly one tool call whose arguments equal root.action.args verbatim. Omit the envelope whenever a later argument is not yet known.`
 
 /** One private, exclusive audit file per live turn. Logs are evidence, never replay state. */
 function openAudit(session: string, turn: number): { audit: Audit; close(): void } {
@@ -80,6 +82,18 @@ function openAudit(session: string, turn: number): { audit: Audit; close(): void
     },
     close() { if (!closed) { closed = true; closeSync(fd) } },
   }
+}
+
+/** Bind relative actions to the live host directory; session headers are only startup metadata. */
+async function currentDirectory(agent: Agent, signal: AbortSignal): Promise<DirectoryBinding> {
+  signal.throwIfAborted()
+  const service = agent.ctx.get('workingDirectory') as WorkingDirectories | undefined
+  if (!service || typeof service.ensure !== 'function') throw new Error('working directory service unavailable')
+  const cwd = await service.ensure(agent, signal)
+  signal.throwIfAborted()
+  if (agent.ctx.get('workingDirectory') !== service) throw new Error('working directory service changed')
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw new Error('working directory must be absolute')
+  return { service, cwd: path.resolve(cwd) }
 }
 
 /** Compare raw bytes only when the provider confirms a shared local execution world. */
@@ -151,9 +165,15 @@ export function installHarness(host: Host, config: HarnessConfig, sdk: LlmSdk,
   on('tools/execute', async (exec: { agent?: Agent; parent?: unknown; callId: string; name: string; arguments: Action['args']; signal: AbortSignal }, next: () => Promise<unknown>) => {
     if (exec.parent !== undefined || !exec.callId.startsWith('forge-edg-')) return next()
     const entry = exec.agent ? entries.get(exec.agent.session.id) : undefined
-    if (!entry || entry.agent !== exec.agent || !await entry.controller.beforeDispatch(exec.callId, { name: exec.name, args: exec.arguments }, exec.signal)) {
+    const continuation = entry?.continuation
+    if (!entry || entry.agent !== exec.agent || continuation?.callId !== exec.callId
+      || !await entry.controller.beforeDispatch(exec.callId, { name: exec.name, args: exec.arguments }, exec.signal, async () => {
+        const directory = await currentDirectory(entry.agent, exec.signal)
+        return directory.service === continuation.directory.service && directory.cwd === continuation.directory.cwd
+      })) {
       throw new Error('HarnessMM continuation expired or changed before dispatch; return to reasoning')
     }
+    entry.continuation = undefined
     return next()
   })
   on('tools/result', (exec: { agent?: Agent; parent?: unknown; callId: string; name: string; arguments: Action['args'] }, result: Json) => {
@@ -172,8 +192,11 @@ export function installHarness(host: Host, config: HarnessConfig, sdk: LlmSdk,
       const revision = entry!.revision, boundaryId = randomUUID()
       const available = new Set((options.tools ?? []).map(tool => tool.name))
       let boundary: Boundary | undefined
+      let directory: DirectoryBinding | undefined
       let checkpoint: string | undefined
       try {
+        directory = await currentDirectory(entry!.agent, options.signal)
+        if (entries.get(options.sessionId!) !== entry || entry!.revision !== revision) throw new Error('execution context changed during directory check')
         checkpoint = compactionFingerprint(options.messages)
         if (entry!.checkpoint !== checkpoint) {
           controller.invalidate('compaction-boundary')
@@ -182,7 +205,7 @@ export function installHarness(host: Host, config: HarnessConfig, sdk: LlmSdk,
         }
         boundary = { id: boundaryId, available, signal: options.signal, mode: available.has('run_code') ? 'ptc' : 'native',
         requestHash: requestFingerprint(options),
-        surface: hash({ provider: options.provider, model: options.model, tools: options.tools ?? [],
+        surface: hash({ provider: options.provider, model: options.model, cwd: directory.cwd, tools: options.tools ?? [],
           controls: Object.fromEntries(['reasoningEffort', 'maxTokens', 'temperature', 'stop'].filter(key => options[key] !== undefined).map(key => [key, options[key]])),
           // All non-tool instructions are part of admission, including injected runtime context.
           instructions: options.messages.filter(message => message.role !== 'assistant' && message.role !== 'tool') }) } }
@@ -234,6 +257,7 @@ export function installHarness(host: Host, config: HarnessConfig, sdk: LlmSdk,
       const selected = boundary ? await controller.choose(boundary, choose) : undefined
       options.signal.throwIfAborted()
       if (selected) {
+        entry!.continuation = { callId: selected.callId, directory: directory! }
         const block = { type: 'tool-call', id: selected.callId, name: selected.action.name, arguments: canonical(selected.action.args) }
         // No next(): the registered slow callback is omitted. No fabricated usage.
         // The synthetic reasoning block is replayed verbatim in later history — it

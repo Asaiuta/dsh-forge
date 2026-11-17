@@ -52,7 +52,7 @@ export class HarnessController {
     if (this.state && latest !== lastToolCallId) this.invalidate('history-frontier-changed')
   }
   /** Recheck after host approval, immediately before the original dispatcher runs. */
-  async beforeDispatch(callId: string, action: Action, signal: AbortSignal): Promise<boolean> {
+  async beforeDispatch(callId: string, action: Action, signal: AbortSignal, environment?: () => Promise<boolean>): Promise<boolean> {
     const state = this.state, pending = state?.pending, generation = this.generation
     if (!state || !pending || pending.callId !== callId || !pending.boundary || this.dispatched.has(callId)
       || signal.aborted || canonical(pending.action) !== canonical(action)) return false
@@ -65,6 +65,11 @@ export class HarnessController {
         if (!this.record({ type: 'watch', instance: state.instance, graph: state.hash, node: node.id, boundary: pending.boundary, phase: 'dispatch', watch, matched }) || !matched) {
           this.invalidate('snapshot-changed-before-dispatch'); return false
         }
+      }
+      if (environment) {
+        const matched = await environment()
+        if (signal.aborted || generation !== this.generation) return false
+        if (!matched) { this.invalidate('environment-changed-before-dispatch'); return false }
       }
       if (signal.aborted || generation !== this.generation) return false
       if (!this.record({ type: 'dispatch', instance: state.instance, graph: state.hash, node: node.id, boundary: pending.boundary, requestHash: pending.requestHash, callId, action })) return false

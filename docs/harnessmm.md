@@ -1,6 +1,6 @@
 # HarnessMM 宿主调度器
 
-Forge 现在提供可选的 `dsh-forge/harnessmm` 宿主入口，实现执行图（EDG）、跨工具反馈复用（GDR）和回调替换及证书（CCS）。标准模式和 PTC 共用一个控制器，工具继续由 DSH 原有执行器处理。
+Forge NG 提供可选的 `dsh-forge-ng/harnessmm` 宿主入口，实现执行图（EDG）、跨工具反馈复用（GDR）和回调替换及证书（CCS）。标准模式和 PTC 共用一个控制器，工具继续由 DSH 原有执行器处理。
 
 默认关闭，可在 **设置 → DSH-Forge → HarnessMM** 切换。当前验证针对 DSH Desktop `2.0.22-next` 所带的 `0.2.2-rc.1` SDK。这里完成的是运行时核心机制，尚未证明真实模型生成图的质量、在线 token 节省或费用收益；也没有执行论文中的离线 RSI 训练、验证选择、上下文压缩或最终回答策略优化。最少轮次的操作和提示词见[低成本验收](#低成本验收)。
 
@@ -14,13 +14,13 @@ Forge 现在提供可选的 `dsh-forge/harnessmm` 宿主入口，实现执行图
 
 开关是当前 profile 的设置，同时适用于该 profile 的标准模式和 PTC。切换只重载调度器行，不重载 Forge 工具行。建议在任务之间切换；关闭会撤销作者提示与监听器、丢弃未执行图，不会撤销已完成的文件写入。重新打开设置会读取持久化值。
 
-若开关不可点且提示更新插件，说明宿主尚未加载新版 bundle 的调度器条目。构建源码或刷新客户端本身不等于宿主已更新。若旧试点曾手动 `insert` 同名行，升级时去掉重复插入，保留针对 `dsh-forge-harnessmm` 的配置覆盖。
+若开关不可点且提示更新插件，说明宿主尚未加载新版 bundle 的调度器条目。构建源码或刷新客户端本身不等于宿主已更新。若旧试点曾手动 `insert` 同名行，升级时去掉重复插入，保留针对 `dsh-forge-ng-harnessmm` 的配置覆盖。
 
 高级用户可在 profile 的用户 patch 层覆盖现有行（不要再 `insert` 第二份）：
 
 ```yaml
-- id: dsh-forge-harnessmm
-  name: dsh-forge/harnessmm
+- id: dsh-forge-ng-harnessmm
+  name: dsh-forge-ng/harnessmm
   config:
     enabled: true
     selector: abstain
@@ -44,7 +44,7 @@ Forge 现在提供可选的 `dsh-forge/harnessmm` 宿主入口，实现执行图
 
 `selector: model` 遇到压缩上下文时记录 `compacted-context-requires-reasoning` 并交回主模型，不发送选择请求。这个行为适用于官方压缩及 Blackhole 本地压缩，摘要不能替代完整指令或新增授权。新版 Forge 的外层持久回执通过 `meta.forgeEvidence` 提供批次、任务与操作身份供 Blackhole 本地模式保留；元数据不包含源码正文，PTC 子调用未持久化的回执不会被补造。
 
-插件在现有系统提示末尾加入固定作者协议，避免开启时打断原有前缀。协议要求模型在调用工具前检查是否存在参数已经确定的后续动作；有则在普通 assistant 文本块中输出一次 `<forge_edg>JSON</forge_edg>`，并在该响应中调用恰好一个当前工具。根动作必须逐值匹配这个真实工具调用；图不会从用户消息、工具输出、历史文本或 reasoning 块加载。未提供图就按普通模式运行，并记录 `author-skipped: no-text-envelope`。协议也要求保留自然批处理、用户预算和最终验证。措辞和前缀改进已离线验证，尚未证明真实模型的出图率或在线缓存命中率提高。
+插件仅在启用时于系统提示末尾加入作者协议；普通 `forge_edit` / `forge_file` 描述不包含写图要求，关闭后无需重载工具即可撤掉作者提示。协议要求模型在调用工具前检查是否存在参数已经确定的后续动作；有则在普通 assistant 文本块中输出一次 `<forge_edg>JSON</forge_edg>`，并在该响应中调用恰好一个当前工具。根动作必须逐值匹配这个真实工具调用；图不会从用户消息、工具输出、历史文本或 reasoning 块加载。未提供图就按普通模式运行，并记录 `author-skipped: no-text-envelope`。协议也要求保留自然批处理、用户预算和最终验证。措辞和前缀改进已离线验证，尚未证明真实模型的出图率或在线缓存命中率提高。
 
 图使用以下字段，实际完整示例由 `src/harnessmm-plugin.ts` 中的 `AUTHOR_INSTRUCTIONS` 提供：
 
@@ -60,7 +60,9 @@ Forge 现在提供可选的 `dsh-forge/harnessmm` 宿主入口，实现执行图
 | `accept` | 非空条件数组：`{path,equals}`，定义本节点什么结果可继续复用 |
 | `watches` | 0–8 个 `{path,sha256}` 文件条件；必须使用完整 64 位原始字节 SHA-256 |
 
-条件只支持对象自有字段路径和标量相等比较。路径从 SDK 最终结果开始，例如原生构建工具的 `['value','exitCode']`；`isError:false` 只说明工具传输成功，不能替代构建退出码。未知值与显式 `null` 不等。传输错误、业务成功条件不符或没有就绪节点都会交还原模型。
+条件只支持对象自有字段路径和标量相等比较。路径从 SDK 最终结果开始，例如原生构建工具的 `['value','exitCode']`；`isError:false` 只说明工具传输成功，不能替代业务条件。未知值与显式 `null` 不等。传输错误、业务成功条件不符或没有就绪节点都会交还原模型。
+
+NG 作者协议按后续动作的目的设置条件：实际编辑提交检查 `value.status == 'ok'`；实际编辑歧义返回 `ticket`，预览歧义返回 `ambiguous`，两者都没有提交，不能进入依赖提交的后继；预览可检查 `value.status == 'preview'`，但不得当作已落盘。批读需要全部成功时检查 `value.successComplete == true`；逐页处理可检查 `value.failed == 0`，并保留续页语义，不把 `complete:false` 一律当失败。搜索只有在后继依赖精确全量结论时才要求 `value.scanComplete == true`，正文展示截断与扫描完整性不同。构建/测试仍检查真实退出码。控制器不替作者猜测任务目的，也不擅自重写图里的条件。
 
 作者信封保留在原响应与后续上下文中，不删除或改写供应商的流、usage 或 replay state。因此，作者文本及后续重放会产生真实成本，也可能在对话界面显示。语法闭合不等于语义正确；控制器无法证明作者选定的动作适合当前任务。
 
@@ -76,10 +78,12 @@ Forge 现在提供可选的 `dsh-forge/harnessmm` 宿主入口，实现执行图
 2. `tools/result` 提供经过宿主最终校验的真实结果；控制器绑定调用 ID、参数与结果哈希。
 3. 下一次主 Agent 的 `llm/stream` 边界检查前驱、条件、文件快照、请求目录和上下文。只有宿主标记过的请求可以被替换；标题生成等辅助调用照常执行。
 4. 唯一候选直接选择；多个候选选择 ID 或弃权。选择完成后先预留节点并记录审计，再生成原有工具调用格式，省去此边界的 `next()`。
-5. 原有执行链继续处理工具可见性、策略、审批、取消和输出校验。`tools/execute` 在审批后再次核对快照，并拒绝重复分派同一个替换调用。
+5. 原有执行链继续处理工具可见性、策略、审批、取消和输出校验。`tools/execute` 在审批后再次核对快照，并在最后一次异步检查后复核实时工作目录及目录服务身份；目录漂移、取消或期间出现新输入时拒绝分派。只有这些检查通过才记录 dispatch，未执行的动作不会获得完成证书。同一个替换调用拒绝重复分派。
 6. 已通过分派前检查的动作收到最终工具结果后完成证书绑定。已分派工具的失败仍可证明回调曾被省略，但不会让后续节点继续执行。审批拒绝、未分派、取消或尚未收到结果的预留没有完成证书；其调度事实由 `substitute` 记录。
 
 新用户输入、会话/回合变化、取消、插件卸载、历史末端回退、模型/工具目录/指令变化都会丢弃旧图。模型响应期间到达的新输入也会阻止该响应提交图。状态仅在同一进程、同一 Agent 的一个回合中存活；审计文件从不用于恢复执行，不承诺跨崩溃的 exactly-once。
+
+请求边界将 `workingDirectory.ensure(agent, signal)` 返回的实际目录纳入执行环境指纹，选定动作保存目录及目录服务身份，分派前重新读取核对；不使用仅反映初始目录的 session header。目录服务不可用或返回无效目录时透传正常模型请求，不提交或复用执行图。该检查覆盖选择后、审批等待期间的目录变化；它不把任意外部进程和后续工具内部执行纳入同一事务。
 
 文件快照检查仅支持能够确认共享本地路径的 DSH 文件系统，单文件上限 8 MiB。检查失败或 provider 不支持时交还模型。快照在选择时和分派前各检查一次，但不把任意外部进程、后续工具执行和检查包在同一个文件系统事务里。
 
@@ -113,7 +117,7 @@ $env:DSH_FORGE_HOST_MODULES = '包含原生执行器及搜索工具的当前安�
 node tests/run-augment-host.mjs
 ```
 
-核心契约测试不需要宿主或网络，已纳入默认测试及 CI。宿主测试必须显式提供模块路径，缺失时失败，不会静默跳过。它使用真实 Cordis、AgentLoop、LLM 流协议、原生执行器、Node PTC 子进程、文件系统、Forge 读写和本地构建/测试；模型是本地固定响应适配器，没有上游请求。可用 `DSH_FORGE_HARNESSMM_REPORT` 指定一个尚不存在的 JSON 文件保存原始轨迹。
+核心契约测试不需要宿主或网络，已纳入默认测试及 CI。`pnpm test` 运行 NG 回归与 HarnessMM 核心/运行时回归，需要已构建的 sidecar；`scripts-ng/harnessmm.mjs` 通过真实 NG sidecar、SDK 结果规范化与实际 `installHarness` 事件链验证提交、歧义、预览、批读和读取去重。这里的主模型响应是本地固定流，不产生上游请求。旧版完整 AgentLoop 宿主回归仍使用 `ff_*` 工具，保留为独立的宿主生命周期证据，不能替代 NG 联合验证。宿主测试必须显式提供模块路径，缺失时失败，不会静默跳过。它使用真实 Cordis、AgentLoop、LLM 流协议、原生执行器、Node PTC 子进程、文件系统、Forge 读写和本地构建/测试；模型是本地固定响应适配器，没有上游请求。可用 `DSH_FORGE_HARNESSMM_REPORT` 指定一个尚不存在的 JSON 文件保存原始轨迹。
 
 原生增强差分测试也固定到 `0.2.2-rc.1` 的批次执行 API，显式安装 `NativeToolExecutor`。grep 回归除检查上游 logger 能读取真实 `content`，还断言增强路径实际执行、没有静默回退。无 renderer、空渲染和渲染异常只回退一次；已完成的原生写入保留原结果对象，不会因补渲染而重试。
 
@@ -238,7 +242,7 @@ Get-ChildItem -LiteralPath "$env:USERPROFILE\.dsh\forge\harnessmm" -Filter '*.js
 | 失效边界（新输入/压缩/取消/换向/卸载/历史回退/surface 变化） | compactionFingerprint + confirmHistory + 全部 invalidate 路径 | ✅ |
 | 宿主权限/动作空间不扩大；证书只证 omission | `available` 取自当前请求工具面；分派走原链并在审批后复核 | ✅ |
 | 选择器单 token 解码 + logprob | 32 token `{"id":...}` JSON 请求 | ⚠️ 偏差① |
-| 提高出图率的作者杠杆 | 协议内含完整可模仿实例；`forge_edit`/`forge_file` 描述各带一行触发规则（常驻面 +79 tok，2,502 total） | ✅ |
+| 提高出图率的作者杠杆 | 仅启用时注入完整作者协议与 NG 业务条件示例；普通工具 schema 不携带 EDG 要求，开关与提示生命周期一致 | ✅ |
 | C_removed > C_introduced / 完整任务记账 / break-even | usage 全记入审计；四臂比较协议已写入本文档 | ⚠️ 待在线四臂 |
 | 20/20/60 划分、McNemar/自助法、机制消融 | 评测方法论，非运行时代码；enabled=false 臂 + ineligible-envelope 回归覆盖部分消融 | ⚠️ 待在线 |
 | RSI 离线自改进循环 | 未实现（作者提示仅人工离线修订一次） | ❌ 有意不做 |
