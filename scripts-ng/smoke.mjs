@@ -1,43 +1,30 @@
-/**
- * ng smoke test: sidecar connectivity + one search + one read against this
- * repository. No DSH host needed — exercises the engine path that the shell
- * wraps (docs/ng-rewrite-spec.md §5 targeted verification).
- *
- * Run: node scripts-ng/smoke.mjs
- */
+/** Small engine smoke test; every write and ledger entry stays in an isolated fixture. */
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { Sidecar } from '../src-ng/sidecar.ts'
 
-import { fileURLToPath } from 'node:url'
-const root = fileURLToPath(new URL('..', import.meta.url)).replace(/[\\/]$/, '')
+const root = mkdtempSync(path.join(tmpdir(), 'forge-ng-smoke-'))
+const previousData = process.env.DSH_FORGE_DATA_DIR
+process.env.DSH_FORGE_DATA_DIR = path.join(root, 'ledger')
 const sidecar = new Sidecar(Sidecar.defaultBinary())
-
 try {
-  const alive = await sidecar.ping()
-  if (!alive) throw new Error(`ping failed — ${Sidecar.defaultBinary()} did not answer (build forge-core first: cargo build --release)`)
-  console.log('PING ok')
-
-  const search = await sidecar.call({ method: 'search', what: 'content', pattern: 'protocol v2', root, outputMode: 'content', limit: 10 })
-  console.log('SEARCH rendered (first 400 chars):')
-  console.log((search.rendered ?? JSON.stringify(search.error)).slice(0, 400))
-
-  const read = await sidecar.call({ method: 'read', path: 'src-ng/sidecar.ts', root, offset: 1, limit: 30 })
-  console.log('READ rendered (first 400 chars):')
-  console.log((read.rendered ?? JSON.stringify(read.error)).slice(0, 400))
-
-  // fileops: create -> revision receipt -> remove (CAS), all in a temp subdir
-  const tmpRel = '.ng-smoke-tmp/probe.txt'
-  const created = await sidecar.call({ method: 'fileops', action: 'create', path: tmpRel, root, content: 'ng cutover probe\n', reason: 'smoke' })
-  const rev = created.value?.revision
-  console.log('FILEOPS create:', (created.rendered ?? JSON.stringify(created.error)).slice(0, 160))
-  const removed = rev
-    ? await sidecar.call({ method: 'fileops', action: 'remove', path: tmpRel, root, revision: rev, reason: 'smoke' })
-    : null
-  console.log('FILEOPS remove:', (removed?.rendered ?? JSON.stringify(removed?.error ?? { skipped: 'no revision' })).slice(0, 160))
-
-  console.log('SMOKE PASS' + ((search.rendered && read.rendered) ? '' : ' (with engine errors printed above)'))
-} catch (error) {
-  console.error('SMOKE FAIL:', error instanceof Error ? error.message : error)
-  process.exitCode = 1
+  assert.equal(await sidecar.ping(), true)
+  const created = await sidecar.run({ method: 'fileops', action: 'create', path: 'probe.ts', root,
+    content: 'export const smoke_probe = 1;\n', reason: 'smoke' })
+  assert.equal(created.value.status, 'ok')
+  const search = await sidecar.run({ method: 'search', what: 'content', mode: 'plain', pattern: 'smoke_probe', root, rel: 'probe.ts' })
+  assert.equal(search.value.items.length, 1)
+  const read = await sidecar.run({ method: 'read', path: path.join(root, 'probe.ts'), root })
+  assert.equal(read.value.items[0].revision, created.value.revision)
+  const removed = await sidecar.run({ method: 'fileops', action: 'remove', path: 'probe.ts', root,
+    revision: created.value.revision, reason: 'smoke cleanup' })
+  assert.equal(removed.value.removed, true)
+  console.log('SMOKE PASS — ping, create, search, read revision, remove')
 } finally {
   sidecar.dispose()
+  if (previousData === undefined) delete process.env.DSH_FORGE_DATA_DIR
+  else process.env.DSH_FORGE_DATA_DIR = previousData
+  rmSync(root, { recursive: true, force: true })
 }
