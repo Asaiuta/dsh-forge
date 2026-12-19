@@ -959,70 +959,75 @@ scenario('20', 'prompt 面（常驻 schema + 引导，o200k）',
     st.detail.metrics = m
   },
   async (st) => {
-    const { resident, postDiscover } = await ngPromptSurface()
-    check(resident.schemas.length === 6, `5 resident tools plus govern stub expected, got ${resident.schemas.length}`)
-    check(resident.schemas.some((s) => s.name === 'forge_govern'), 'govern stub schema present')
-    check(postDiscover.schemas.length === resident.schemas.length + 4, 'discover admits four additional schemas')
+    const dynamic = await ngPromptSurface(true)
+    const initial = dynamic.initial
+    check(initial.schemas.some(schema => schema.name === 'forge_discover'), 'discovery stub is resident')
+    check(!initial.schemas.some(schema => schema.name === 'forge_file'), 'file operations are deferred initially')
+    const loaded = await dynamic.discover()
+    check(loaded.tools.includes('forge_file') && loaded.tools.includes('forge_history'), 'requested packs load on the next step')
+    const after = dynamic.measureLoaded()
+    const legacy = await ngPromptSurface(false)
     st.detail = {
-      schemas: resident.schemas.length,
-      ...resident.metrics,
-      residentTokens: resident.metrics.nativeTokens + resident.metrics.guidanceTokens,
-      residentBytes: resident.metrics.nativeBytes + resident.metrics.guidanceBytes,
-      postDiscover: {
-        schemas: postDiscover.schemas.length,
-        ...postDiscover.metrics,
-        tokens: postDiscover.metrics.nativeTokens + postDiscover.metrics.guidanceTokens,
-        bytes: postDiscover.metrics.nativeBytes + postDiscover.metrics.guidanceBytes,
-      },
+      initial: { schemas: initial.schemas.length, ...initial.metrics, tokens: initial.metrics.nativeTokens + initial.metrics.guidanceTokens },
+      loaded: { schemas: after.schemas.length, ...after.metrics, tokens: after.metrics.nativeTokens + after.metrics.guidanceTokens },
+      legacyStatic: { schemas: legacy.initial.schemas.length, ...legacy.initial.metrics,
+        tokens: legacy.initial.metrics.nativeTokens + legacy.initial.metrics.guidanceTokens },
     }
-    st.tokens = st.detail.residentTokens
-    st.renderedBytes = st.detail.residentBytes
+    st.tokens = st.detail.initial.tokens
+    st.renderedBytes = initial.metrics.nativeBytes + initial.metrics.guidanceBytes
+    await dynamic.dispose()
+    await legacy.dispose()
   })
-
-/** New-side prompt face: project src-ng definitions + guidance through the SDK. */
-async function ngPromptSurface() {
+/** New-side prompt face, with the real forge_discover tool controlling conditional schemas. */
+async function ngPromptSurface(dynamic) {
   const { promptSdk } = await import(pathToFileURL(path.join(MOTHER, 'scripts', 'prompt-surface.mjs')).href)
   const { apply } = await ngSrc('index')
-  const { selectGovernPack } = await ngSrc('govern-pack')
-  const agent = execAt(NG_ROOT).agent
-  agent.session.header.id = `ng-compare-prompt-${crypto.randomUUID()}`
-  const definitions = []
+  const definitions = new Map()
+  const agentDefinitions = new Map()
   const sections = []
+  const agent = { id: `ng-compare-prompt-${crypto.randomUUID()}`, session: { header: { id: `ng-compare-prompt-${crypto.randomUUID()}`, cwd: NG_ROOT } },
+    ctx: { get: name => name === 'tools' ? scoped : undefined } }
+  const scoped = {
+    register(definition) { agentDefinitions.set(definition.name, definition); return () => { agentDefinitions.delete(definition.name) } },
+    restrict() { return () => {} },
+  }
+  const visibleFor = scope => scope === agent ? new Map([...definitions, ...agentDefinitions]) : new Map(definitions)
+  const tools = {
+    register(definition) { definitions.set(definition.name, definition); return () => { definitions.delete(definition.name) } },
+    restrict() { return () => {} },
+    ...(dynamic ? {
+      visible: visibleFor,
+      names: scope => ({ restrictable: new Set(definitions.keys()),
+        known: new Set([...definitions.keys(), ...(scope === agent ? agentDefinitions.keys() : [])]) }),
+    } : {}),
+  }
   const host = {
-    config: {},
-    tools: { register: (definition, options) => { definitions.push({ definition, when: options?.when }); return () => {} }, get: () => undefined },
-    commands: { register: () => {} },
-    systemPrompt: { section: (s) => { sections.push(s); return () => {} } },
-    get: () => undefined,
-    on: () => () => {},
-    logger: { warn: () => {} },
+    config: {}, tools, commands: { register: () => () => {} },
+    systemPrompt: { section: section => { sections.push(section); return () => {} } },
+    get: () => undefined, on: () => () => {}, logger: { warn: () => {} },
   }
   const disposers = []
-  // src-ng's apply is an async generator (unlike the old plugin's sync one).
   for await (const dispose of apply(host)) if (typeof dispose === 'function') disposers.push(dispose)
-  try {
-    const sdk = await promptSdk()
-    const guidance = sections.map((s) => s.text).filter(Boolean).join('\n\n')
-    const capture = async () => {
-      const admitted = []
-      for (const { definition, when } of definitions) {
-        if (!when || await when({ agent })) admitted.push(definition)
-      }
-      const schemas = admitted.map((d) => sdk.project(d))
-      const native = JSON.stringify(schemas)
-      return {
-        schemas: schemas.map((s) => ({ name: s.name })),
-        metrics: {
-          nativeTokens: tokens(native), nativeBytes: bytes(native),
-          guidanceTokens: tokens(guidance), guidanceBytes: bytes(guidance),
-        },
-      }
+  const sdk = await promptSdk()
+  const guidance = sections.map(section => section.text).filter(Boolean).join('\n\n')
+  const measure = schemas => {
+    const native = JSON.stringify(schemas.map(definition => sdk.project(definition)))
+    return {
+      schemas: schemas.map(definition => ({ name: definition.name })),
+      metrics: { nativeTokens: tokens(native), nativeBytes: bytes(native), guidanceTokens: tokens(guidance), guidanceBytes: bytes(guidance) },
     }
-    const resident = await capture()
-    selectGovernPack(agent)
-    return { resident, postDiscover: await capture() }
-  } finally {
-    for (const dispose of disposers.reverse()) await dispose()
+  }
+  const admitted = () => [...visibleFor(agent).values()]
+  return {
+    initial: measure(admitted()),
+    async discover() {
+      const tool = definitions.get('forge_discover')
+      return tool?.execute({ packs: ['documents', 'symbol_edit', 'file_ops', 'governance'] }, {
+        name: 'forge_discover', agent, cwd: NG_ROOT, signal: AbortSignal.timeout(60_000), token: Symbol('prompt-discovery'),
+      })
+    },
+    measureLoaded: () => measure(admitted()),
+    async dispose() { for (const dispose of disposers.reverse()) await dispose() },
   }
 }
 
@@ -1108,7 +1113,7 @@ function writeReports(oldResults, newResults, totalMs) {
       measurementScope: 'engine-only: direct old tool render vs new sidecar rendered; excludes host SDK normalization, model turns, and caching',
       callUnit: 'tool/protocol invocations, not model turns',
       durationScope: 'one scenario sample including assertions and tokenization; not a latency benchmark',
-      promptScope: 'scenario 20 uses offline SDK input schemas plus guidance; resident and post-discover reported separately',
+      promptScope: 'scenario 20 measures initial Forge discovery schema, after pack discovery, and legacy static fallback through the offline SDK projector',
       oldSide: `mother repo ${MOTHER} (lib/ + src transform-types for ff_read/ff_glob)`,
       newSide: RUN.exePresent ? `forge-core sidecar ${RUN.exe} (protocol v2)` : `skipped: ${EXE_DEFAULT} not built`,
       corpus: `${NG_ROOT} (${countCorpus()} files) + temp copies for write scenarios`,
@@ -1156,8 +1161,8 @@ function writeReports(oldResults, newResults, totalMs) {
   const promptOld = rows.find((r) => r.sc.id === '20')?.old
   const promptNew = rows.find((r) => r.sc.id === '20')?.new
   if (promptOld?.detail?.residentTokens) {
-    md.push(`- 离线常驻 prompt（SDK 输入 schema + 引导，o200k）：旧 full ${promptOld.detail.schemas} 工具 ${promptOld.detail.residentTokens} tok${promptNew?.detail?.residentTokens ? `；新 ${promptNew.detail.schemas} 工具 ${promptNew.detail.residentTokens} tok` : '；新侧待测'}。`)
-    if (promptNew?.detail?.postDiscover) md.push(`- 新侧治理包选中后：${promptNew.detail.postDiscover.schemas} 工具 ${promptNew.detail.postDiscover.tokens} tok；与常驻面分开计量。`)
+    md.push(`- 离线 prompt（SDK 输入 schema + 引导，o200k）：旧 full ${promptOld.detail.schemas} 工具 ${promptOld.detail.residentTokens} tok${promptNew?.detail?.initial?.tokens ? `；新初始 ${promptNew.detail.initial.schemas} 工具 ${promptNew.detail.initial.tokens} tok` : '；新侧待测'}。`)
+    if (promptNew?.detail?.loaded) md.push(`- 新侧按需加载后：${promptNew.detail.loaded.schemas} 工具 ${promptNew.detail.loaded.tokens} tok；旧 SDK 静态回退 ${promptNew.detail.legacyStatic.schemas} 工具 ${promptNew.detail.legacyStatic.tokens} tok。`)
   }
   for (const { sc, old, new: n } of rows) {
     if (!old.pass && old.error) md.push(`- † ${sc.id} ${sc.name}: ${old.error}`)

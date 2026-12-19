@@ -10,7 +10,7 @@
 import { build } from 'esbuild'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, copyFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 mkdirSync('lib', { recursive: true })
 for (const worker of ['eval-worker.cjs', 'eval-worker.py']) copyFileSync(join('src', worker), join('lib', worker))
@@ -132,42 +132,50 @@ if (!clientBundle.includes('require("react/jsx-runtime")')) {
   throw new Error('lib/client.js does not resolve react/jsx-runtime through the shell loader')
 }
 
-const written = new Set(Object.keys(result.metafile.outputs).map((p) => p.replace(/\\/g, '/').replace(/^lib\//, '')))
+const written = new Set([
+  ...Object.keys(result.metafile.outputs).map((p) => p.replace(/\\/g, '/').replace(/^lib\//, '')),
+  'client.js',
+  'client.js.map',
+])
 let pruned = 0
-let stale = 0
-for (const name of readdirSync('lib')) {
-  if (/^chunk-[A-Z0-9]+\.js(?:\.map)?$/.test(name)) {
-    if (!written.has(name)) { unlinkSync(join('lib', name)); pruned++ }
-    continue
+function pruneStaleOutputs(directory = 'lib') {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const file = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      pruneStaleOutputs(file)
+      continue
+    }
+    if (!entry.isFile() || !/\.js(?:\.map)?$/.test(entry.name)) continue
+    const relative = file.slice('lib'.length + 1).replace(/\\/g, '/')
+    if (written.has(relative)) continue
+    unlinkSync(file)
+    pruned++
   }
-  if (!name.endsWith('.js')) continue
-  // The browser half has no `src/client.ts` to compare against — its source is
-  // `src/client/index.tsx`. Without this guard the stale-entry sweep deletes the
-  // page it was just written, and the failure surfaces as a plugin whose row
-  // simply has no Configure button.
-  if (name === 'client.js') continue
-  if (existsSync(join('src', `${name.slice(0, -3)}.ts`))) continue
-  unlinkSync(join('lib', name))
-  if (existsSync(join('lib', `${name}.map`))) unlinkSync(join('lib', `${name}.map`))
-  stale++
 }
+pruneStaleOutputs()
+
+function javascriptFiles(directory = 'lib') {
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const file = join(directory, entry.name)
+    return entry.isDirectory() ? javascriptFiles(file) : entry.isFile() && entry.name.endsWith('.js') ? [file] : []
+  })
+}
+
 let dangling = 0
-for (const name of readdirSync('lib')) {
-  if (!name.endsWith('.js')) continue
-  const text = readFileSync(join('lib', name), 'utf8')
-  for (const match of text.matchAll(/["']\.\/(chunk-[A-Z0-9]+\.js)["']/g)) {
-    if (existsSync(join('lib', match[1]))) continue
-    console.error(`dangling chunk reference: ${name} -> ${match[1]}`)
+for (const file of javascriptFiles()) {
+  const source = readFileSync(file, 'utf8')
+  for (const match of source.matchAll(/(?:from\s*|import\s*\(?\s*)["'](\.{1,2}\/[^"']+\.js)["']/g)) {
+    if (existsSync(resolve(dirname(file), match[1]))) continue
+    console.error(`dangling module reference: ${file} -> ${match[1]}`)
     dangling++
   }
 }
 if (dangling > 0) {
-  console.error(`build produced ${dangling} dangling chunk reference(s)`)
+  console.error(`build produced ${dangling} dangling module reference(s)`)
   process.exitCode = 1
-} else if (pruned > 0 || stale > 0) {
-  console.log(`pruned ${pruned} stale chunk(s), removed ${stale} stale entry output(s)`)
+} else if (pruned > 0) {
+  console.log(`pruned ${pruned} stale build output(s)`)
 }
-
 // The package exports `types` entries under lib/types/*.d.ts; esbuild cannot
 // emit declarations, so run tsc's declaration-only pass after bundling.
 // `tsc` leaves declarations behind when a source module is deleted. Prune

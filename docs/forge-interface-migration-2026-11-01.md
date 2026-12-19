@@ -5,7 +5,7 @@
 
 ## 公开工具名与注册
 
-`retrieval` 默认只注册 `ff_find`、`ff_grep`、`ff_symbols`，共 3 个；`full` 注册下表全部 10 个。内置 `read` / `glob` / `grep` 的增强不增加 Forge 工具数。
+`retrieval` 默认只注册 `ff_find`、`ff_grep`、`ff_symbols`，共 3 个；`full` 注册下表全部 9 个。内置 `read` / `glob` / `grep` 的增强不增加 Forge 工具数。
 
 | 当前公开名 | 旧名（仅供文档/离线 normalize） | 当前职责 |
 |---|---|---|
@@ -18,7 +18,6 @@
 | `ff_history` | `ffhistory` | 列表、快照 diff、验证适用性 |
 | `ff_rollback` | `ffrollback` | 默认预览、显式确认恢复 |
 | `ff_verify` | 无；不恢复 ffcheck plan/run | 独立静态验证 |
-| `ff_project` | 无 | 私有工程、任务、批次关联、报告 |
 
 **仅注册新名，没有运行时旧名 alias。** 离线 normalize helper 用于迁移已保存参数，不在 execute 前自动翻译。`ff_cards`、`ffcheck` 以及 plan/run 宿主执行层已移除，历史记录可读不代表旧工具可调用。注册依据：[src/index.ts](../src/index.ts)、[src/registration.ts](../src/registration.ts)。
 
@@ -54,22 +53,6 @@
 - 不写源码、不制造编辑批次；记录落在私有验证区，输入变化时 stale。`ff_history checks:true` 读取记录时判定与当前适用性，历史 passed 不是当前 passed。
 
 这两个入口均不执行工程 scripts、测试命令或旧 ffcheck host-run。源码：[src/tools-verify.ts](../src/tools-verify.ts)、[src/verification.ts](../src/verification.ts)。
-
-## 工程：不要混淆三层结果
-
-| 层 | 成功结果 | 错误 |
-|---|---|---|
-| `ff_project` 工具 | `{ok:true, action, payload:{project}}`；list 为 `{projects}`，overview 为 `{overview}` | `{ok:false, action, payload:{}, error}` |
-| `projectAction` 服务 | 裸 `Project` / `Project[]` / `ProjectOverview` | 抛异常 |
-| `/forge-projects` HTTP | 顶层 `{ok:true, project}` / `{ok:true, projects}` / `{ok:true, overview}`；GET 单工程同时带 project/overview | `{ok:false,error}`，revision 冲突 HTTP 409 |
-
-工具 output schema 明确包装 `ok/action/payload`；HTTP 不带这层 action/payload，服务更没有 ok 信封。消费工具结果用 `result.payload.project`，消费 HTTP 用 `result.project`。
-
-动作包括 create/list/get/overview/update/task_add/task_update/task_delete/link/unlink/report；每个动作拒绝无关字段。工具非 list 默认 workspace 为会话 cwd；list 省略 workspace 可搜索全部私有存储。HTTP POST 服务没有会话 cwd，需显式 workspace，GET workspace 须绝对路径。
-
-工程状态为 active/review/accepted/archived；任务仅 pending/doing/done/blocked 四态，`note` 为独立字符串字段（默认空），`archived` 也是独立标志。除 create 外的修改须当前 `revision` 乐观锁，成功递增；冲突先重新读取，不用旧 revision 盲重试。
-
-任务删除级联实时批次关联；已生成报告保存当时 summary，不重写历史。报告状态 draft/review/accepted 是 **human workflow**；accepted 要求所有任务（含归档任务）done，但绝不等同 **machine verification passed**。批次关联不能给任务自动盖通过章。实现：[src/tools-project.ts](../src/tools-project.ts)、[src/projects.ts](../src/projects.ts)、[src/http-plugin.ts](../src/http-plugin.ts)。
 
 ## GUI 台账与确认协议
 

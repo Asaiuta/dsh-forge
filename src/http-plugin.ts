@@ -44,12 +44,12 @@ import {
 import { ledgerBatchDetail, ledgerList, ledgerNodeSnapshot, LedgerApiError } from './ledger-api.ts'
 import { createLedgerRollbackService, type LedgerRollbackOptions } from './ledger-rollback.ts'
 import { createExecutionGuard, type ForgeFileSystem, type ForgePolicyService } from './execution.ts'
-import { getProject, listProjects, projectAction, projectPanelOverview, projectPanelTaskAction, type Project } from './projects.ts'
 import { cancelOperation, inspectOperation, listOperationRecords, runOperation } from './operations.ts'
-import { canonicalWorkspace } from './fs-paths.ts'
 import { GitReadError, readGitDiff, readGitStatus } from './git-reader.ts'
 import { readGitReview } from './git-review.ts'
 import { createGitRun, DIFF_SIDE_MAX_BYTES, readWorktreeText, type SubprocessLike } from './git-subprocess.ts'
+import { dshSessionScope, type DshSessionScope } from './dsh-identity.ts'
+import { canonicalWorkspace } from './fs-paths.ts'
 
 export const name = 'dsh-forge-http'
 
@@ -83,6 +83,19 @@ export interface WebServerService {
     path: string
     handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>
   }): () => void
+}
+
+type SessionScopeResolver = (sessionId: unknown) => DshSessionScope
+interface AgentService { list(): unknown[] }
+
+function resolveRequestScope(url: URL, resolve: SessionScopeResolver | undefined) {
+  if (!resolve) throw new LedgerApiError('session-scoped ledger service is unavailable', 503)
+  const scope = resolve(url.searchParams.get('sessionId'))
+  const requestedWorkspace = url.searchParams.get('workspace')
+  if (requestedWorkspace !== null && (!path.isAbsolute(requestedWorkspace) || canonicalWorkspace(requestedWorkspace) !== scope.workspace)) {
+    throw new LedgerApiError('workspace does not match the current session')
+  }
+  return scope
 }
 
 /** One profile row, as `configEditor` addresses it. */
@@ -123,6 +136,15 @@ function send(response: ServerResponse, status: number, payload: unknown): void 
 
 function optionalHostService<T>(host: HttpHostContext, name: string): T | undefined {
   try { return host.get?.(name) as T | undefined } catch { return undefined }
+}
+
+function sessionScopeResolver(host: HttpHostContext): SessionScopeResolver {
+  return sessionId => {
+    const agents = optionalHostService<AgentService>(host, 'agents')
+    if (!agents || typeof agents.list !== 'function') throw new LedgerApiError('DSH Agent 服务不可用', 503)
+    try { return dshSessionScope(sessionId, agents.list()) }
+    catch (error) { throw new LedgerApiError(error instanceof Error ? error.message : String(error)) }
+  }
 }
 
 /** Reject cross-site form/fetch requests and DNS-rebinding Host values. */
@@ -247,7 +269,7 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
  *
  * @returns the request handler.
  */
-export function createLedgerHandler(options: LedgerRollbackOptions = {}) {
+export function createLedgerHandler(options: LedgerRollbackOptions & { resolveSessionScope?: SessionScopeResolver } = {}) {
   const rollback = createLedgerRollbackService(options)
   return async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (request.method !== 'GET' && request.method !== 'POST') {
@@ -257,24 +279,23 @@ export function createLedgerHandler(options: LedgerRollbackOptions = {}) {
     try {
       if (request.method === 'POST') {
         assertMutationRequest(request)
-        const body = await readJson(request)
+        const body = await readJson(request) as Record<string, unknown>
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new LedgerApiError('请求体必须是 JSON 对象')
-        send(response, 200, { ok: true, ...await rollback(body as Record<string, unknown>) })
+        if (!options.resolveSessionScope) throw new LedgerApiError('session-scoped rollback service is unavailable', 503)
+        const scope = options.resolveSessionScope(body.sessionId)
+        send(response, 200, { ok: true, ...await rollback(body, scope) })
         return
       }
       const url = new URL(request.url ?? '/', 'http://localhost')
-      const workspace = url.searchParams.get('workspace') ?? ''
-      if (!path.isAbsolute(workspace)) {
-        send(response, 400, { ok: false, error: 'workspace 必须是绝对路径' })
-        return
-      }
+      const scope = resolveRequestScope(url, options.resolveSessionScope)
+      const workspace = scope.workspace
       const address = url.searchParams.get('node')
       if (address !== null) {
         if (url.searchParams.has('batch')) throw new LedgerApiError('node snapshot and batch detail are exclusive')
         const side = url.searchParams.get('side')
         if (side !== 'before' && side !== 'after') throw new LedgerApiError('side must be before or after')
         let snapshot
-        try { snapshot = ledgerNodeSnapshot(workspace, address, side, Number(url.searchParams.get('offset') ?? '0'), Number(url.searchParams.get('limit') ?? '32768')) }
+        try { snapshot = ledgerNodeSnapshot(workspace, address, side, Number(url.searchParams.get('offset') ?? '0'), Number(url.searchParams.get('limit') ?? '32768'), scope) }
         catch (e) { if (e instanceof LedgerApiError) throw e; throw new LedgerApiError(e instanceof Error ? e.message : String(e)) }
         send(response, 200, { ok: true, snapshot })
         return
@@ -287,7 +308,7 @@ export function createLedgerHandler(options: LedgerRollbackOptions = {}) {
           send(response, 400, { ok: false, error: 'batch 必须是正整数' })
           return
         }
-        const detail = ledgerBatchDetail(workspace, id)
+        const detail = ledgerBatchDetail(workspace, id, scope)
         if (detail === undefined) {
           send(response, 404, { ok: false, error: `没有批次 #${id}` })
           return
@@ -297,10 +318,8 @@ export function createLedgerHandler(options: LedgerRollbackOptions = {}) {
       }
       const rawLimit = Number(url.searchParams.get('limit') ?? '50')
       if (!Number.isSafeInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) throw new LedgerApiError('limit 必须是 1–200 的整数')
-      const filters = Object.fromEntries(['keyword', 'pathContains', 'actor', 'kind', 'cursor', 'projectId', 'taskId', 'file'].flatMap(key => url.searchParams.has(key) ? [[key, url.searchParams.get(key)!]] : []))
-      const unassigned = url.searchParams.get('unassigned')
-      if (unassigned !== null && !['true', 'false'].includes(unassigned)) throw new LedgerApiError('unassigned must be true or false')
-      send(response, 200, { ok: true, ...ledgerList(workspace, { limit: rawLimit, ...filters, ...(unassigned === null ? {} : { unassigned: unassigned === 'true' }) }) })
+      const filters = Object.fromEntries(['keyword', 'pathContains', 'actor', 'kind', 'teamId', 'teamTaskId', 'agentName', 'parentAgentName', 'cursor', 'file'].flatMap(key => url.searchParams.has(key) ? [[key, url.searchParams.get(key)!]] : []))
+      send(response, 200, { ok: true, ...ledgerList(workspace, { limit: rawLimit, ...filters, sessionScope: scope }) })
     } catch (error) {
       send(response, error instanceof LedgerApiError ? error.status : error instanceof ConfigEditError ? 400 : 503, { ok: false, error: error instanceof Error ? error.message : String(error) })
     }
@@ -356,80 +375,25 @@ export function createGitHandler(service: () => SubprocessLike | undefined) {
   }
 }
 
-/** Projects live only in forge's private store; actions retain the shared service validation. */
-interface PanelAgent { session?: { header?: { id?: string; cwd?: string; title?: string } } }
-function projectSessions(workspace: string, agents: readonly PanelAgent[]) {
-  const root = canonicalWorkspace(workspace), sessions = new Map<string, { id: string; label: string }>()
-  for (const agent of agents) {
-    const header = agent.session?.header
-    if (!header?.id || !header.cwd) continue
-    try { if (canonicalWorkspace(header.cwd) === root) sessions.set(header.id, { id: header.id, label: header.title || header.id }) } catch { /* stale host workspace */ }
-  }
-  for (const project of listProjects({ workspace: root })) {
-    const ids = [project.todoSource?.sessionId, ...project.tasks.map(t => t.coordination?.owner)]
-    for (const id of ids) if (id && !sessions.has(id)) sessions.set(id, { id, label: id })
-  }
-  return [...sessions.values()].sort((a, b) => a.label.localeCompare(b.label))
-}
-export function createProjectsHandler(agents: () => readonly PanelAgent[] = () => []) {
+export function createOperationsHandler(resolveSessionScope?: SessionScopeResolver) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     try {
       if (request.method === 'GET') {
-        const url = new URL(request.url ?? '/', 'http://localhost')
-        const workspace = url.searchParams.get('workspace') ?? undefined
-        if (workspace !== undefined && !path.isAbsolute(workspace)) throw new LedgerApiError('workspace 必须是绝对路径')
-        const projectId = url.searchParams.get('projectId')
-        if (projectId !== null) {
-          if (!workspace) throw new LedgerApiError('workspace 是必需的')
-          send(response, 200, { ok: true, project: getProject(workspace, projectId), overview: projectPanelOverview(workspace, projectId), sessions: projectSessions(workspace, agents()) })
-        } else {
-          send(response, 200, { ok: true, projects: listProjects({ workspace, query: url.searchParams.get('query') ?? undefined }) })
-        }
-        return
-      }
-      if (request.method !== 'POST') { send(response, 405, { ok: false, error: '只支持 GET 与 POST' }); return }
-      assertMutationRequest(request)
-      const body = await readJson(request)
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new LedgerApiError('请求体必须是 JSON 对象')
-      const { operationId, ...input } = body as Record<string, unknown>, action = input.action
-      const execute = () => action === 'task_manage'
-        ? projectPanelTaskAction({ ...input, action: 'task_update' }, projectSessions(String(input.workspace), agents()).map(s => s.id))
-        : projectAction(input, undefined, 'forge-projects-http')
-      let result
-      if (operationId !== undefined) {
-        if (['list', 'get', 'overview'].includes(String(action))) throw new LedgerApiError('读取不需要 operationId')
-        const exec = { agent: { session: { header: { cwd: String(input.workspace), id: 'forge-projects-http' } } } }
-        const recorded = await runOperation(operationId, 'ff_project', input, exec, async () => {
-          const project = await execute() as Project
-          return { project: { id: project.id, revision: project.revision }, taskId: input.taskId, taskAction: input.taskAction }
-        })
-        result = getProject(String(input.workspace), (recorded.value as { project: { id: string } }).project.id)
-      } else result = await execute()
-      send(response, 200, { ok: true, ...(action === 'list' ? { projects: result } : action === 'overview' ? { overview: result } : { project: result }) })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      send(response, error instanceof LedgerApiError ? error.status : /revision conflict/i.test(message) ? 409 : 400, { ok: false, error: message })
-    }
-  }
-}
-
-export function createOperationsHandler() {
-  return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    try {
-      if (request.method === 'GET') {
-        const url = new URL(request.url ?? '/', 'http://localhost'), workspace = url.searchParams.get('workspace') ?? ''
-        if (!path.isAbsolute(workspace)) throw new LedgerApiError('workspace 必须是绝对路径')
+        const url = new URL(request.url ?? '/', 'http://localhost'), scope = resolveRequestScope(url, resolveSessionScope), workspace = scope.workspace
         const id = url.searchParams.get('operationId')
-        send(response, 200, { ok: true, ...(id ? inspectOperation(workspace, id, Number(url.searchParams.get('offset') ?? 0), url.searchParams.get('snapshot') ?? undefined)
-          : listOperationRecords(workspace, url.searchParams.get('projectId') ?? undefined, url.searchParams.get('cursor') ?? undefined)) })
+        send(response, 200, { ok: true, ...(id ? inspectOperation(workspace, id, scope.rootSessionId, Number(url.searchParams.get('offset') ?? 0), url.searchParams.get('snapshot') ?? undefined)
+          : listOperationRecords(workspace, scope.rootSessionId, url.searchParams.get('cursor') ?? undefined)) })
         return
       }
       if (request.method !== 'POST') { send(response, 405, { ok: false, error: '只支持 GET 与 POST' }); return }
       assertMutationRequest(request)
       const body = await readJson(request) as Record<string, unknown>
-      if (!body || Array.isArray(body) || body.action !== 'cancel' || Object.keys(body).some(k => !['action', 'workspace', 'operationId'].includes(k))
+      if (!body || Array.isArray(body) || body.action !== 'cancel' || Object.keys(body).some(k => !['action', 'workspace', 'operationId', 'sessionId'].includes(k))
         || typeof body.workspace !== 'string' || !path.isAbsolute(body.workspace)) throw new LedgerApiError('无效的取消请求')
-      send(response, 200, { ok: true, operation: cancelOperation(body.workspace, body.operationId) })
+      if (!resolveSessionScope) throw new LedgerApiError('session-scoped operations service is unavailable', 503)
+      const scope = resolveSessionScope(body.sessionId)
+      if (canonicalWorkspace(body.workspace) !== scope.workspace) throw new LedgerApiError('workspace does not match the current session')
+      send(response, 200, { ok: true, operation: cancelOperation(scope.workspace, body.operationId, scope.rootSessionId) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       send(response, error instanceof LedgerApiError ? error.status : /snapshot changed/.test(message) ? 409 : 400, { ok: false, error: message })
@@ -444,6 +408,7 @@ export function createOperationsHandler() {
  */
 export function apply(ctx: Context): void {
   const host = ctx as unknown as HttpHostContext
+  const resolveSessionScope = sessionScopeResolver(host)
   host.effect(function* () {
     yield host.webServer.register({
       kind: 'exact',
@@ -453,15 +418,14 @@ export function apply(ctx: Context): void {
     yield host.webServer.register({
       kind: 'exact',
       path: LEDGER_PATH,
-      handler: createLedgerHandler({ guard: async (exec, args, tool) => {
+      handler: createLedgerHandler({ resolveSessionScope, guard: async (exec, args, tool) => {
         const provider = optionalHostService<ForgeFileSystem>(host, 'fs')
         if (!provider) throw new LedgerApiError('宿主没有提供 DSH 文件系统', 503)
         const policy = optionalHostService<ForgePolicyService>(host, 'sandboxPolicy')
         return createExecutionGuard(provider, {}, policy)(exec, args, tool)
       } }),
     })
-    yield host.webServer.register({ kind: 'exact', path: '/forge-projects', handler: createProjectsHandler(() => optionalHostService<{ list(): PanelAgent[] }>(host, 'agents')?.list() ?? []) })
-    yield host.webServer.register({ kind: 'exact', path: '/forge-operations', handler: createOperationsHandler() })
+    yield host.webServer.register({ kind: 'exact', path: '/forge-operations', handler: createOperationsHandler(resolveSessionScope) })
     yield host.webServer.register({ kind: 'exact', path: GIT_PATH, handler: createGitHandler(() => optionalHostService<SubprocessLike>(host, 'subprocess')) })
   }, 'dsh-forge: config and ledger routes')
 }

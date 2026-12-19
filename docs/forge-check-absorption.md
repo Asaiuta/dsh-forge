@@ -1,15 +1,15 @@
 # 检查吸收历史与当前验证入口
 
-> 2026-11-05 接口更新：`ff_verify` 已并入 `ff_edit action=verify`，新增 `ff_edit action=eval` 与 `ff_file action=read`，full 为 9 个。以下既有阶段说明保留当时状态；当前契约见 [合并报告](2026-11-05_read-eval-consolidation-report.md)。
+> 2026-11-25 状态更新：Forge 项目管理功能已从新旧实现中移除，full 工具数为 9。以下阶段说明保留当时的决策与观测；当前契约见 [合并报告](2026-11-05_read-eval-consolidation-report.md)。
 日期：2026-10-31；接口状态补记：2026-11-01。依据见 [takeover 评测结果](takeover-eval-result-2026-10-30.md) 与全会话工具调用统计。
 
 ## 当前状态（2026-11-01）
 
-以下「结论」到「复验」保存 10-31 的历史决策与当时观测，旧名仅为历史标签，不是运行时 alias。当前只注册新名，`retrieval` 为 `ff_find / ff_grep / ff_symbols` 共 3 个，`full` 加 `ff_trace / ff_edit / ff_file / ff_history / ff_rollback / ff_verify / ff_project` 共 10 个；详见[接口迁移说明](forge-interface-migration-2026-11-01.md)。
+以下「结论」到「复验」保存 10-31 的历史决策与当时观测，旧名仅为历史标签，不是运行时 alias。当前只注册新名，`retrieval` 为 `ff_find / ff_grep / ff_symbols` 共 3 个，`full` 共 9 个；详见[接口迁移说明](forge-interface-migration-2026-11-01.md)。
 
 `ff_edit verify` 继续给本次实际写入的批次作静态证据；新增 `ff_verify` 可对既有正整数 batch 或单文件 path（二选一）独立验证，不写源码、不制造伪编辑批次。path 只有 syntax 能实际检查，bridge/ipc 无 before 基线时必须 not_run/no_baseline。两种入口都不恢复旧 ffcheck 的 plan/run 宿主执行能力。
 
-验证记录现在有 `ff_edit` 和 `ff_verify` 两个静态生产入口，`ff_history checks:true` 和 GUI 台账读取历史判定与当前适用性。工程报告的 human accepted 不等于 machine passed。`ff_cards` 仍已删除；源码状态、组件测试不等于 GUI 部署或 E2E 验收。
+验证记录可由 `ff_edit` 写入，`ff_history checks:true` 和 GUI 台账读取历史判定与当前适用性。`ff_cards` 仍已删除；源码状态、组件测试不等于 GUI 部署或 E2E 验收。
 
 ## 历史记录（2026-10-31，旧入口不可调用）
 

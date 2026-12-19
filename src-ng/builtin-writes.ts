@@ -1,4 +1,4 @@
-/** Reversible, per-agent masks over inherited write tools. Public SDK APIs only. ng port: forge_* replacement names, fixed resident surface. */
+/** Reversible, per-agent masks over inherited file and shell tools. Public SDK APIs only. */
 import path from 'node:path'
 import { canonicalTarget } from './fs-paths.ts'
 import { workdirOf, type ForgeExec } from './exec.ts'
@@ -7,13 +7,12 @@ import type { ForgeFileSystem, ForgePolicyService } from './execution.ts'
 
 type Agent = NonNullable<ForgeExec['agent']>
 type Definition = { parameters?: { properties?: Record<string, unknown> } }
-interface View {
-  visible: Map<string, Definition>
-  restrictableNames: Set<string>
-  registrations: Map<string, { when?: unknown }>
-}
+type ScopedView = { visible: Map<string, Definition>; restrictable: Set<string> }
 interface Registry {
-  view?(scope: unknown): View
+  // 0.3 scoped registry (visible/names) with the 0.2 view() shape kept for older hosts.
+  visible?(scope: unknown): Map<string, Definition> | undefined
+  names?(scope: unknown): { restrictable?: Set<string> } | undefined
+  view?(scope: unknown): { visible: Map<string, Definition>; restrictableNames: Set<string> } | undefined
   restrict?(filter: { deny: string[] }): () => void
 }
 export interface BuiltinWritesHost {
@@ -21,7 +20,17 @@ export interface BuiltinWritesHost {
   tools: Registry
   on?(event: string, listener: (...args: any[]) => unknown, options?: { global?: boolean; prepend?: boolean }): (() => void) | void
 }
-const replacements = { edit: 'forge_edit', write: 'forge_file', read: 'forge_read', glob: 'forge_search', grep: 'forge_search' } as const
+function scopedView(tools: Registry, scope: unknown): ScopedView | undefined {
+  if (typeof tools.visible === 'function' && typeof tools.names === 'function') {
+    const visible = tools.visible(scope)
+    const names = tools.names(scope)
+    return visible instanceof Map && names?.restrictable instanceof Set ? { visible, restrictable: names.restrictable } : undefined
+  }
+  const view = tools.view?.(scope)
+  return view && view.visible instanceof Map && view.restrictableNames instanceof Set
+    ? { visible: view.visible, restrictable: view.restrictableNames } : undefined
+}
+const replacements = { edit: 'forge_edit', write: 'forge_file', read: 'forge_read', glob: 'forge_search', grep: 'forge_search', pwsh: 'forge_bash' } as const
 type Name = keyof typeof replacements
 interface Mask { lift: () => void }
 interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string>; engineUnavailable?: boolean }
@@ -50,10 +59,10 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
   const entries = new Map<Agent, Entry>()
   const listeners: Array<() => void> = []
   let stopped = false, reconciling = false
-  // Masking only affects Native request schemas, not registry authority or
-  // PTC dispatch. Legacy built-ins retain their independent reversible masks.
-  const maskedNames = (): Name[] => config.hideBuiltinTools ? Object.keys(replacements) as Name[] : []
-  const enabled = config.hideBuiltinTools || config.preferForgeTools
+  // Shell replacement is automatic whenever forge_bash is available in the
+  // agent's registry, independently of the optional file-tool hiding policy.
+  const maskedNames = (): Name[] => config.hideBuiltinTools ? Object.keys(replacements) as Name[] : ['pwsh']
+  const enabled = config.hideBuiltinTools || config.preferForgeTools || owned.has('forge_bash')
   const release = (entry: Entry, name: Name) => {
     const mask = entry.masks.get(name)
     if (mask) { mask.lift(); entry.masks.delete(name) }
@@ -67,28 +76,31 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
     entries.set(agent, entry)
     try {
       const scoped = agent.ctx.get('tools') as Registry | undefined
-      const mutates: Record<Name, boolean> = { edit: true, write: true, read: false, glob: false, grep: false }
       const common = new Map<Name, string | undefined>()
       for (const name of Object.keys(replacements) as Name[]) {
-        try { common.set(name, providerReason(agent, mutates[name])) } catch { common.set(name, 'filesystem readiness unavailable') }
+        // Bash applies its own subprocess sandbox policy; file-provider and
+        // sidecar fallback rules do not control shell visibility.
+        if (name === 'pwsh') continue
+        try { common.set(name, providerReason(agent, name === 'edit' || name === 'write')) } catch { common.set(name, 'filesystem readiness unavailable') }
       }
       for (const name of maskedNames()) {
-        let reason = entry.engineUnavailable ? 'Forge engine unavailable; fallback retained' : common.get(name)
+        let reason = name !== 'pwsh' && entry.engineUnavailable ? 'Forge engine unavailable; fallback retained' : common.get(name)
         try {
-          const view = host.tools.view?.(agent)
+          const view = scopedView(host.tools, agent)
           const replacement = replacements[name]
           if (!view || !scoped?.restrict) reason = 'scoped restriction API unavailable'
-          else if (!owned.has(replacement) || view.visible.get(replacement) !== owned.get(replacement)
-            || view.registrations.get(replacement)?.when !== undefined) reason = `${replacement} unavailable or conditional`
-          else if (!view.restrictableNames.has(name)) reason = view.visible.has(name) ? 'own-scope tool cannot be hidden' : 'built-in absent'
+          else if (!owned.has(replacement) || view.visible.get(replacement) !== owned.get(replacement)) reason = `${replacement} unavailable or conditional`
+          else if (!view.restrictable.has(name)) reason = view.visible.has(name) ? 'own-scope tool cannot be hidden' : 'built-in absent'
           if (reason) { release(entry, name); entry.reasons.set(name, reason); continue }
           // A visible shadow means the existing mask no longer hides this name.
           if (entry.masks.has(name) && !view!.visible.has(name)) { entry.reasons.set(name, 'hidden'); continue }
           release(entry, name)
-          if (!host.tools.view!(agent).visible.has(name)) { entry.reasons.set(name, 'already hidden by another plugin'); continue }
+          const latest = scopedView(host.tools, agent)
+          if (!latest || !latest.visible.has(name)) { entry.reasons.set(name, 'already hidden by another plugin'); continue }
           const lift = scoped!.restrict!({ deny: [name] })
           entry.masks.set(name, { lift })
-          if (host.tools.view!(agent).visible.has(name)) {
+          const masked = scopedView(host.tools, agent)
+          if (!masked || masked.visible.has(name)) {
             release(entry, name)
             entry.reasons.set(name, 'own-scope tool cannot be hidden')
           } else entry.reasons.set(name, 'hidden')
@@ -111,7 +123,11 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
       if (event === 'tools/result') {
         const [exec, result] = args
         const agent = exec?.agent as Agent | undefined, entry = agent && entries.get(agent)
-        if (!agent || !entry || !owned.has(exec.name)) return
+        if (!agent || !entry || !owned.has(exec.name) || exec.name === 'forge_bash') return
+        if (exec.name === 'forge_discover') {
+          if (result && !result.isError) reconcile(agent)
+          return
+        }
         const transportFailure = result?.isError && /forge-core.*(?:binary missing|exited|timed out|startup|disposed|invalid response)/i.test(String(result.error?.message ?? ''))
         if (transportFailure) { entry.engineUnavailable = true; reconcile(agent) }
         else if (result && !result.isError && entry.engineUnavailable) { entry.engineUnavailable = false; reconcile(agent) }

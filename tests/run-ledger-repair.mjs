@@ -8,7 +8,7 @@ const root = mkdtempSync(path.join(fileURLToPath(new URL('..', import.meta.url))
 process.env.DSH_FORGE_DATA_DIR = path.join(root, 'data')
 const { storeFor, putBlob, recordBatch } = await import('../src/ledger.ts')
 const { ledgerList } = await import('../src/ledger-api.ts')
-const { createLedgerHandler, createProjectsHandler, apply } = await import('../src/http-plugin.ts')
+const { createLedgerHandler, apply } = await import('../src/http-plugin.ts')
 let count = 0
 async function test(name, run) { await run(); console.log(`ok ${++count} - ${name}`) }
 const workspace = path.join(root, 'workspace')
@@ -18,10 +18,25 @@ const store = storeFor(workspace)
 function batch(reason = 'repair', actor = 'alice', kind = 'edit', filename = 'a.txt') {
   const before = putBlob(store, Buffer.from('before\n')).id
   const after = putBlob(store, Buffer.from('after\n')).id
-  return recordBatch(store, { reason, actor, kind, nodes: [{ file: filename, op: 'update', before, after, bytes: 6, eol: 'LF', bom: false }] })
+  const child = actor === 'bob'
+  return recordBatch(store, { reason, actor, kind,
+    dsh: { sessionId: actor, agentId: actor, rootSessionId: 'session-root', agentName: child ? 'parser' : 'worker', ...(child ? { parentAgentName: 'lead' } : {}) },
+    nodes: [{ file: filename, op: 'update', before, after, bytes: 6, eol: 'LF', bom: false }] })
 }
 const guard = async exec => ({ ...exec, authorizeNativePaths: async () => {}, withNativeWrite: async (_files, op) => op() })
-const handler = createLedgerHandler({ guard })
+const sessionScope = sessionId => {
+  const other = sessionId === 'session-other'
+  const id = other ? 'session-other' : 'session-root'
+  const agentId = other ? 'agent-other' : 'agent-root'
+  return { sessionId, rootSessionId: id, rootAgentId: agentId, agentName: other ? 'other' : 'lead', workspace: store.root,
+    agent: { id: agentId, session: { header: { id: sessionId, cwd: store.root } } } }
+}
+const resolveSessionScope = sessionId => {
+  if (typeof sessionId !== 'string' || !sessionId) throw new Error('sessionId is required')
+  return sessionScope(sessionId)
+}
+const handlerOptions = { guard, resolveSessionScope }
+const handler = createLedgerHandler(handlerOptions)
 async function call(body, options = {}) {
   const request = Readable.from(body === undefined ? [] : [JSON.stringify(body)])
   request.method = body === undefined ? 'GET' : 'POST'
@@ -32,7 +47,8 @@ async function call(body, options = {}) {
   await (options.handler ?? handler)(request, { writeHead(status) { out.status = status }, end(value) { out.body = JSON.parse(value) } })
   return out
 }
-const previewBody = () => ({ action: 'preview', workspace, selection: { batch: 1 }, reason: 'undo repair' })
+const previewBody = () => ({ action: 'preview', workspace, sessionId: 'session-root', selection: { batch: 1 }, reason: 'undo repair' })
+const confirmBody = token => ({ action: 'confirm', workspace, sessionId: 'session-root', token, reason: 'undo repair' })
 try {
   batch('repair alpha'); batch('other', 'bob', 'external', 'b.txt'); batch('repair beta')
   writeFileSync(file, 'after\n')
@@ -66,13 +82,17 @@ try {
     assert.throws(() => ledgerList(workspace, { cursor: 'bogus' }), /cursor/i)
   })
   await test('HTTP GET passes filters and rejects invalid limits', async () => {
-    const query = `/forge-ledger?workspace=${encodeURIComponent(workspace)}&actor=bob&kind=external`
+    const query = `/forge-ledger?sessionId=session-root&workspace=${encodeURIComponent(workspace)}&actor=bob&kind=external`
     const reply = await call(undefined, { url: query })
     assert.equal(reply.status, 200); assert.deepEqual(reply.body.batches.map(b => b.id), [2])
+    assert.equal(reply.body.batches[0].dsh.agentName, 'parser')
+    assert.equal(reply.body.signers[0].parentAgentName, 'lead')
+    const hidden = await call(undefined, { url: `/forge-ledger?sessionId=session-other&workspace=${encodeURIComponent(workspace)}` })
+    assert.equal(hidden.body.total, 0, 'a different root session cannot list these batches')
     assert.equal((await call(undefined, { url: `${query}&limit=nope` })).status, 400)
   })
   await test('POST without a real host guard fails closed', async () => {
-    assert.equal((await call(previewBody(), { handler: createLedgerHandler() })).status, 503)
+    assert.equal((await call(previewBody(), { handler: createLedgerHandler({ resolveSessionScope }) })).status, 503)
   })
   await test('origin, host, JSON media type and reason are mandatory', async () => {
     for (const headers of [{ origin: 'https://evil.example' }, { origin: undefined }, { host: 'evil.example' }, { 'content-type': 'text/plain' }]) {
@@ -92,7 +112,7 @@ try {
     const response = await call(previewBody())
     writeFileSync(file, 'external change\n')
     const old = readFileSync(store.ledgerFile)
-    const confirmed = await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' })
+    const confirmed = await call(confirmBody(response.body.token))
     assert.equal(confirmed.status, 409, confirmed.body.error)
     assert.equal(readFileSync(file, 'utf8'), 'external change\n'); assert.deepEqual(readFileSync(store.ledgerFile), old)
     writeFileSync(file, 'after\n')
@@ -101,28 +121,32 @@ try {
     let response = await call(previewBody())
     batch('concurrent')
     const old = readFileSync(store.ledgerFile)
-    assert.equal((await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' })).status, 409)
+    assert.equal((await call(confirmBody(response.body.token))).status, 409)
     assert.deepEqual(readFileSync(store.ledgerFile), old)
     response = await call(previewBody())
-    assert.equal((await call({ action: 'confirm', workspace: root, token: response.body.token, reason: 'undo repair' })).status, 409)
+    assert.equal((await call({ ...confirmBody(response.body.token), workspace: root })).status, 400)
   })
   await test('confirmation uses rollback pipeline and consumes token once', async () => {
     const response = await call(previewBody())
-    const body = { action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' }
+    const body = confirmBody(response.body.token)
     const confirmed = await call(body)
     assert.equal(confirmed.status, 200, confirmed.body.error); assert.equal(confirmed.body.result.status, 'applied')
     assert.equal(readFileSync(file, 'utf8'), 'before\n')
     assert.equal(ledgerList(workspace, 1).batches[0].kind, 'rollback')
+    const owned = ledgerList(workspace, { sessionScope: { rootSessionId: 'session-root', rootAgentId: 'agent-root' } })
+    const rollbackBatch = owned.batches.find(batch => batch.kind === 'rollback')
+    assert.equal(rollbackBatch.dsh.rootSessionId, 'session-root')
+    assert.equal(rollbackBatch.dsh.agentName, '父代理 (agent-root)')
     assert.equal((await call(body)).status, 409)
   })
   await test('guard-time races are revalidated inside actual mutation fence', async () => {
     writeFileSync(file, 'after\n')
     let race = false
-    const racing = createLedgerHandler({ guard: async exec => ({ ...exec, authorizeNativePaths: async () => {}, withNativeWrite: async (_files, op) => { if (race) writeFileSync(file, 'racing\n'); return op() } }) })
+    const racing = createLedgerHandler({ ...handlerOptions, guard: async exec => ({ ...exec, authorizeNativePaths: async () => {}, withNativeWrite: async (_files, op) => { if (race) writeFileSync(file, 'racing\n'); return op() } }) })
     const response = await call(previewBody(), { handler: racing })
     race = true
     const old = readFileSync(store.ledgerFile)
-    const confirmed = await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' }, { handler: racing })
+    const confirmed = await call(confirmBody(response.body.token), { handler: racing })
     assert.equal(confirmed.status, 409, confirmed.body.error)
     assert.equal(readFileSync(file, 'utf8'), 'racing\n'); assert.deepEqual(readFileSync(store.ledgerFile), old)
   })
@@ -136,30 +160,19 @@ try {
     rmSync(journal)
   })
   await test('expired rollback tokens and malformed selectors are rejected', async () => {
-    const expiring = createLedgerHandler({ guard, ttlMs: 1, now: () => clock })
+    const expiring = createLedgerHandler({ ...handlerOptions, ttlMs: 1, now: () => clock })
     let clock = 1000
     const response = await call(previewBody(), { handler: expiring })
     clock = 1002
-    assert.equal((await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' }, { handler: expiring })).status, 409)
+    assert.equal((await call(confirmBody(response.body.token), { handler: expiring })).status, 409)
     for (const selection of [{ batch: '1' }, { batch: 1, latest: true }, { throughBatch: -1 }, { latest: true, node: 'b1:n0' }]) {
       assert.equal((await call({ ...previewBody(), selection })).status, 400)
     }
   })
-  await test('project HTTP list/create/overview and revision conflict envelopes', async () => {
-    const projects = createProjectsHandler()
-    const url = `/forge-projects?workspace=${encodeURIComponent(workspace)}`
-    let response = await call(undefined, { handler: projects, url })
-    assert.equal(response.status, 200); assert.deepEqual(response.body.projects, [])
-    response = await call({ action: 'create', workspace, name: 'HTTP project' }, { handler: projects })
-    assert.equal(response.status, 200, response.body.error)
-    const project = response.body.project
-    assert.equal(project.revision, 1)
-    response = await call(undefined, { handler: projects, url: `${url}&projectId=${project.id}` })
-    assert.equal(response.status, 200); assert.equal(response.body.project.id, project.id); assert.equal(typeof response.body.overview, 'object')
-    response = await call({ action: 'update', workspace, projectId: project.id, revision: 2, name: 'bad' }, { handler: projects })
-    assert.equal(response.status, 409)
-    assert.equal((await call({ action: 'create', workspace, name: '' }, { handler: projects })).status, 400)
-    assert.equal((await call({ action: 'create', workspace, name: 'CSRF' }, { handler: projects, headers: { origin: 'http://evil.example' } })).status, 400)
+  await test('rollback tickets cannot cross DSH root sessions', async () => {
+    const response = await call(previewBody())
+    const otherRoot = { ...confirmBody(response.body.token), sessionId: 'session-other' }
+    assert.equal((await call(otherRoot)).status, 409)
   })
   await test('cursor expires and changed page size is rejected', () => {
     const first = ledgerList(workspace, { limit: 1 })
@@ -186,21 +199,21 @@ try {
     }
     apply({
       configEditor: { entries: () => [] },
-      get: name => { reads.push(name); return name === 'fs' ? provider : name === 'sandboxPolicy' ? { resolve: () => ({ mode, workspaceRoot: workspace }) } : undefined },
+      get: name => { reads.push(name); return name === 'fs' ? provider : name === 'sandboxPolicy' ? { resolve: () => ({ mode, workspaceRoot: workspace }) } : name === 'agents' ? { list: () => [sessionScope('session-root').agent] } : undefined },
       webServer: { register: route => { routes.set(route.path, route.handler); return () => {} } },
       effect: setup => { for (const _dispose of setup()) {} },
     })
-    assert.equal(routes.has('/forge-projects'), true)
+    assert.equal(routes.has('/forge-projects'), false)
     const mounted = routes.get('/forge-ledger')
     writeFileSync(file, 'after\n')
     let response = await call(previewBody(), { handler: mounted })
     assert.equal(response.status, 200, response.body.error)
-    let confirmed = await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' }, { handler: mounted })
+    let confirmed = await call(confirmBody(response.body.token), { handler: mounted })
     assert.equal(confirmed.status, 409); assert.equal(readFileSync(file, 'utf8'), 'after\n'); assert.ok(checks > 0)
     assert.ok(reads.includes('fs')); assert.ok(reads.includes('sandboxPolicy'))
     mode = 'workspace-write'
     response = await call(previewBody(), { handler: mounted })
-    confirmed = await call({ action: 'confirm', workspace, token: response.body.token, reason: 'undo repair' }, { handler: mounted })
+    confirmed = await call(confirmBody(response.body.token), { handler: mounted })
     assert.equal(confirmed.status, 200, confirmed.body.error); assert.equal(readFileSync(file, 'utf8'), 'before\n')
   })
 } finally {

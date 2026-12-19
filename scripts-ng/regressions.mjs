@@ -9,13 +9,23 @@ import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { Sidecar } from '../src-ng/sidecar.ts'
 import { defineForgeTool } from '../src-ng/host.ts'
 import { createExecutionGuard } from '../src-ng/execution.ts'
-import { createReadTool, createSearchTool, createEditTool, createSymbolsTool } from '../src-ng/tools.ts'
+import {
+  createReadTool, createDocumentReadTool, createSearchTool, createEditTool, createEditLinesTool, createEditSymbolTool,
+  createReplaceTool, createEditChoiceTool, createSymbolsTool,
+} from '../src-ng/tools.ts'
 import { createFileOpsTool } from '../src-ng/tools-file-ops.ts'
-import { createGovernTool } from '../src-ng/discovery.ts'
-import { mountGovernPack, selectGovernPack } from '../src-ng/govern-pack.ts'
+import { createGovernanceTools } from '../src-ng/govern-pack.ts'
 import { workdirOf } from '../src-ng/exec.ts'
 import { createReadDedup } from '../src-ng/read-dedup.ts'
+import { resolveLedgerAuthor } from '../src-ng/ledger-origin.ts'
+import { runRequest } from '../src-ng/requests.ts'
+import { resolveConfig } from '../src-ng/config.ts'
 import { docxFixture, pdfFixture } from './document-fixtures.mjs'
+
+test('retired profile settings are ignored by the dynamic tool surface', () => {
+  assert.deepEqual(resolveConfig({ toolProfile: 'full', governPack: false }), resolveConfig())
+  assert.deepEqual(resolveConfig({ toolProfile: 'core', governPack: true }), resolveConfig())
+})
 
 const base = mkdtempSync(path.join(tmpdir(), 'forge-ng-host-regression-'))
 const previousData = process.env.DSH_FORGE_DATA_DIR
@@ -36,7 +46,7 @@ function workspace(name) {
   const root = path.join(base, name)
   mkdirSync(root)
   const observed = new Map()
-  const counters = { locks: 0, intents: 0, observations: 0, activeLocks: 0 }
+  const counters = { locks: 0, intents: 0, observations: 0, activeLocks: 0, maxActiveLocks: 0 }
   const provider = {
     resolve: async file => ({ targetKey: path.resolve(file), displayPath: path.resolve(file) }),
     processPath: target => target.displayPath,
@@ -45,6 +55,7 @@ function workspace(name) {
       ? { type: 'file', size: readFileSync(target.displayPath).length, version: hash(readFileSync(target.displayPath)) } : undefined,
     withLock: async (_key, operation) => {
       counters.locks++; counters.activeLocks++
+      counters.maxActiveLocks = Math.max(counters.maxActiveLocks, counters.activeLocks)
       try { return await operation() } finally { counters.activeLocks-- }
     },
   }
@@ -67,9 +78,9 @@ function workspace(name) {
   } }
   const guard = createExecutionGuard(provider, events)
   const definitions = new Map([
-    createReadTool(sidecar, { workdirOf }), createSearchTool(sidecar, { workdirOf }),
-    createEditTool(sidecar, { workdirOf }), createFileOpsTool(sidecar),
-    createSymbolsTool(sidecar, { workdirOf }), createGovernTool(sidecar),
+    createReadTool(sidecar, { workdirOf }), createDocumentReadTool(sidecar, { workdirOf }), createSearchTool(sidecar, { workdirOf }),
+    createEditTool(sidecar, { workdirOf }), createEditLinesTool(sidecar), createEditSymbolTool(sidecar), createReplaceTool(sidecar), createEditChoiceTool(sidecar), createFileOpsTool(sidecar),
+    createSymbolsTool(sidecar, { workdirOf }),
   ].map(factory => [factory.name, defineForgeTool(factory, guard)]))
   async function call(name, args) {
     const definition = definitions.get(name)
@@ -79,6 +90,223 @@ function workspace(name) {
   }
   return { root, agent, guard, call, counters, changeDirectory: next => { cwd = next } }
 }
+
+test('DSH attribution resolves root and child ownership against live Team state', () => {
+  const rootAgent = { id: 'session-root', session: { header: { id: 'session-root', cwd: base } } }
+  const childAgent = { id: 'session-child', session: { header: { id: 'session-child', cwd: base } } }
+  const subagents = {
+    rootOf: agent => agent === childAgent ? rootAgent : rootAgent,
+    namesOf: agent => agent === childAgent ? { self: 'lead/parser', parent: 'lead' } : { self: 'lead' },
+  }
+  rootAgent.ctx = childAgent.ctx = { get: key => key === 'subagents' ? subagents : undefined }
+  const activeTasks = [
+    { id: 'task-1', revision: 3, subject: 'Implement parser', status: 'in_progress', ownerId: childAgent.id },
+    { id: 'task-2', revision: 1, subject: 'Review parser', status: 'pending' },
+  ]
+  const services = {
+    subagents: {
+      rootOf: agent => agent === childAgent ? rootAgent : rootAgent,
+      namesOf: agent => agent === childAgent ? { self: 'lead/parser', parent: 'lead' } : { self: 'lead' },
+    },
+    agentTeams: {
+      enabled: true,
+      isEnabled(agent) { return this.enabled && (agent === childAgent || agent === rootAgent) },
+      listTasks() { return activeTasks },
+      getTask(_agent, id) { return activeTasks.find(task => task.id === id) ?? { id, revision: 1, subject: 'missing', status: 'deleted' } },
+    },
+  }
+
+  const child = resolveLedgerAuthor({ agent: childAgent }, undefined, services)
+  assert.equal(child.actor, 'session-child')
+  assert.deepEqual(child.dsh, {
+    sessionId: 'session-child', agentId: 'session-child', rootSessionId: 'session-root', agentName: 'lead/parser',
+    parentAgentName: 'lead', teamId: 'session-root',
+    task: { id: 'task-1', revision: 3, subject: 'Implement parser', ownerId: 'session-child' },
+  })
+  const root = resolveLedgerAuthor({ agent: rootAgent }, undefined, {
+    ...services,
+    agentTeams: { ...services.agentTeams, listTasks: () => [{ id: 'task-3', revision: 2, subject: 'Root work', status: 'in_progress', ownerId: rootAgent.id }] },
+  })
+  assert.equal(root.dsh.agentName, 'lead')
+  assert.equal(root.dsh.task.ownerId, rootAgent.id)
+
+  const multiple = { ...services, agentTeams: { ...services.agentTeams,
+    listTasks: () => [...activeTasks, { id: 'task-3', revision: 1, subject: 'Second', status: 'in_progress', ownerId: childAgent.id }] } }
+  assert.throws(() => resolveLedgerAuthor({ agent: childAgent }, undefined, multiple), /pass teamTaskId/)
+  assert.equal(resolveLedgerAuthor({ agent: childAgent }, 'task-1', multiple).dsh.task.id, 'task-1')
+  assert.throws(() => resolveLedgerAuthor({ agent: childAgent }, 'task-1', {
+    ...services, agentTeams: { ...services.agentTeams, enabled: false },
+  }), /disabled/)
+  assert.throws(() => resolveLedgerAuthor({ agent: childAgent }, 'task-1', {
+    ...services, agentTeams: { ...services.agentTeams, getTask: () => ({ ...activeTasks[0], status: 'completed' }) },
+  }), /in progress/)
+  assert.throws(() => resolveLedgerAuthor({ agent: childAgent }, 'task-1', {
+    ...services, agentTeams: { ...services.agentTeams, getTask: () => ({ ...activeTasks[0], ownerId: rootAgent.id }) },
+  }), /owned by the current Agent/)
+})
+
+test('file mutation RPC records the resolved actor and Team task origin', async () => {
+  const agent = { id: 'session-child', session: { header: { id: 'session-child', cwd: base } } }
+  const root = { id: 'session-root', session: { header: { id: 'session-root', cwd: base } } }
+  const subagents = { rootOf: () => root, namesOf: () => ({ self: 'lead/parser', parent: 'lead' }) }
+  agent.ctx = root.ctx = { get: key => key === 'subagents' ? subagents : undefined }
+  const services = {
+    subagents: { rootOf: () => root, namesOf: () => ({ self: 'lead/parser', parent: 'lead' }) },
+    agentTeams: {
+      isEnabled: () => true,
+      listTasks: () => [],
+      getTask: (_agent, id) => ({ id, revision: 7, subject: 'Parser changes', status: 'in_progress', ownerId: agent.id }),
+    },
+  }
+  let received
+  const sidecarStub = { async run(request) {
+    if (request.method === 'recoveryTargets') return { rendered: '', value: { files: [] } }
+    received = request
+    return { rendered: '', value: { status: 'ok' } }
+  } }
+  const exec = { cwd: base, agent, signal: new AbortController().signal, withNativeWrite: (_files, operation) => operation() }
+  await runRequest(sidecarStub, { method: 'fileops', action: 'create', path: 'new.txt', reason: 'create', teamTaskId: 'task-7' }, exec, services)
+  assert.equal(received.actor, 'session-child')
+  assert.equal(received.teamTaskId, undefined)
+  assert.deepEqual(received.dsh, {
+    sessionId: 'session-child', agentId: 'session-child', rootSessionId: 'session-root', agentName: 'lead/parser',
+    parentAgentName: 'lead', teamId: 'session-root',
+    task: { id: 'task-7', revision: 7, subject: 'Parser changes', ownerId: 'session-child' },
+  })
+})
+
+test('rollback uses one strict-safe target and pins apply to a preview plan', async () => {
+  const received = []
+  const written = []
+  const sidecarStub = { async run(request) {
+    if (request.method === 'recoveryTargets') return { rendered: '', value: { files: [] } }
+    received.push(request)
+    if (request.dryRun === true) return { rendered: '', value: {
+      status: 'plan', planRevision: 'plan-1100', items: [{ file: 'a.ts', action: 'restore' }],
+    } }
+    return { rendered: '', value: { status: 'applied' } }
+  } }
+  const agent = { id: 'session-root', session: { header: { id: 'session-root', cwd: base } } }
+  const exec = {
+    cwd: base,
+    agent,
+    signal: new AbortController().signal,
+    withNativeWrite: async (files, operation) => { written.push(...files); return operation() },
+  }
+
+  await runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'preview', target: 'batch:1100',
+    reason: 'strict selector regression',
+  }, exec)
+  assert.equal(received[0].batch, 1100)
+  assert.equal(received[0].dryRun, true)
+
+  await assert.rejects(() => runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'preview', target: 'batch:1100', batch: 0,
+    reason: 'obsolete selector regression',
+  }, exec), /target as its only selector/)
+  assert.equal(received.length, 1)
+
+  await assert.rejects(() => runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'apply', target: 'batch:1100', reason: 'strict selector regression',
+  }, exec), /apply requires planRevision/)
+  assert.equal(received.length, 1)
+
+  await assert.rejects(() => runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'apply', target: 'batch:1100', planRevision: 'stale-plan',
+    reason: 'strict selector regression',
+  }, exec), /changed since preview/)
+  assert.equal(received.filter(request => request.dryRun === false).length, 0)
+  assert.deepEqual(written, [])
+
+  const applied = await runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'apply', target: 'batch:1100', planRevision: 'plan-1100',
+    reason: 'strict selector regression',
+  }, exec)
+  assert.equal(applied.value.status, 'applied')
+  assert.equal(received.at(-2).batch, 1100)
+  assert.equal(received.at(-2).dryRun, true)
+  assert.equal(received.at(-1).batch, 1100)
+  assert.equal(received.at(-1).dryRun, false)
+  assert.equal(received.at(-1).expectedPlan, 'plan-1100')
+  assert.deepEqual(written, [path.resolve(base, 'a.ts')])
+
+  await runRequest(sidecarStub, {
+    method: 'rollback', rollbackMode: 'preview', target: 'through:0', reason: 'initial-state preview',
+  }, exec)
+  assert.equal(received.at(-1).throughBatch, 0)
+  assert.equal(received.at(-1).dryRun, true)
+})
+
+test('a Team task is revalidated inside the host write lock and previews omit ledger metadata', async () => {
+  const agent = { id: 'session-child', session: { header: { id: 'session-child', cwd: base } } }
+  const rootAgent = { id: 'session-root', session: { header: { id: 'session-root', cwd: base } } }
+  const subagents = { rootOf: () => rootAgent, namesOf: () => ({ self: 'lead/worker', parent: 'lead' }) }
+  agent.ctx = rootAgent.ctx = { get: key => key === 'subagents' ? subagents : undefined }
+  let currentTask = { id: 'task-9', revision: 1, subject: 'Implement', status: 'in_progress', ownerId: agent.id }
+  let reads = 0
+  let dispatched = false
+  const services = {
+    agentTeams: { isEnabled: () => true, listTasks: () => [currentTask], getTask: () => { reads++; return currentTask } },
+  }
+  const exec = { cwd: base, agent, signal: new AbortController().signal, withNativeWrite: (_files, operation) => {
+    currentTask = { ...currentTask, status: 'completed', revision: 2 }
+    return operation()
+  } }
+  const sidecarStub = { async run(request) {
+    if (request.method === 'recoveryTargets') return { rendered: '', value: { files: [] } }
+    dispatched = true
+    return { rendered: '', value: { status: 'ok' } }
+  } }
+  await assert.rejects(() => runRequest(sidecarStub, { method: 'fileops', action: 'create', path: 'stale.txt', reason: 'stale', teamTaskId: 'task-9' }, exec, services), /in progress/)
+  assert.equal(dispatched, false)
+  assert.ok(reads >= 2)
+
+  const previewRequests = []
+  await runRequest({ async run(request) {
+    if (request.method === 'recoveryTargets') return { rendered: '', value: { files: [] } }
+    previewRequests.push(request)
+    return { rendered: '', value: {} }
+  } },
+    { path: path.join(base, 'preview.txt'), steps: [], method: 'edit', dryRun: true, reason: 'preview' }, exec, {})
+  assert.equal(previewRequests[0].actor, undefined)
+  assert.equal(previewRequests[0].dsh, undefined)
+})
+
+test('pending transaction targets are authorized and locked before reads recover them', async () => {
+  const root = path.join(base, 'pending-recovery')
+  mkdirSync(root)
+  const target = path.join(root, 'target.txt')
+  const sequence = []
+  const requests = []
+  const sidecarStub = { async run(request) {
+    requests.push(request)
+    if (request.method === 'recoveryTargets') return { rendered: '', value: { files: [target] } }
+    if (request.method === 'fileops' && request.action === 'recover') {
+      sequence.push('recover')
+      return { rendered: 'recovered', value: { status: 'recovered', files: [target], restored: [target] } }
+    }
+    if (request.method === 'read') {
+      sequence.push('read')
+      return { rendered: 'read', value: { items: [], complete: true, total: 0 } }
+    }
+    throw new Error(`unexpected ${request.method}`)
+  } }
+  const authorized = []
+  const locked = []
+  const exec = {
+    cwd: root,
+    signal: new AbortController().signal,
+    authorizeNativePaths: async files => { authorized.push(...files) },
+    withNativeWrite: async (files, operation) => { locked.push([...files]); return operation() },
+  }
+
+  await runRequest(sidecarStub, { method: 'read', path: 'target.txt' }, exec)
+  assert.deepEqual(authorized, [target])
+  assert.deepEqual(locked, [[target]])
+  assert.deepEqual(sequence, ['recover', 'read'])
+  assert.deepEqual(requests.find(request => request.action === 'recover').expectedTargets, [target])
+})
 
 test('live cwd, native read rendering and aggregate search survive real SDK normalization', async () => {
   const ws = workspace('read')
@@ -96,10 +324,49 @@ test('live cwd, native read rendering and aggregate search survive real SDK norm
   }
   const name = await ws.call('forge_search', { what: 'name', pattern: 'sample' })
   assert.equal(name.value.items[0].path, 'sample.ts')
+  const padded = await ws.call('forge_search', { what: 'content', pattern: '', patterns: ['alpha', 'beta'],
+    mode: 'auto', path: '', glob: [], multiline: false, beforeContext: 0, afterContext: 0,
+    outputMode: 'content', limit: 0, cursor: null })
+  assert.equal(padded.value.items.length, 2)
+  const batchPadded = await ws.call('forge_read', { path: '', files: [
+    { path: 'sample.ts', startLine: 0, endLine: null },
+  ], format: 'text', offset: 0, limit: 0, cursor: '' })
+  const unpadded = await ws.call('forge_read', { files: [{ path: 'sample.ts' }] })
+  assert.deepEqual(batchPadded.value, unpadded.value)
+  assert.match(batchPadded.value.items[0].text, /const beta/)
   const next = path.join(ws.root, 'changed'); mkdirSync(next)
   writeFileSync(path.join(next, 'sample.ts'), 'export const newDirectory = true;\n')
   ws.changeDirectory(next)
   assert.match((await ws.call('forge_read', { path: 'sample.ts' })).content[0].text, /newDirectory/)
+})
+
+test('batch read range errors identify the selection and preserve absolute inclusive coordinates', async () => {
+  const ws = workspace('read-range-error')
+  const args = { cursor: '', files: [
+    { path: 'queue_order.rs', startLine: 150, endLine: 235, symbol: '' },
+    { path: 'queue.rs', startLine: 1070, endLine: 290, symbol: '' },
+  ], format: 'text', limit: 400, offset: 0, path: '', symbol: '' }
+  const original = structuredClone(args)
+  await assert.rejects(ws.call('forge_read', args), error => {
+    assert.match(error.message, /EPARAM: files\[1\].*queue\.rs.*endLine \(290\).*startLine \(1070\)/)
+    assert.match(error.message, /absolute inclusive line numbers/)
+    assert.match(error.message, /endLine = startLine \+ N - 1/)
+    assert.match(error.message, /offset\/limit do not apply/)
+    return true
+  })
+  assert.deepEqual(args, original)
+
+  // The actual session retry selected 1070-1145, not the swapped or count-derived range.
+  const body = Array.from({ length: 1400 }, (_, i) => `line ${i + 1}`).join('\n')
+  writeFileSync(path.join(ws.root, 'queue_order.rs'), body)
+  writeFileSync(path.join(ws.root, 'queue.rs'), body)
+  const corrected = structuredClone(args)
+  corrected.files[1].endLine = 1145
+  const result = await ws.call('forge_read', corrected)
+  assert.equal(result.value.items.length, 2)
+  assert.equal(result.value.items[0].text, body.split('\n').slice(149, 235).join('\n'))
+  assert.equal(result.value.items[1].text, body.split('\n').slice(1069, 1145).join('\n'))
+  assert.equal(result.value.successComplete, true)
 })
 
 test('read → edit → edit and file operations preserve observations, locks and success receipts', async () => {
@@ -107,13 +374,12 @@ test('read → edit → edit and file operations preserve observations, locks an
   const file = path.join(ws.root, 'sample.ts')
   writeFileSync(file, 'export const alpha = 1;\n')
   const read = await ws.call('forge_read', { path: 'sample.ts' })
-  const edited = await ws.call('forge_edit', { path: 'sample.ts', revision: read.value.items[0].revision,
-    steps: [{ find: 'export const alpha = 1;', replaceWith: 'export const alpha = 2;' }], reason: 'first' })
+  const edited = await ws.call('forge_edit', { files: [{ path: 'sample.ts', revision: read.value.items[0].revision, steps: [{ find: 'export const alpha = 1;', text: 'export const alpha = 2;' }] }], reason: 'first' })
   assert.equal(edited.value.status, 'ok')
   assert.ok(Array.isArray(edited.value.reports))
   assert.match(edited.content[0].text, /batch #/)
   assert.equal(edited.meta.forgeEvidence.committed, true)
-  await ws.call('forge_edit', { path: 'sample.ts', steps: [{ find: 'alpha = 2', replaceWith: 'alpha = 3' }], match: 'literal', reason: 'second' })
+  await ws.call('forge_edit', { files: [{ path: 'sample.ts', steps: [{ find: 'alpha = 2', text: 'alpha = 3' }] }], match: 'literal', reason: 'second' })
   assert.match(readFileSync(file, 'utf8'), /alpha = 3/)
   const created = await ws.call('forge_file', { action: 'create', path: 'empty.txt', content: '', reason: 'empty file' })
   assert.equal(created.value.bytes, 0)
@@ -122,9 +388,42 @@ test('read → edit → edit and file operations preserve observations, locks an
   assert.equal(moved.value.moved, true)
   const removed = await ws.call('forge_file', { action: 'remove', path: 'moved.txt', revision: created.value.revision, reason: 'remove' })
   assert.equal(removed.value.removed, true)
+  const recovered = await ws.call('forge_file', { action: 'recover' })
+  assert.equal(recovered.value.status, 'clean')
+  const codeSource = path.join(ws.root, 'code-source.ts')
+  const codeDestination = path.join(ws.root, 'code-destination.ts')
+  await ws.call('forge_file', { action: 'create', path: 'code-source.ts', content: 'export function helper() { return 1; }\nexport function stay() {}\n', reason: 'transfer fixture' })
+  await ws.call('forge_file', { action: 'create', path: 'code-destination.ts', content: 'export function anchor() {}\n', reason: 'transfer fixture' })
+  const transfer = await ws.call('forge_file', {
+    action: 'move_code', path: 'code-source.ts', destination: 'code-destination.ts',
+    sourceSymbol: 'helper', destinationAnchor: 'afterSymbol:anchor', reason: 'move helper',
+  })
+  assert.equal(transfer.value.moved, true)
+  assert.doesNotMatch(readFileSync(codeSource, 'utf8'), /function helper/)
+  assert.match(readFileSync(codeDestination, 'utf8'), /function anchor[\s\S]*function helper/)
+  const paddedFile = { action: 'copy_code', path: 'code-source.ts', destination: 'code-destination.ts',
+    fromLines: 'L1', destinationAnchor: '', overwrite: false, omitLeadingComment: false,
+    indent: 'auto', content: '', sourceSymbol: '', revision: '', destinationRevision: null,
+    reason: 'copy at start', teamTaskId: null }
+  await assert.rejects(ws.call('forge_file', paddedFile), /destinationAnchor is required/)
+  assert.match(readFileSync(codeDestination, 'utf8'), /^export function anchor/)
+  await ws.call('forge_file', { ...paddedFile, destinationAnchor: 'after:0' })
+  assert.match(readFileSync(codeDestination, 'utf8'), /^export function stay/)
+  await assert.rejects(ws.call('forge_file', { action: 'remove', path: 'code-source.ts', overwrite: true }), /overwrite is only valid/)
   assert.ok(ws.counters.locks >= 6)
   assert.ok(ws.counters.intents >= 6)
   assert.ok(ws.counters.observations >= 6)
+  assert.equal(ws.counters.activeLocks, 0)
+})
+
+test('workspace serialization queues writes to different file targets', async () => {
+  const ws = workspace('parallel-writes')
+  const results = await Promise.all([
+    ws.call('forge_file', { action: 'create', path: 'first.txt', content: 'first', reason: 'parallel write' }),
+    ws.call('forge_file', { action: 'create', path: 'second.txt', content: 'second', reason: 'parallel write' }),
+  ])
+  assert.ok(results.every(result => result.value.status === 'ok'))
+  assert.equal(ws.counters.maxActiveLocks, 1)
   assert.equal(ws.counters.activeLocks, 0)
 })
 
@@ -133,79 +432,241 @@ test('per-file CAS and ticket confirmation remain one host mutation', async () =
   for (const [name, text] of [['a.txt', 'one\n'], ['b.txt', 'two\n'], ['amb.txt', 'same\nsame\n']]) writeFileSync(path.join(ws.root, name), text)
   const read = await ws.call('forge_read', { files: [{ path: 'a.txt' }, { path: 'b.txt' }, { path: 'amb.txt' }] })
   const rev = new Map(read.value.items.map(item => [item.path, item.revision]))
-  await ws.call('forge_edit', { files: ['a.txt', 'b.txt'].map((file, index) => ({ path: file, revision: rev.get(file),
-    steps: [{ find: index ? 'two' : 'one', replaceWith: 'changed' }] })), reason: 'batch' })
-  const ticket = await ws.call('forge_edit', { path: 'amb.txt', steps: [{ find: 'same', replaceWith: 'chosen' }], reason: 'choice' })
+  await ws.call('forge_edit', { files: ['a.txt', 'b.txt'].map((file, index) => ({ path: file, revision: rev.get(file), steps: [{ find: index ? 'two' : 'one', text: 'changed' }] })), reason: 'batch' })
+  const ticket = await ws.call('forge_edit', { files: [{ path: 'amb.txt', steps: [{ find: 'same', text: 'chosen' }] }], reason: 'choice' })
   assert.ok(ticket.value.ticket)
-  const done = await ws.call('forge_edit', { ticket: ticket.value.ticket, choice: '1' })
+  const done = await ws.call('forge_edit_choice', { ticket: ticket.value.ticket, choice: '1' })
   assert.equal(done.value.status, 'ok')
+  assert.equal(done.meta.forgeEvidence.committed, true)
   assert.equal(readFileSync(path.join(ws.root, 'amb.txt'), 'utf8').match(/chosen/g).length, 1)
 })
 
-test('strict-upstream step filler is normalized, a non-zero coordinate still fails', async () => {
-  const ws = workspace('filler')
-  writeFileSync(path.join(ws.root, 'a.ts'), 'export const one = 1;\n')
-  writeFileSync(path.join(ws.root, 'b.ts'), 'export const two = 2;\n')
-  await ws.call('forge_read', { files: [{ path: 'a.ts' }, { path: 'b.ts' }] })
-  // What a strict function-schema upstream sends: every declared step property
-  // present, each at its empty/zero form. None of it carries intent.
-  const filler = { start: 0, end: 0, after: 0, text: '', expect: '', inline: false }
-  const single = await ws.call('forge_edit', { path: 'a.ts', reason: 'filler single step',
-    steps: [{ find: 'export const one = 1;', replaceWith: 'export const one = 10;', ...filler }] })
-  assert.equal(single.value.status, 'ok')
-  assert.match(readFileSync(path.join(ws.root, 'a.ts'), 'utf8'), /one = 10/)
-  const batch = await ws.call('forge_edit', { reason: 'filler multi-file batch', files: [
-    { path: 'a.ts', steps: [{ find: 'export const one = 10;', replaceWith: 'export const one = 11;', ...filler }] },
-    { path: 'b.ts', steps: [{ find: 'export const two = 2;', replaceWith: 'export const two = 20;', ...filler }] },
-  ] })
-  assert.equal(batch.value.status, 'ok')
-  assert.match(readFileSync(path.join(ws.root, 'b.ts'), 'utf8'), /two = 20/)
-  // Normalization stops at the default form: a real line coordinate next to find
-  // is still the caller contradicting itself, and the trade stays refused.
-  const misuse = await ws.call('forge_edit', { path: 'a.ts', reason: 'real misuse',
-    steps: [{ find: 'export const one = 11;', replaceWith: 'export const one = 12;', start: 3 }] })
-  assert.match(misuse.value.reason, /cannot use start/)
+test('strict-upstream placeholders are normalized before SDK validation', async () => {
+  const tool = defineForgeTool({
+    name: 'nullable_arguments', description: 'test nullable optional parameters',
+    parameters: {
+      required: { type: 'string', required: true }, optional: { type: 'string' },
+      explicitNull: { type: 'null' },
+      mode: { type: 'string', enum: ['read', 'write'] }, emptyText: { type: 'string' },
+      nested: { type: 'object', additionalProperties: false, properties: {
+        required: { type: 'boolean', required: true }, optional: { type: 'integer' },
+      } },
+      rows: { type: 'array', items: { type: 'object', additionalProperties: false, properties: {
+        id: { type: 'string', required: true }, label: { type: 'string' },
+      } } },
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    hygiene: { keepEmpty: ['emptyText'] },
+    isConcurrencySafe: () => true,
+    async execute(args) {
+      return Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined))
+    },
+  })
+  const input = {
+    required: 'keep', optional: null, explicitNull: null, mode: '', emptyText: '',
+    nested: { required: true, optional: null },
+    rows: [{ id: 'keep', label: null }],
+  }
+  const exec = { agent: { session: { header: { cwd: base } } }, arguments: input,
+    token: Symbol('nullable arguments'), signal: new AbortController().signal }
+  assert.equal(tool.isConcurrencySafe(input), true)
+  const value = await tool.execute(input, exec)
+  const result = sdk.createSuccessResult(exec, tool, value)
+  assert.deepEqual(result.value, {
+    required: 'keep', explicitNull: null, emptyText: '',
+    nested: { required: true }, rows: [{ id: 'keep' }],
+  })
+  assert.match(result.content[0].text, /"explicitNull":null/)
+  await assert.rejects(() => tool.execute({ required: null }, exec), /required/)
 })
 
-test('an empty find filler leaves a numbered range as a range', async () => {
-  const ws = workspace('empty-find-range')
-  writeFileSync(path.join(ws.root, 'c.ts'), 'one\ntwo\nthree\nfour\n')
-  await ws.call('forge_read', { path: 'c.ts' })
-  // The same strict upstream also fills find/replaceWith with '' on a range
-  // step. '' names no locator, so the numbered range must still pick the verb.
-  const filler = { find: '', replaceWith: '', after: 0, inline: false }
-  const replaced = await ws.call('forge_edit', { path: 'c.ts', reason: 'range behind an empty find',
-    steps: [{ start: 2, end: 3, text: 'TWO-THREE', expect: 'two', ...filler }] })
-  assert.equal(replaced.value.status, 'ok')
-  assert.equal(readFileSync(path.join(ws.root, 'c.ts'), 'utf8'), 'one\nTWO-THREE\nfour\n')
+test('focused text edits preserve nullable options, inline matching and empty deletion', async () => {
+  const ws = workspace('focused-text')
+  const file = path.join(ws.root, 'sample.ts')
+  writeFileSync(file, 'export const one = 1;\nexport const two = 2;\n')
+  const read = await ws.call('forge_read', { path: 'sample.ts' })
+  const edited = await ws.call('forge_edit', {
+    files: [{ path: 'sample.ts', revision: read.value.items[0].revision, steps: [{ find: 'one = 1', text: 'one = 10' }] }],
+    match: 'inline', reason: 'inline regression', dryRun: null, receipt: null, teamTaskId: null, allowSyntaxErrors: null,
+  })
+  assert.equal(edited.value.status, 'ok')
+  assert.equal(edited.meta.forgeEvidence.committed, true)
+  assert.equal(edited.meta.forgeEvidence.request.files[0].path, 'sample.ts')
+  const deletion = await ws.call('forge_edit', { files: [{ path: 'sample.ts', revision: null,
+    steps: [{ find: 'export const two = 2;', text: '' }] }], match: null, reason: 'delete block' })
+  assert.equal(deletion.value.status, 'ok')
+  assert.equal(readFileSync(file, 'utf8'), 'export const one = 10;\n')
+  await ws.call('forge_edit', { files: [{ path: 'sample.ts', steps: [{ find: ' = 10', text: '' }] }], match: 'literal', reason: 'delete substring' })
+  assert.equal(readFileSync(file, 'utf8'), 'export const one;\n')
+})
+
+test('line edits retain atomic CAS, original coordinates, previews and no-write validation', async () => {
+  const ws = workspace('focused-lines')
+  for (const file of ['a.txt', 'b.txt']) writeFileSync(path.join(ws.root, file), 'one\ntwo\nthree\nfour\n')
+  const read = await ws.call('forge_read', { files: [{ path: 'a.txt' }, { path: 'b.txt' }] })
+  const revision = read.value.items[0].revision
+  const files = ['a.txt', 'b.txt'].map(path => ({ path, revision, steps: [
+    { target: 'before:1', text: 'header', expect: null },
+    { target: 'lines:2-3', text: 'TWO-THREE', expect: 'two' },
+    { target: 'before:5', text: 'tail', expect: 'four' },
+  ] }))
+  const preview = await ws.call('forge_edit_lines', { files, dryRun: true })
+  assert.equal(preview.value.status, 'preview')
+  assert.equal(preview.meta.forgeEvidence.committed, false)
+  assert.equal(readFileSync(path.join(ws.root, 'a.txt'), 'utf8'), 'one\ntwo\nthree\nfour\n')
+  await assert.rejects(ws.call('forge_edit_lines', { files: [files[0], { ...files[1], revision: '0'.repeat(64) }], reason: 'stale second file' }), /revision/i)
+  assert.equal(readFileSync(path.join(ws.root, 'a.txt'), 'utf8'), 'one\ntwo\nthree\nfour\n')
+  const edited = await ws.call('forge_edit_lines', { files, reason: 'atomic lines' })
+  assert.equal(edited.value.status, 'ok')
+  assert.equal(edited.meta.forgeEvidence.committed, true)
+  for (const file of ['a.txt', 'b.txt']) assert.equal(readFileSync(path.join(ws.root, file), 'utf8'), 'header\none\nTWO-THREE\nfour\ntail\n')
+  const before = readFileSync(path.join(ws.root, 'a.txt'))
+  for (const target of ['lines:1070-290', 'before:0', 'lines:9007199254740992']) {
+    await assert.rejects(ws.call('forge_edit_lines', { files: [{ path: 'a.txt', steps: [{ target, text: '' }] }], reason: 'invalid selector' }), /files\[0\].steps\[0\].target/)
+    assert.deepEqual(readFileSync(path.join(ws.root, 'a.txt')), before)
+  }
+  await ws.call('forge_edit_lines', { files: [{ path: 'a.txt', steps: [{ target: 'lines:1', text: '' }] }], reason: 'remove header' })
+  assert.equal(readFileSync(path.join(ws.root, 'a.txt'), 'utf8'), 'one\nTWO-THREE\nfour\ntail\n')
+})
+
+test('symbol edits keep explicit operations, syntax protection and mutation evidence', async () => {
+  const ws = workspace('focused-symbol')
+  const file = path.join(ws.root, 'source.ts'), original = 'export function alpha() {}\n'
+  writeFileSync(file, original)
+  await ws.call('forge_read', { path: 'source.ts' })
+  const args = { path: 'source.ts', symbol: 'alpha', reason: 'change symbol' }
+  await assert.rejects(ws.call('forge_edit_symbol', { ...args, operation: 'replace', text: '' }), /nonempty text/)
+  const invalid = { ...args, operation: 'replace', text: 'export function alpha( {' }
+  const protectedEdit = await ws.call('forge_edit_symbol', invalid)
+  assert.match(protectedEdit.value.reason, /syntax errors/)
+  assert.equal(readFileSync(file, 'utf8'), original)
+  const preview = await ws.call('forge_edit_symbol', { ...args, operation: 'replace', text: 'export function alpha() { return 1; }', dryRun: true })
+  assert.equal(preview.value.status, 'preview')
+  assert.equal(readFileSync(file, 'utf8'), original)
+  for (const [operation, text] of [['insert_before', 'export const before = 1;'], ['insert_after', 'export const after = 2;'], ['replace', 'export function alpha() { return 3; }']]) {
+    const edited = await ws.call('forge_edit_symbol', { ...args, operation, text })
+    assert.equal(edited.value.status, 'ok')
+    assert.equal(edited.meta.forgeEvidence.committed, true)
+    assert.equal(edited.meta.forgeEvidence.request.symbol, 'alpha')
+  }
+  const deleted = await ws.call('forge_edit_symbol', { ...args, operation: 'delete', text: null })
+  assert.equal(deleted.value.status, 'ok')
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /function alpha/)
+  assert.match(readFileSync(file, 'utf8'), /before = 1;[\s\S]*after = 2;/)
+  const allow = path.join(ws.root, 'allow.ts')
+  writeFileSync(allow, original)
+  await ws.call('forge_read', { path: 'allow.ts' })
+  const allowed = await ws.call('forge_edit_symbol', { ...invalid, path: 'allow.ts', allowSyntaxErrors: true })
+  assert.equal(allowed.value.status, 'ok')
+  assert.match(readFileSync(allow, 'utf8'), /alpha\( \{/)
+})
+
+test('edit failures and ambiguity recovery retain actionable SDK rendering', async () => {
+  const ws = workspace('edit-diagnostics')
+  const file = path.join(ws.root, 'source.txt')
+  const original = 'same\r\nsame\r\nunique tail\r\n'
+  writeFileSync(file, original)
+  await ws.call('forge_read', { path: 'source.txt' })
+  const failed = await ws.call('forge_edit', { files: [{ path: 'source.txt', steps: [{ find: 'unique tail\n', text: '' }] }], match: 'literal', reason: 'missing literal' })
+  assert.equal(failed.value.status, 'error')
+  assert.match(failed.content[0].text, /step 0: literal text not found.*line endings/)
+  assert.equal(readFileSync(file, 'utf8'), original)
+
+  const duplicate = await ws.call('forge_edit', { files: [{ path: 'source.txt', steps: [{ find: 'same', text: 'changed' }] }], match: 'literal', reason: 'duplicate literal' })
+  assert.equal(duplicate.value.status, 'error')
+  assert.match(duplicate.content[0].text, /include more surrounding text in find, or use forge_replace/)
+  assert.equal(readFileSync(file, 'utf8'), original)
+
+  const edit = { files: [{ path: 'source.txt', steps: [{ find: 'same', text: 'changed' }] }], reason: 'resolve ambiguity' }
+  const preview = await ws.call('forge_edit', { ...edit, dryRun: true })
+  assert.equal(preview.value.status, 'ambiguous')
+  assert.match(preview.content[0].text, /no ticket was created/)
+  assert.doesNotMatch(preview.content[0].text, /resend edit with the ticket/)
+  const ticket = await ws.call('forge_edit', edit)
+  assert.equal(ticket.value.status, 'ticket')
+  assert.match(ticket.content[0].text, /forge_edit_choice \{ticket: .*choice: "<index>"/)
+  const applied = await ws.call('forge_edit_choice', { ticket: ticket.value.ticket, choice: '0' })
+  assert.equal(applied.value.status, 'ok')
+  assert.equal(readFileSync(file, 'utf8'), 'changed\r\nsame\r\nunique tail\r\n')
 })
 
 test('governance schema/renderer, rollback plan pinning and symbol endpoints', async () => {
   const ws = workspace('govern')
   writeFileSync(path.join(ws.root, 'source.ts'), 'export function sample() { return 1; }\nsample();\n')
   await ws.call('forge_read', { path: 'source.ts' })
-  await ws.call('forge_edit', { path: 'source.ts', steps: [{ find: 'return 1;', replaceWith: 'return 2;' }], match: 'literal', reason: 'change' })
-  const definitions = new Map()
-  const dispose = mountGovernPack({ tools: {
-    register: (definition, options) => { definitions.set(definition.name, { definition, when: options.when }); return () => {} },
-  } }, sidecar, ws.guard)
-  try {
-    selectGovernPack(ws.agent)
-    const history = definitions.get('forge_history').definition
-    const args = { limit: 5 }
+  await ws.call('forge_edit', { files: [{ path: 'source.ts', steps: [{ find: 'return 1;', text: 'return 2;' }] }], match: 'literal', reason: 'change' })
+  const definitions = new Map(createGovernanceTools(sidecar).map(factory => [factory.name, defineForgeTool(factory, ws.guard)]))
+  {
+    const invoke = (name, args) => definitions.get(name).execute(args, {
+      agent: ws.agent, arguments: args, token: Symbol(name), signal: new AbortController().signal,
+    })
+    const history = definitions.get('forge_history')
+    const args = { batch: 0, limit: 0, pathContains: '', keyword: null,
+      teamId: '', teamTaskId: '', agentName: '', parentAgentName: '' }
     const exec = { agent: ws.agent, arguments: args, token: Symbol('history'), signal: new AbortController().signal }
     const result = sdk.createSuccessResult(exec, history, await history.execute(args, exec))
     assert.match(result.content[0].text, /change/)
     assert.notEqual(result.content[0].text, JSON.stringify(args))
-    const rolled = await ws.call('forge_govern', { action: 'rollback', latest: true, dryRun: false })
-    assert.equal(rolled.value.status, 'applied')
+    assert.ok((await invoke('forge_history', { batch: 1, limit: 0 })).hunks.length > 0)
+    await assert.rejects(invoke('forge_history', { batch: 1, limit: 2 }), /exclusive with listing parameter limit/)
+    const preview = await invoke('forge_rollback', {
+      rollbackMode: 'preview', target: 'batch:1', reason: 'change', path: 'source.ts',
+    })
+    assert.equal(preview.status, 'plan')
+    assert.ok(preview.planRevision)
+    const shownPlan = /\[planRevision=([a-f0-9]{64})\]/.exec(preview.rendered)?.[1]
+    assert.equal(shownPlan, preview.planRevision)
+    assert.match(preview.rendered, /rollbackMode=apply/)
+    assert.doesNotMatch(preview.rendered, /dryRun: false/)
+    await assert.rejects(invoke('forge_rollback', {
+      rollbackMode: 'apply', target: 'batch:1', reason: 'missing preview revision',
+    }), error => {
+      assert.match(error.message, /^apply requires planRevision/)
+      return true
+    })
+    assert.match(readFileSync(path.join(ws.root, 'source.ts'), 'utf8'), /return 2/)
+    assert.ok((await invoke('forge_trace', { files: ['source.ts'] })).files.length > 0)
+    assert.equal(definitions.has('forge_project'), false)
+    const rollback = definitions.get('forge_rollback')
+    assert.equal(rollback.parameters.batch, undefined)
+    assert.equal(rollback.parameters.latest, undefined)
+    assert.equal(rollback.parameters.throughBatch, undefined)
+    assert.equal(rollback.parameters.dryRun, undefined)
+    assert.equal(rollback.parameters.node, undefined)
+    assert.equal(rollback.parameters.version, undefined)
+
+    const strictPreviewArgs = {
+      rollbackMode: 'preview', target: 'batch:1', planRevision: null,
+      reason: 'strict nullable rollback arguments', path: null, teamTaskId: null,
+    }
+    const strictPreviewExec = {
+      agent: ws.agent, arguments: strictPreviewArgs, token: Symbol('strict-rollback-preview'),
+      signal: new AbortController().signal,
+    }
+    const strictPreview = await rollback.execute(strictPreviewArgs, strictPreviewExec)
+    assert.equal(strictPreview.status, 'plan')
+    assert.ok(strictPreview.planRevision)
+
+    const applyArgs = {
+      rollbackMode: 'apply', target: 'batch:1',
+      planRevision: /\[planRevision=([a-f0-9]{64})\]/.exec(strictPreview.rendered)[1], reason: 'change', path: null, teamTaskId: null,
+    }
+    const applyExec = {
+      agent: ws.agent, arguments: applyArgs, token: Symbol('rollback-apply'),
+      signal: new AbortController().signal,
+    }
+    const rolled = await rollback.execute(applyArgs, applyExec)
+    assert.equal(rolled.status, 'applied')
     assert.match(readFileSync(path.join(ws.root, 'source.ts'), 'utf8'), /return 1/)
     for (const view of ['outline', 'definitions', 'references']) {
-      const result = await ws.call('forge_symbols', { view, path: 'source.ts', ...(view === 'outline' ? {} : { symbol: 'sample' }) })
+      const result = await ws.call('forge_symbols', { view, path: 'source.ts', symbol: view === 'outline' ? '' : 'sample', cursor: null })
       assert.ok(result.value.total > 0)
       if (view === 'references') assert.equal(result.value.items[0].evidence, 'lexical_candidate')
     }
-  } finally { if (typeof dispose === 'function') dispose() }
+  }
 })
 
 test('search totals count past display caps and expose incomplete scans through the SDK', async () => {
@@ -250,7 +711,7 @@ test('streaming reads, mixed batches and binary revisions survive the real SDK',
   writeFileSync(path.join(ws.root, 'recovered.txt'), 'recovered value')
   while (page.value.nextCursor) page = await ws.call('forge_read', { cursor: page.value.nextCursor })
   assert.ok(page.value.items.some(item => item.text === 'recovered value'))
-  await ws.call('forge_edit', { path: 'recovered.txt', match: 'literal', steps: [{ find: 'recovered', replaceWith: 'edited' }], reason: 'read continuation preserves host observation' })
+  await ws.call('forge_edit', { files: [{ path: 'recovered.txt', steps: [{ find: 'recovered', text: 'edited' }] }], match: 'literal', reason: 'read continuation preserves host observation' })
   assert.equal(readFileSync(path.join(ws.root, 'recovered.txt'), 'utf8'), 'edited value')
   const bytes = Buffer.from([0, 1, 0xff, 0x80])
   writeFileSync(path.join(ws.root, 'raw.bin'), bytes)
@@ -267,31 +728,38 @@ test('document formats auto-detect and preserve structured values through the SD
   const ws = workspace('documents')
   const csv = Buffer.from('\ufeffname,note\r\n绫织,"a,b\nsecond line"\r\n', 'utf16le')
   writeFileSync(path.join(ws.root, 'sample.csv'), csv)
-  const table = await ws.call('forge_read', { path: 'sample.csv', encoding: 'utf-16le' })
+  const table = await ws.call('forge_read_document', { path: 'sample.csv', encoding: 'utf-16le' })
   assert.equal(table.value.format, 'csv')
   assert.equal(table.value.revision, hash(csv))
   assert.deepEqual(table.value.columns, ['name', 'note'])
   assert.deepEqual(table.value.items[0].cells, ['绫织', 'a,b\nsecond line'])
+  const padded = await ws.call('forge_read_document', { path: 'sample.csv', format: 'auto', encoding: 'auto',
+    headerMode: 'first-row-header', offset: 0, limit: 0 })
+  assert.equal(padded.value.encoding, 'utf-16le')
+  assert.deepEqual(padded.value.columns, ['name', 'note'])
+  const noHeader = await ws.call('forge_read_document', { path: 'sample.csv', headerMode: 'no-header' })
+  assert.deepEqual(noHeader.value.items[0].cells, ['name', 'note'])
+  await assert.rejects(ws.call('forge_read_document', { path: 'sample.csv', format: 'text' }), /format.*one of/)
   writeFileSync(path.join(ws.root, 'sample.tsv'), 'name\tvalue\none\ttwo\n')
-  const tsv = await ws.call('forge_read', { path: 'sample.tsv' })
+  const tsv = await ws.call('forge_read_document', { path: 'sample.tsv' })
   assert.deepEqual(tsv.value.items[0].cells, ['one', 'two'])
   const raw = await ws.call('forge_read', { path: 'sample.tsv', format: 'text', limit: 1 })
   assert.match(raw.value.items[0].text, /name\tvalue/)
   writeFileSync(path.join(ws.root, 'sample.docx'), docxFixture())
-  const word = await ws.call('forge_read', { path: 'sample.docx' })
+  const word = await ws.call('forge_read_document', { path: 'sample.docx' })
   assert.equal(word.value.format, 'docx')
   assert.match(word.value.items.map(item => item.text).join('\n'), /绫织 & Forge/)
   assert.ok(word.value.items.some(item => item.text.includes('Cell value') && Number.isInteger(item.table)))
   writeFileSync(path.join(ws.root, 'sample.pdf'), pdfFixture())
-  const pdf = await ws.call('forge_read', { path: 'sample.pdf' })
+  const pdf = await ws.call('forge_read_document', { path: 'sample.pdf' })
   assert.equal(pdf.value.format, 'pdf')
   assert.match(pdf.value.items[0].text, /Hello Forge PDF/)
   assert.equal(pdf.value.items[0].page, 1)
   const longCell = '甲"\\'.repeat(12000)
   writeFileSync(path.join(ws.root, 'long.csv'), `"${longCell.replaceAll('"', '""')}"\n`)
-  let request = { path: 'long.csv', header: false }, fragments = '', pages = 0
+  let request = { path: 'long.csv', headerMode: 'no-header' }, fragments = '', pages = 0
   for (;;) {
-    const page = await ws.call('forge_read', request)
+    const page = await ws.call('forge_read_document', request)
     assert.equal(page.value.items[0].recordEncoding, 'json')
     fragments += page.value.items[0].text
     assert.ok(++pages < 10)
@@ -326,7 +794,7 @@ test('stat and binary copy preserve the read/write boundary and CAS through the 
 test('preview is read-only and directory replacement observes its own pinned inputs', async () => {
   const ws = workspace('preview')
   writeFileSync(path.join(ws.root, 'source.ts'), 'export const answer = 1;\n')
-  const preview = await ws.call('forge_edit', { path: 'source.ts', steps: [{ find: 'answer = 1', replaceWith: 'answer = 2' }], match: 'literal', dryRun: true })
+  const preview = await ws.call('forge_edit', { files: [{ path: 'source.ts', steps: [{ find: 'answer = 1', text: 'answer = 2' }] }], match: 'literal', dryRun: true })
   assert.equal(preview.value.status, 'preview')
   assert.equal(preview.meta.forgeEvidence.committed, false)
   assert.equal(preview.value.applied, 0)
@@ -334,12 +802,15 @@ test('preview is read-only and directory replacement observes its own pinned inp
   assert.match(readFileSync(path.join(ws.root, 'source.ts'), 'utf8'), /answer = 1/)
   assert.equal(ws.counters.intents, 0)
   assert.equal(ws.counters.locks, 0)
-  assert.deepEqual((await sidecar.run({ method: 'history', root: ws.root })).value.items, [])
+  assert.deepEqual((await sidecar.run({ method: 'history', root: ws.root, rootSessionId: ws.agent.session.header.id })).value.items, [])
   writeFileSync(path.join(ws.root, 'a.txt'), 'old old\r\n')
   writeFileSync(path.join(ws.root, 'b.txt'), 'old\n')
-  const changed = await ws.call('forge_edit', { path: '.', pattern: 'old', replacement: 'new', glob: ['*.txt'], reason: 'replace literal throughout scope' })
+  await assert.rejects(ws.call('forge_replace', { pattern: 'old', replacement: 'new', path: '' }), /missing required property "path"/)
+  const changed = await ws.call('forge_replace', { path: '.', pattern: 'old', replacement: 'new', glob: ['*.txt'],
+    maxReplacements: 0, reason: 'replace literal throughout scope' })
   assert.equal(changed.value.matched, 3)
   assert.equal(changed.value.filesMatched, 2)
+  assert.equal(changed.meta.forgeEvidence.committed, true)
   assert.equal(readFileSync(path.join(ws.root, 'a.txt'), 'utf8'), 'new new\r\n')
   assert.equal(readFileSync(path.join(ws.root, 'b.txt'), 'utf8'), 'new\n')
   assert.equal(ws.counters.activeLocks, 0)

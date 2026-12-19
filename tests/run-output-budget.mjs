@@ -17,7 +17,7 @@ const ToolRuntime=modules
  :(await import('@deepseek-ai/dsh-tools')).ToolRuntime
 const pool = new FinderPool(), edit = defineForgeTool(createEditTool(pool)), history = defineForgeTool(createHistoryTool())
 const runtime = Object.create(ToolRuntime.prototype); runtime.canonicalResults = new WeakMap(); runtime.concludingExecutions = new WeakSet()
-const exec = {agent:{session:{header:{cwd:workspace,id:'budget-test'}}}}
+const exec = {agent:{id:'budget-test-agent',session:{header:{cwd:workspace,id:'budget-test'}}}}
 let count = 0
 async function test(name,fn) { await fn(); console.log('PASS',name); count++ }
 async function call(tool,args) {
@@ -60,7 +60,7 @@ try {
  await test('long history metadata is explicit and losslessly reachable through bounded record pages',async()=>{
   const store=storeFor(workspace),before=putBlob(store,Buffer.from('old\n')).id,after=putBlob(store,Buffer.from('new\n')).id
   const reason=('long "reason" 中😀\n').repeat(3000)
-  const batch=recordBatch(store,{kind:'edit',reason,actor:'budget-test',nodes:[{file:'record.txt',op:'update',before,after,bytes:4,eol:'LF',bom:false}]})
+  const batch=recordBatch(store,{kind:'edit',reason,actor:'budget-test',dsh:{sessionId:'budget-test',agentId:'budget-test-agent',rootSessionId:'budget-test',agentName:'父代理 (budget-test-agent)'},nodes:[{file:'record.txt',op:'update',before,after,bytes:4,eol:'LF',bom:false}]})
   const value=await call(history,{batch:batch.id});assert.match(value.note,/truncated/);assert.ok(value.page.complete)
   const full=await record({batch:batch.id,detail:'record'});assert.ok(full.pages>1);assert.deepEqual(full.value,batch)
  })

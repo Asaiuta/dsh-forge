@@ -4,11 +4,12 @@ import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { createRollbackTool } from './tools-edit.ts'
 import { storeFor } from './ledger.ts'
 import { LedgerApiError } from './ledger-api.ts'
+import type { DshSessionScope } from './dsh-identity.ts'
 import type { FinderPool, ForgeExec } from './core.ts'
 
 export type LedgerGuard = (exec: ForgeExec, args: Record<string, unknown>, tool: string) => Promise<ForgeExec>
 export interface LedgerRollbackOptions { guard?: LedgerGuard; now?: () => number; ttlMs?: number }
-interface Ticket { workspace: string; selection: Record<string, unknown>; reason: string; baseline: Map<string, string>; version: string; expires: number }
+interface Ticket { workspace: string; rootSessionId: string; selection: Record<string, unknown>; reason: string; baseline: Map<string, string>; version: string; expires: number }
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 function bytesIdentity(file: string): string {
   try {
@@ -45,16 +46,19 @@ export function createLedgerRollbackService(options: LedgerRollbackOptions = {})
   const tickets = new Map<string, Ticket>()
   const now = options.now ?? Date.now
   const tool = createRollbackTool(undefined as unknown as FinderPool)
-  return async (body: Record<string, unknown>) => {
+  return async (body: Record<string, unknown>, scope: DshSessionScope) => {
     if (!options.guard) throw new LedgerApiError('DSH filesystem execution guard is unavailable', 503)
+    if (!scope?.sessionId?.trim() || !scope.rootSessionId.trim()) throw new LedgerApiError('active DSH session scope is required')
+    if (body.sessionId !== scope.sessionId) throw new LedgerApiError('session scope does not match the rollback request')
     if (typeof body.workspace !== 'string' || !path.isAbsolute(body.workspace)) throw new LedgerApiError('workspace must be absolute')
     const workspace = storeFor(body.workspace).root
+    if (workspace !== scope.workspace) throw new LedgerApiError('workspace does not match the current session')
     const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
     if (!reason) throw new LedgerApiError('reason is required')
-    const fields = body.action === 'preview' ? ['action', 'workspace', 'selection', 'reason'] : ['action', 'workspace', 'token', 'reason']
+    const fields = body.action === 'preview' ? ['action', 'workspace', 'sessionId', 'selection', 'reason'] : ['action', 'workspace', 'sessionId', 'token', 'reason']
     if (Object.keys(body).some(key => !fields.includes(key))) throw new LedgerApiError('unknown rollback request field')
     for (const [token, ticket] of tickets) if (ticket.expires <= now()) tickets.delete(token)
-    const exec: ForgeExec = { agent: { session: { header: { cwd: workspace, id: 'forge-ledger-http' } } } }
+    const exec: ForgeExec = { agent: scope.agent }
     if (body.action === 'preview') {
       const selection = selectionOf(body.selection)
       const version = ledgerVersion(workspace)
@@ -70,14 +74,14 @@ export function createLedgerRollbackService(options: LedgerRollbackOptions = {})
       const token = randomBytes(32).toString('base64url')
       const expires = now() + Math.min(options.ttlMs ?? 120_000, 120_000)
       if (tickets.size >= 256) tickets.delete(tickets.keys().next().value!)
-      tickets.set(token, { workspace, selection, reason, baseline, version, expires })
+      tickets.set(token, { workspace, rootSessionId: scope.rootSessionId, selection, reason, baseline, version, expires })
       return { token, expiresAt: new Date(expires).toISOString(), preview }
     }
     if (body.action !== 'confirm') throw new LedgerApiError('action must be preview or confirm')
     if (typeof body.token !== 'string') throw new LedgerApiError('token is required')
     const ticket = tickets.get(body.token)
     tickets.delete(body.token)
-    if (!ticket || ticket.expires <= now() || ticket.workspace !== workspace || ticket.reason !== reason || body.selection !== undefined) throw new LedgerApiError('token expired, consumed, or mismatched', 409)
+    if (!ticket || ticket.expires <= now() || ticket.workspace !== workspace || ticket.rootSessionId !== scope.rootSessionId || ticket.reason !== reason || body.selection !== undefined) throw new LedgerApiError('token expired, consumed, or mismatched', 409)
     const assertBaseline = () => {
       if (ledgerVersion(workspace) !== ticket.version) throw new LedgerApiError('ledger changed since preview', 409)
       for (const [file, fingerprint] of ticket.baseline) if (bytesIdentity(file) !== fingerprint) throw new LedgerApiError('file changed since preview', 409)

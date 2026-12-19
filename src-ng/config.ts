@@ -10,29 +10,29 @@ import z from '@deepseek-ai/schemastery'
 export interface NgConfig {
   /** Sidecar binary override; default resolves to rust_indexer/target/release. */
   sidecarPath?: string
+  /** Explicit Bash executable; otherwise the host installation is detected. */
+  bashPath?: string
   /** Hide built-in read/glob/grep/edit/write where forge_* owns the capability. Default true. */
   hideBuiltinTools: boolean
   /** Prefer Forge's source/hex reader over overlapping platform entry points. */
   preferForgeTools: boolean
   /** Compact repeated Native reads only with current-request evidence. */
   deduplicateReads: boolean
-  /** Register the governance stub + conditional pack. Default true. */
-  governPack: boolean
   /** Register the /forge-ng-status command. Default true. */
   statusCommand: boolean
 }
 
 export const Config: ReturnType<typeof z.object> = z.object({
   sidecarPath: z.string(),
+  bashPath: z.string(),
   hideBuiltinTools: z.boolean().default(true),
   preferForgeTools: z.boolean().default(true),
   deduplicateReads: z.boolean().default(true),
-  governPack: z.boolean().default(true),
   statusCommand: z.boolean().default(true),
 })
 
 export function resolveConfig(raw: unknown): NgConfig {
-  if (raw === undefined || raw === null) return { hideBuiltinTools: true, preferForgeTools: true, deduplicateReads: true, governPack: true, statusCommand: true }
+  if (raw === undefined || raw === null) raw = {}
   if (typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('dsh-forge-ng: config must be a mapping')
   const source = raw as Record<string, unknown>
   const flag = (key: string): boolean => {
@@ -44,12 +44,16 @@ export function resolveConfig(raw: unknown): NgConfig {
   if (sidecarPath !== undefined && sidecarPath !== '' && typeof sidecarPath !== 'string') {
     throw new TypeError('dsh-forge-ng: config.sidecarPath must be a string')
   }
+  const bashPath = source.bashPath
+  if (bashPath !== undefined && typeof bashPath !== 'string') {
+    throw new TypeError('dsh-forge-ng: config.bashPath must be a string')
+  }
   return {
     ...(sidecarPath !== undefined && sidecarPath !== '' ? { sidecarPath } : {}),
+    ...(typeof bashPath === 'string' && bashPath.trim() ? { bashPath: bashPath.trim() } : {}),
     hideBuiltinTools: flag('hideBuiltinTools'),
     preferForgeTools: flag('preferForgeTools'),
     deduplicateReads: flag('deduplicateReads'),
-    governPack: flag('governPack'),
     statusCommand: flag('statusCommand'),
   }
 }

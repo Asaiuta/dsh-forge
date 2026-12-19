@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
-import { jsonRequest } from './project-http'
+import { jsonRequest } from './http'
 import { buildChangeTree, flattenVisible } from './change-tree'
 import { Glyph } from './workbench-ui'
 import { InfoTip } from './info-tip'

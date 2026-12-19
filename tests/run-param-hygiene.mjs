@@ -18,7 +18,6 @@ import { createEditTool } from '../src/tools-edit.ts'
 import { createFileTool } from '../src/tools-files.ts'
 import { createReadTool } from '../src/tools-read.ts'
 import { createTraceTool } from '../src/tools-trace.ts'
-import { createRollbackTool } from '../src/tools-edit.ts'
 import { defineForgeTool } from '../src/host.ts'
 import { FinderPool } from '../src/core.ts'
 
@@ -40,13 +39,12 @@ const edit = define(createEditTool(pool))
 const files = define(createFileTool())
 const symbols = define(createReadTool())
 const trace = define(createTraceTool())
-const rollback = define(createRollbackTool(pool))
 
 /** 上游 strict 化后，模型对 ff_edit 的实际形状：字段一个不少。 */
 const paddedEdit = args => ({
   choice: '', content: '', edit: 'replace', find: '', includeLeadingComment: true,
-  path: '', projectId: '', reason: '', replaceWith: '', revertOnSyntaxError: true,
-  snapshotId: '', sourceSymbol: '', steps: [], taskId: '', ticket: '',
+  path: '', reason: '', replaceWith: '', revertOnSyntaxError: true,
+  snapshotId: '', sourceSymbol: '', steps: [], ticket: '',
   match: 'block', replaceAll: false,
   ...args,
 })
@@ -55,8 +53,7 @@ const paddedEdit = args => ({
 const paddedFile = args => ({
   action: 'create', after: 0, afterSymbol: '', before: 0, beforeSymbol: '', content: '',
   destination: '', fromLabel: '', fromLines: '', includeLeadingComment: true, indent: 'auto',
-  overwrite: false, path: '', projectId: '', reason: 'test', snapshotId: '', sourceSymbol: '',
-  taskId: '', ...args,
+  overwrite: false, path: '', reason: 'test', snapshotId: '', sourceSymbol: '', ...args,
 })
 
 let passed = 0
@@ -170,14 +167,6 @@ async function main() {
   const enumPadded = await run(trace, { target: 'file:sym.js', edgeMode: '', format: '' }, exec)
   assert.match(String(enumPadded.error), /must be one of/, `enum padding must surface as an explicit schema error: ${JSON.stringify(enumPadded)}`)
   ok('ff_trace 的枚举空串报出明确的取值错误，而不是被静默删除')
-
-  // ff_rollback：batch 有值、throughBatch 补成 0 → 只能是 batch 选择，不能被判成三选一冲突。
-  const rolled = await run(rollback, {
-    batch: 1, latest: false, throughBatch: 0, path: '', node: '', version: '', dryRun: false, reason: 'check',
-  }, exec)
-  assert.ok(!String(rolled.error || '').includes('exactly one'),
-    `a padded selector must not collapse into a conflict: ${JSON.stringify(rolled).slice(0, 160)}`)
-  ok('ff_rollback 的 throughBatch:0 / 空 path 不与被选中的 batch 冲突')
 
   pool.disposeAll()
   fs.rmSync(sandbox, { recursive: true, force: true })

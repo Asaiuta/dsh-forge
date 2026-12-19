@@ -14,14 +14,14 @@ export const FORGE_GUIDANCE_ORDER = 130
 export const FORGE_GUIDANCE_SECTION = 'plugin:dsh-forge'
 
 export const FORGE_CAPABILITIES = [
-  'source', 'glob', 'find', 'grep', 'read', 'edit', 'file', 'history', 'rollback', 'trace', 'project',
+  'source', 'glob', 'find', 'grep', 'read', 'edit', 'file', 'history', 'trace',
 ] as const
 export type ForgeCapability = (typeof FORGE_CAPABILITIES)[number]
 
 /** The forge tool serving each capability. */
 export const FORGE_TOOLS: Record<ForgeCapability, string> = {
   source: 'ff_read', glob: 'ff_glob', find: 'ff_find', grep: 'ff_grep', read: 'ff_symbols', edit: 'ff_edit', file: 'ff_file',
-  history: 'ff_history', rollback: 'ff_rollback', trace: 'ff_trace', project: 'ff_project',
+  history: 'ff_history', trace: 'ff_trace',
 }
 export const FORGE_TOOL_NAMES = FORGE_CAPABILITIES.map((capability) => FORGE_TOOLS[capability])
 
@@ -104,10 +104,7 @@ export function forgeGuidance(visible: readonly ForgeCapability[] = RETRIEVAL_CA
       `- Edit after reading → ${n.edit}: batch independent changes to the same file in ONE call using steps=[{find,replaceWith},...]; all target the original snapshot. match=literal also supports steps. Use a single find/replaceWith only for one change. receipt=diff when evidence is needed; compilers/tests for build/type correctness.`,
     ] : []),
     ...(has('file') ? [`- Create/overwrite files → ${n.file} action=create (overwrite=true to replace); missing parents are created.`] : []),
-    ...(has('project') ? [`- ${n.project} tracks projects and reports. Daily plans use todo_write, already mirrored into projects; do not recreate them with task_add. Request report/evidence details only when needed.`] : []),
-    ...(has('history') ? [
-      `- Look back → ${n.history}; revert → ${has('rollback') ? n.rollback : 'ff_rollback'}.`,
-    ] : has('rollback') ? [`- Revert a recorded batch → ${n.rollback}.`] : []),
+    ...(has('history') ? [`- Look back → ${n.history}.`] : []),
     'Use built-in tools for attachments and multimodal reads. Respect sandbox denials; switching tools grants no extra access.',
   ].join('\n')
 }

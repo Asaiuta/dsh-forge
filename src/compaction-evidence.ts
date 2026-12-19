@@ -9,7 +9,7 @@ function pick(value: unknown, keys: readonly string[]): Record<string, EvidenceV
   const source = record(value)
   return Object.fromEntries(keys.filter(key => scalar(source[key])).map(key => [key, source[key] as Scalar]))
 }
-const IDENTITIES = ['id', 'projectId', 'taskId', 'revision', 'taskRevision', 'owner', 'status', 'archived',
+const IDENTITIES = ['id', 'teamTaskId', 'revision', 'owner', 'status',
   'batch', 'batchId', 'node', 'file', 'workspace', 'recorded', 'effective', 'applicable', 'persisted', 'provenance', 'linked']
 function identity(value: unknown): Record<string, EvidenceValue> {
   const result = pick(value, IDENTITIES), coordination = record(value).coordination
@@ -18,11 +18,11 @@ function identity(value: unknown): Record<string, EvidenceValue> {
 }
 
 export function compactionEvidence(tool: string, args: Record<string, unknown>, value: unknown, workspace: string): Record<string, EvidenceValue> | undefined {
-  if (!['ff_edit', 'ff_file', 'ff_history', 'ff_rollback', 'ff_project', 'ff_trace'].includes(tool)) return
+  if (!['ff_edit', 'ff_file', 'ff_history', 'ff_rollback', 'ff_trace'].includes(tool)) return
   const source = record(value)
   if (source.error || source.ok === false) return
   const action = typeof args.action === 'string' ? args.action : tool === 'ff_edit' ? 'edit' : tool
-  const request = pick(args, ['action', 'path', 'destination', 'projectId', 'taskId', 'operationId', 'snapshotId',
+  const request = pick(args, ['action', 'path', 'destination', 'teamTaskId', 'operationId', 'snapshotId',
     'ticket', 'choice', 'batch', 'node', 'detail', 'receiptRef', 'reportId', 'sourceSymbol', 'taskAction', 'nextTaskId'])
   const result = pick(source, ['status', 'ok', 'batch', 'newBatch', 'revertedBatch', 'hash', 'applied', 'skipped',
     'dryRun', 'receiptComplete', 'receiptRef', 'operationReceiptRef', 'ticket', 'snapshotId', 'resultId', 'resultComplete'])
@@ -45,9 +45,8 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
   })
   const payload = record(source.payload)
   if (Object.keys(payload).length) {
-    const projected = pick(payload, ['projectId', 'taskId', 'reportId', 'deletedTaskId', 'receiptComplete', 'available'])
-    for (const key of ['project', 'task', 'nextTask', 'report', 'link']) if (payload[key]) projected[key] = identity(payload[key])
-    for (const key of ['tasks', 'projects', 'reports']) if (Array.isArray(payload[key])) projected[key] = payload[key].map(identity)
+  const projected = pick(payload, ['teamTaskId', 'receiptComplete', 'available'])
+    if (payload.task) projected.task = identity(payload.task)
     result.payload = projected
   }
   // Cursors are ephemeral. Keep completion and stable snapshot coordinates;

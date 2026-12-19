@@ -62,10 +62,11 @@ function reply() {
 
 const routes = []
 const edits = []
-let currentConfig = { surface: 'retrieval' }
-let rows = [{ options: { id: 'dsh-forge', name: 'dsh-forge', config: currentConfig } }]
+let currentConfig = { hideBuiltinTools: true }
+let rows = [{ options: { id: 'dsh-forge-ng', name: 'dsh-forge-ng', config: currentConfig } }]
 
 const ctx = new Context()
+const ledgerAgent = { id: 'agent-root', session: { header: { id: 'session-root', cwd: '' } } }
 ctx.provide('webServer', {
   register(route) {
     routes.push(route)
@@ -81,21 +82,20 @@ ctx.provide('configEditor', {
     rows = rows.map(row => row === entry ? { options: { ...row.options, config: written } } : row)
   },
 })
+ctx.provide('agents', { list: () => [ledgerAgent] })
 
 ctx.plugin({ name: module.name, inject: module.inject, apply: module.apply })
 await new Promise((resolve) => setImmediate(resolve))
 
-// Settings, ledger, projects and the existing Git route; no duplicate routes.
-assert.equal(routes.length, 5, `expected config, ledger, projects, operations and Git routes, got ${routes.length}`)
-assert.deepEqual(routes.map(route => route.path).sort(), ['/forge-config', '/forge-git', '/forge-ledger', '/forge-operations', '/forge-projects'])
+// Settings, ledger, operations and the existing Git route; no duplicate routes.
+assert.equal(routes.length, 4, `expected config, ledger, operations and Git routes, got ${routes.length}`)
+assert.deepEqual(routes.map(route => route.path).sort(), ['/forge-config', '/forge-git', '/forge-ledger', '/forge-operations'])
 const configRoute = routes.find((route) => route.path === '/forge-config')
 const ledgerRoute = routes.find((route) => route.path === '/forge-ledger')
-const projectsRoute = routes.find((route) => route.path === '/forge-projects')
-assert.ok(configRoute !== undefined && ledgerRoute !== undefined && projectsRoute !== undefined, 'all three routes must be registered')
+assert.ok(configRoute !== undefined && ledgerRoute !== undefined, 'config and ledger routes must be registered')
 assert.equal(configRoute.kind, 'exact')
 assert.equal(ledgerRoute.kind, 'exact')
-assert.equal(projectsRoute.kind, 'exact')
-ok('config, ledger and projects register exactly once as exact host routes')
+ok('config, ledger, operations and Git register exactly once as exact host routes')
 
 const handler = configRoute.handler
 
@@ -104,28 +104,27 @@ const handler = configRoute.handler
   const { seen, res } = reply()
   await handler(request('GET'), res)
   assert.equal(seen.status, 200, seen.body)
-  // Exact response schema now includes the independently saved selector field.
-  assert.deepEqual(JSON.parse(seen.body).state, { surface: 'retrieval', hideBuiltinTools: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
+  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
   ok('GET answers the row’s own values')
 }
 
 // --- POST: a legal save reaches configEditor.edit --------------------------
 {
   const { seen, res } = reply()
-  await handler(request('POST', { surface: 'full', hideBuiltinTools: true }), res)
+  await handler(request('POST', { hideBuiltinTools: true, governPack: 'legacy-value' }), res)
   assert.equal(seen.status, 200, seen.body)
   assert.equal(edits.length, 1, 'the save must go through configEditor.edit')
-  assert.deepEqual(edits[0], { surface: 'full', hideBuiltinTools: true })
-  assert.deepEqual(JSON.parse(seen.body).state, { surface: 'full', hideBuiltinTools: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
+  assert.deepEqual(edits[0], { hideBuiltinTools: true, statusCommand: true })
+  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
   ok('POST persists through the editor and echoes what it wrote')
 }
 
 // --- POST: a rejected value is the user's to fix, not a server fault -------
 {
   const { seen, res } = reply()
-  await handler(request('POST', { surface: 'invalid' }), res)
+  await handler(request('POST', { hideBuiltinTools: 'invalid' }), res)
   assert.equal(seen.status, 400, seen.body)
-  assert.match(JSON.parse(seen.body).error, /surface/)
+  assert.match(JSON.parse(seen.body).error, /hideBuiltinTools/)
   assert.equal(edits.length, 1, 'a refused body must not reach the editor')
   ok('an empty takeover selection is refused with 400')
 }
@@ -135,7 +134,7 @@ const handler = configRoute.handler
   const saved = rows
   rows = []
   const { seen, res } = reply()
-  await handler(request('POST', { surface: 'retrieval' }), res)
+  await handler(request('POST', { hideBuiltinTools: true }), res)
   assert.equal(seen.status, 400, seen.body)
   assert.match(JSON.parse(seen.body).error, /dsh-forge/)
   rows = saved
@@ -152,7 +151,7 @@ const handler = configRoute.handler
     },
   })
   const { seen, res } = reply()
-  await handler(request('POST', { surface: 'retrieval' }), res)
+  await handler(request('POST', { hideBuiltinTools: true }), res)
   assert.equal(seen.status, 500, seen.body)
   assert.match(JSON.parse(seen.body).error, /locked/)
   ctx.set('configEditor', saved)
@@ -167,21 +166,23 @@ const handler = configRoute.handler
   ok('other methods are refused with 405')
 }
 
-// --- ledger: a relative workspace is refused before any store is derived ---
+// --- ledger: a workspace outside the active session is refused -------------
 {
+  ledgerAgent.session.header.cwd = repoRoot
   const { seen, res } = reply()
-  await ledgerRoute.handler(request('GET', undefined, '/forge-ledger?workspace=relative/dir'), res)
+  await ledgerRoute.handler(request('GET', undefined, '/forge-ledger?sessionId=session-root&workspace=relative/dir'), res)
   assert.equal(seen.status, 400, seen.body)
-  assert.match(JSON.parse(seen.body).error, /绝对路径/)
-  ok('the ledger route refuses a relative workspace instead of guessing one')
+  assert.match(JSON.parse(seen.body).error, /current session/)
+  ok('the ledger route refuses a workspace outside the active session')
 }
 
 // --- ledger: a workspace with no history answers with an empty list --------
 {
   const empty = mkdtempSync(path.join(repoRoot, '.tmp-ledger-'))
   try {
+    ledgerAgent.session.header.cwd = empty
     const { seen, res } = reply()
-    await ledgerRoute.handler(request('GET', undefined, `/forge-ledger?workspace=${encodeURIComponent(empty)}`), res)
+    await ledgerRoute.handler(request('GET', undefined, `/forge-ledger?sessionId=session-root&workspace=${encodeURIComponent(empty)}`), res)
     assert.equal(seen.status, 200, seen.body)
     assert.deepEqual(JSON.parse(seen.body).batches, [])
     ok('a workspace without history lists nothing rather than failing')
@@ -194,8 +195,9 @@ const handler = configRoute.handler
 {
   const empty = mkdtempSync(path.join(repoRoot, '.tmp-ledger-'))
   try {
+    ledgerAgent.session.header.cwd = empty
     const { seen, res } = reply()
-    await ledgerRoute.handler(request('GET', undefined, `/forge-ledger?workspace=${encodeURIComponent(empty)}&batch=7`), res)
+    await ledgerRoute.handler(request('GET', undefined, `/forge-ledger?sessionId=session-root&workspace=${encodeURIComponent(empty)}&batch=7`), res)
     assert.equal(seen.status, 404, seen.body)
     assert.match(JSON.parse(seen.body).error, /#7/)
     ok('an unknown batch id is a 404 with the id in the message')
@@ -220,14 +222,14 @@ async function refused(body, pattern = /./) {
   assert.equal(edits.length, editCount, 'a rejected request must not commit an edit')
 }
 for (const body of [{ harnessmmEnabled: true }, { harnessmmSelector: 'model' }]) await refused(body, /HarnessMM/)
-rows.push({ options: { id: 'dsh-forge-harnessmm', name: 'unrelated-plugin', config: {} } })
+rows.push({ options: { id: 'dsh-forge-ng-harnessmm', name: 'unrelated-plugin', config: {} } })
 for (const body of [{ harnessmmEnabled: false }, { harnessmmSelector: 'model' }]) await refused(body, /HarnessMM/)
 assert.equal((await call('GET')).state.harnessmmAvailable, false)
 assert.equal((await call('GET')).state.harnessmmSelector, 'abstain')
 rows.pop()
 ok('missing or wrong plugin row cannot be edited through either HarnessMM field')
 
-rows.push({ options: { id: 'dsh-forge-harnessmm', name: 'dsh-forge/harnessmm', config: { enabled: false, extra: { preserve: 7 } } } })
+rows.push({ options: { id: 'dsh-forge-ng-harnessmm', name: 'dsh-forge-ng/harnessmm', config: { enabled: false, extra: { preserve: 7 } } } })
 const mainBefore = rows[0]
 let result = await call('GET')
 assert.equal(result.status, 200)
@@ -236,7 +238,7 @@ assert.equal(result.state.harnessmmAvailable, true)
 assert.deepEqual(rows[1].options.config, { enabled: false, extra: { preserve: 7 } }, 'GET must not persist a default')
 result = await call('POST', { harnessmmSelector: 'model' })
 assert.equal(result.status, 200)
-assert.deepEqual(result.state, { surface: 'full', hideBuiltinTools: true, harnessmmEnabled: false, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: false })
+assert.deepEqual(result.state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: false })
 assert.equal(rows[0], mainBefore)
 assert.deepEqual(rows[1].options.config, { enabled: false, selector: 'model', extra: { preserve: 7 } })
 assert.equal((await call('GET')).state.harnessmmSelector, 'model')
@@ -267,26 +269,26 @@ for (const selector of ['abstain', 'model']) {
 ok('both selector values round-trip through the live Cordis handler without changing enabled')
 
 const schedulerBefore = rows[1]
-result = await call('POST', { surface: 'retrieval', hideBuiltinTools: false })
+result = await call('POST', { governPack: false, hideBuiltinTools: false })
 assert.equal(result.status, 200)
-assert.deepEqual(result.state, { surface: 'retrieval', hideBuiltinTools: false, harnessmmEnabled: true, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: true })
+assert.deepEqual(result.state, { hideBuiltinTools: false, statusCommand: true, harnessmmEnabled: true, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: true })
 assert.equal(rows[1], schedulerBefore)
-assert.deepEqual(rows[0].options.config, { surface: 'retrieval', hideBuiltinTools: false })
+assert.deepEqual(rows[0].options.config, { hideBuiltinTools: false, statusCommand: true })
 ok('ordinary settings save preserves the complete scheduler row and echoes its selector')
 
 for (const value of [null, 0, 'true', [], {}]) await refused({ harnessmmEnabled: value }, /布尔值/)
 for (const value of [null, '', 'MODEL', 'invalid', true, 1, [], {}]) await refused({ harnessmmSelector: value }, /harnessmmSelector|selector/)
 for (const body of [
-  { harnessmmEnabled: false, surface: 'full' },
-  { harnessmmSelector: 'abstain', surface: 'full' },
+  { harnessmmEnabled: false, hideBuiltinTools: true },
+  { harnessmmSelector: 'abstain', hideBuiltinTools: true },
   { harnessmmEnabled: true, harnessmmSelector: 'model' },
   { harnessmmEnabled: false, harnessmmSelector: 'abstain' },
   { harnessmmEnabled: true, selector: 'abstain' },
   { harnessmmSelector: 'model', extra: 7 },
 ]) await refused(body, /单独保存/)
 // Presence, not truthiness, must route malformed HarnessMM requests away from nextConfig.
-await refused({ harnessmmEnabled: null, surface: 'full' })
-await refused({ harnessmmSelector: '', surface: 'full' })
+await refused({ harnessmmEnabled: null, hideBuiltinTools: true })
+await refused({ harnessmmSelector: '', hideBuiltinTools: true })
 assert.equal(rows[1], schedulerBefore)
 ok('invalid values, mixed edits and extra keys are 400s without changing either row')
 
@@ -311,7 +313,7 @@ for (const body of [{ harnessmmSelector: 'abstain' }, { harnessmmEnabled: false 
   assert.equal(result.state.harnessmmActive, true)
   assert.equal(result.state.harnessmmSelector, 'abstain')
   assert.equal(result.state.harnessmmEnabled, Object.hasOwn(body, 'harnessmmEnabled') ? false : true)
-  assert.deepEqual(rows[0].options.config, { surface: 'retrieval', hideBuiltinTools: false })
+  assert.deepEqual(rows[0].options.config, { hideBuiltinTools: false, statusCommand: true })
 }
 unprovide()
 assert.equal((await call('GET')).state.harnessmmActive, false)

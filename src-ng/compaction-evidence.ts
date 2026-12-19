@@ -9,8 +9,8 @@ function pick(value: unknown, keys: readonly string[]): Record<string, EvidenceV
   const source = record(value)
   return Object.fromEntries(keys.filter(key => scalar(source[key])).map(key => [key, source[key] as Scalar]))
 }
-const IDENTITIES = ['id', 'projectId', 'taskId', 'revision', 'taskRevision', 'owner', 'status', 'archived',
-  'batch', 'batchId', 'node', 'file', 'path', 'workspace', 'recorded', 'effective', 'applicable', 'persisted', 'provenance', 'linked']
+const IDENTITIES = ['id', 'revision', 'owner', 'status', 'teamTaskId', 'batch', 'batchId', 'node', 'file', 'path', 'workspace',
+  'recorded', 'effective', 'applicable', 'persisted', 'provenance']
 function identity(value: unknown): Record<string, EvidenceValue> {
   const result = pick(value, IDENTITIES), coordination = record(value).coordination
   if (coordination) result.coordination = pick(coordination, ['revision', 'owner', 'evidence'])
@@ -18,13 +18,16 @@ function identity(value: unknown): Record<string, EvidenceValue> {
 }
 
 export function compactionEvidence(tool: string, args: Record<string, unknown>, value: unknown, workspace: string): Record<string, EvidenceValue> | undefined {
-  const canonical = tool === 'forge_govern' ? `ff_${args.action}` : tool.replace(/^forge_/, 'ff_')
-  if (!['ff_edit', 'ff_file', 'ff_history', 'ff_rollback', 'ff_project', 'ff_trace'].includes(canonical)) return
+  const canonical = tool.replace(/^forge_/, 'ff_')
+  const editing = ['ff_edit', 'ff_edit_lines', 'ff_edit_symbol'].includes(canonical)
+  if (!editing && !['ff_edit_choice', 'ff_replace', 'ff_file', 'ff_history', 'ff_rollback', 'ff_trace'].includes(canonical)) return
   const source = record(value)
   if (source.error || source.ok === false) return
-  const action = typeof args.action === 'string' ? args.action : canonical === 'ff_edit' ? 'edit' : tool
-  const request = pick(args, ['action', 'path', 'destination', 'projectId', 'taskId', 'operationId', 'snapshotId',
-    'ticket', 'choice', 'batch', 'node', 'detail', 'receiptRef', 'reportId', 'sourceSymbol', 'taskAction', 'nextTaskId'])
+  const action = typeof args.action === 'string' ? args.action
+    : editing ? 'edit' : canonical === 'ff_replace' ? 'replace' : tool
+  const request = pick(args, ['action', 'path', 'destination', 'teamTaskId', 'operationId', 'snapshotId',
+    'ticket', 'choice', 'batch', 'node', 'detail', 'receiptRef', 'sourceSymbol', 'symbol', 'operation'])
+  if (editing && Array.isArray(args.files)) request.files = args.files.map(file => pick(file, ['path', 'revision']))
   const result = pick(source, ['status', 'ok', 'batch', 'newBatch', 'revertedBatch', 'hash', 'applied', 'skipped',
     'dryRun', 'receiptComplete', 'receiptRef', 'operationReceiptRef', 'ticket', 'snapshotId', 'resultId', 'resultComplete'])
   for (const key of ['operation', 'taskContext', 'verification', 'archived', 'check', 'audit', 'beforeEvidence', 'evaluation', 'snapshot', 'capture']) {
@@ -46,9 +49,7 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
   })
   const payload = record(source.payload)
   if (Object.keys(payload).length) {
-    const projected = pick(payload, ['projectId', 'taskId', 'reportId', 'deletedTaskId', 'receiptComplete', 'available'])
-    for (const key of ['project', 'task', 'nextTask', 'report', 'link']) if (payload[key]) projected[key] = identity(payload[key])
-    for (const key of ['tasks', 'projects', 'reports']) if (Array.isArray(payload[key])) projected[key] = payload[key].map(identity)
+    const projected = pick(payload, ['teamTaskId', 'receiptComplete', 'available'])
     result.payload = projected
   }
   // Cursors are ephemeral. Keep completion and stable snapshot coordinates;
@@ -58,7 +59,9 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
   }
   if (Object.keys(payload).length) result.payloadPage = pick(payload, ['complete', 'total', 'returned'])
   const batch = source.newBatch ?? source.batch
-  const mutation = canonical === 'ff_edit' && action === 'edit'
+  const mutation = editing && action === 'edit'
+    || canonical === 'ff_replace' && action === 'replace'
+    || canonical === 'ff_edit_choice'
     || canonical === 'ff_file' && ['create', 'copy', 'remove', 'move', 'copy_code', 'move_code'].includes(action)
     || canonical === 'ff_rollback'
   return { version: 1, tool, workspace, action, request, result,

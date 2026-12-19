@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync 
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { dataDir } from './data-dir.ts'
-import { atomicWrite, type BatchAttribution } from './ledger.ts'
+import { atomicWrite } from './ledger.ts'
 import type { EditStep, StepCandidate } from './edit-engine.ts'
 
 export const TICKET_TTL_MS = 24 * 60 * 60 * 1000
@@ -35,7 +35,7 @@ export interface TicketCandidate extends StepCandidate {
 }
 
 export interface TicketPayload {
-  attribution?: BatchAttribution
+  teamTaskId?: string
   /** Absolute file path the batch targets. */
   file: string
   /** The full original step list (unchanged — a ticket reply replays it). */

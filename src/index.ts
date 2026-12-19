@@ -25,14 +25,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { FinderPool } from './core.ts'
 import { createFindTool, createGrepTool } from './tools.ts'
 import { createStatusCommand } from './status.ts'
-import { createEditTool, createHistoryTool, createRollbackTool } from './tools-edit.ts'
+import { createEditTool, createHistoryTool } from './tools-edit.ts'
 import { createExecutionGuard, type ForgeFileSystem, type ForgeFsEvents, type ForgePolicyService } from './execution.ts'
 import { AUGMENTED_BUILTINS, installAugmentation, type AugmentHost } from './augment.ts'
-import { installTodoProjects, type TodoProjectHost } from './todo-projects.ts'
 import { createFileTool } from './tools-files.ts'
 import { createReadTool } from './tools-read.ts'
 import { createTraceTool } from './tools-trace.ts'
-import { createProjectTool } from './tools-project.ts'
 import { AstWorkerPool } from './ast-pool.ts'
 import { Config, resolveConfig } from './config.ts'
 import { installBuiltinWrites, type BuiltinWritesHost } from './builtin-writes.ts'
@@ -119,7 +117,6 @@ export function* apply(ctx: Context, rawConfig?: unknown): Generator<unknown, vo
     typeof host.tools.get === 'function' ? { get: (toolName, scope) => host.tools.get?.(toolName, scope) } : undefined
   const augmentation = installAugmentation(host as unknown as AugmentHost, { names: AUGMENTED_BUILTINS })
   if (augmentation !== undefined) yield () => augmentation.dispose()
-  yield installTodoProjects(host as unknown as TodoProjectHost)
   const rows: ForgeRow[] = [
     // Retrieval, not full: source reading is the most frequent call in a session,
     // and another plugin's deny of the built-in `read` would otherwise leave a
@@ -131,7 +128,6 @@ export function* apply(ctx: Context, rawConfig?: unknown): Generator<unknown, vo
     { forge: 'ff_symbols', surface: 'retrieval', build: () => defineForgeTool(createReadTool(workers), guard, integration) },
     { forge: 'ff_edit', surface: 'full', build: () => defineForgeTool(edit, guard, integration) },
     { forge: 'ff_history', surface: 'full', build: () => defineForgeTool(createHistoryTool(), guard, integration) },
-    { forge: 'ff_rollback', surface: 'full', build: () => defineForgeTool(createRollbackTool(pool), guard, integration) },
     { forge: 'ff_file', surface: 'full', build: () => defineForgeTool(createFileTool(), guard, integration) },
     // Full, not retrieval — measured both ways on 2026-11-01. `fftrace` answers
     // wiring questions grep cannot phrase at all, and it never failed once (27
@@ -141,7 +137,6 @@ export function* apply(ctx: Context, rawConfig?: unknown): Generator<unknown, vo
     // retrieval surface for a tool a session uses one time in seven. Move this
     // row to 'retrieval' when wiring questions become the common case.
     { forge: 'ff_trace', surface: 'full', build: () => defineForgeTool(createTraceTool(workers), guard, integration) },
-    { forge: 'ff_project', surface: 'full', build: () => defineForgeTool(createProjectTool(), guard, integration) },
   ]
 
   const registered = planRegistration(config, rows)

@@ -11,8 +11,7 @@ import { defineForgeTool } from '../src-ng/host.ts'
 import { createExecutionGuard } from '../src-ng/execution.ts'
 import { createReadTool, createEditTool } from '../src-ng/tools.ts'
 import { createFileOpsTool } from '../src-ng/tools-file-ops.ts'
-import { createGovernTool } from '../src-ng/discovery.ts'
-import { mountGovernPack } from '../src-ng/govern-pack.ts'
+import { createGovernanceTools } from '../src-ng/govern-pack.ts'
 import { createReadDedup } from '../src-ng/read-dedup.ts'
 import { workdirOf } from '../src-ng/exec.ts'
 import { AUTHOR_INSTRUCTIONS, installHarness } from '../src/harnessmm-plugin.ts'
@@ -84,8 +83,8 @@ function fixture(name, { deduplicate = false, enabled = true } = {}) {
       sections.set(section.name, section.text)
       return () => sections.delete(section.name)
     } },
-    tools: { register(definition, options = {}) {
-      registrations.set(definition.name, { definition, when: options.when })
+    tools: { register(definition) {
+      registrations.set(definition.name, { definition })
       return () => registrations.delete(definition.name)
     } },
     llm: { stream() { throw new Error('selector/provider request is outside the offline test budget') } },
@@ -105,18 +104,21 @@ function fixture(name, { deduplicate = false, enabled = true } = {}) {
   const dedup = deduplicate ? createReadDedup(host) : undefined
   const guard = createExecutionGuard(provider, fsEvents)
   for (const factory of [createReadTool(sidecar, { workdirOf }), createEditTool(sidecar, { workdirOf }),
-    createFileOpsTool(sidecar), createGovernTool(sidecar)]) {
+    createFileOpsTool(sidecar)]) {
     const definition = defineForgeTool(factory, guard, { fs: provider, events: fsEvents })
     host.tools.register(dedup?.wrap(definition) ?? definition)
   }
-  const disposePack = mountGovernPack(host, sidecar, guard)
-  assert.equal(typeof disposePack, 'function')
+  let disposePack = () => {}
+  const enableGovernance = () => {
+    const disposers = createGovernanceTools(sidecar).map(factory => host.tools.register(defineForgeTool(factory, guard)))
+    disposePack = () => disposers.forEach(dispose => dispose())
+  }
   const mount = active => installHarness(host, { enabled: active, selector: 'abstain', admissionThresholdTokens: 1024 }, llmSdk,
     () => ({ audit: event => events.push(event), close() {} }))
   let disposeHarness = mount(enabled)
   const task = llmSdk.createUserMessage({ source: { kind: 'user-rpc', requestId: name }, content: [{ type: 'text', text: 'Perform the fixed local file task and verify the result.' }] })
   let messages = [task], step = 0, turn = 1, serial = 0
-  const surface = () => [...registrations.values()].filter(entry => !entry.when || entry.when({ agent })).map(({ definition }) => ({
+  const surface = () => [...registrations.values()].map(({ definition }) => ({
     name: definition.name, description: definition.description, parameters: definition.parameters,
   }))
   async function model(rows) {
@@ -142,7 +144,7 @@ function fixture(name, { deduplicate = false, enabled = true } = {}) {
   async function execute(call) {
     assert.ok(call, 'a tool call must come from the actual HarnessMM stream')
     const entry = registrations.get(call.name)
-    assert.ok(entry && (!entry.when || entry.when({ agent })), 'tool must be admitted at dispatch')
+    assert.ok(entry, 'tool must be registered at dispatch')
     const args = JSON.parse(call.arguments), definition = entry.definition
     const exec = { agent, name: call.name, callId: call.id, arguments: args, token: Symbol(call.id), signal: abort.signal }
     let canonicalValue
@@ -163,6 +165,7 @@ function fixture(name, { deduplicate = false, enabled = true } = {}) {
     return result
   }
   return {
+    enableGovernance,
     root, agent, events, counts, sections, surface, model, execute,
     reset() { dispatch('agent/turn-stopping', { agent }); turn++; step = 0; messages = [task] },
     setEnabled(active) { disposeHarness(); disposeHarness = mount(active) },
@@ -180,7 +183,7 @@ test('NG read → CAS edit → verify runs through installHarness and real SDK r
     const revision = hash(before)
     const rows = [
       { action: action('forge_read', { path: 'sample.ts' }), accept: [check(['value', 'items', 0, 'revision'], revision)] },
-      { action: action('forge_edit', { path: 'sample.ts', revision, steps: [{ find: before.trim(), replaceWith: after.trim() }], reason: 'HarnessMM integration' }), accept: committed },
+      { action: action('forge_edit', { files: [{ path: 'sample.ts', revision, steps: [{ find: before.trim(), text: after.trim() }] }], reason: 'HarnessMM integration' }), accept: committed },
       { action: action('forge_read', { path: 'sample.ts' }), accept: [check(['value', 'items', 0, 'revision'], hash(after))] },
     ]
     const read = await f.execute(await f.model(rows))
@@ -210,15 +213,15 @@ test('NG business guards distinguish committed edits, ambiguity, previews and pa
     writeFileSync(path.join(f.root, 'sample.ts'), 'const value = 1;\n')
     const followup = { action: action('forge_read', { path: 'sample.ts' }), accept: complete }
     const cases = [
-      { args: { path: 'amb.txt', steps: [{ find: 'same', replaceWith: 'chosen' }], reason: 'ambiguity' }, expected: 'ticket', accept: committed, proceeds: false },
-      { args: { path: 'amb.txt', dryRun: true, steps: [{ find: 'same', replaceWith: 'chosen' }] }, expected: 'ambiguous', accept: committed, proceeds: false },
-      { args: { path: 'sample.ts', dryRun: true, steps: [{ find: 'const value = 1;', replaceWith: 'const value = 2;' }] }, expected: 'preview', accept: committed, proceeds: false },
-      { args: { path: 'sample.ts', dryRun: true, steps: [{ find: 'const value = 1;', replaceWith: 'const value = 2;' }] }, expected: 'preview', accept: [check(['value', 'status'], 'preview')], proceeds: true },
+      { args: { files: [{ path: 'amb.txt', steps: [{ find: 'same', text: 'chosen' }] }], reason: 'ambiguity' }, expected: 'ticket', accept: committed, proceeds: false },
+      { args: { files: [{ path: 'amb.txt', steps: [{ find: 'same', text: 'chosen' }] }], dryRun: true }, expected: 'ambiguous', accept: committed, proceeds: false },
+      { args: { files: [{ path: 'sample.ts', steps: [{ find: 'const value = 1;', text: 'const value = 2;' }] }], dryRun: true }, expected: 'preview', accept: committed, proceeds: false },
+      { args: { files: [{ path: 'sample.ts', steps: [{ find: 'const value = 1;', text: 'const value = 2;' }] }], dryRun: true }, expected: 'preview', accept: [check(['value', 'status'], 'preview')], proceeds: true },
     ]
     for (const scenario of cases) {
       f.reset()
       // A real read establishes the write observation before authoring the edit.
-      const preRead = await f.model([{ action: action('forge_read', { path: scenario.args.path }), accept: complete }, followup])
+      const preRead = await f.model([{ action: action('forge_read', { path: scenario.args.files[0].path }), accept: complete }, followup])
       await f.execute(preRead)
       f.reset()
       const authors = f.events.filter(event => event.type === 'author').length
@@ -272,7 +275,7 @@ test('read dedup preserves real values and HarnessMM observes the finalized NG r
   } finally { f.close() }
 })
 
-test('disabled author hints stay absent; governed surface changes invalidate a live graph', async () => {
+test('disabled author hints stay absent; enabling governance invalidates a live graph', async () => {
   const f = fixture('govern', { enabled: false })
   try {
     assert.doesNotMatch(JSON.stringify(f.surface()), /forge_edg/)
@@ -286,12 +289,13 @@ test('disabled author hints stay absent; governed surface changes invalidate a l
     writeFileSync(path.join(f.root, 'sample.ts'), 'const governance = true;\n')
     assert.equal(f.surface().some(tool => tool.name === 'forge_history'), false)
     const rows = [
-      { action: action('forge_govern', { action: 'discover' }), accept: [check(['isError'], false)] },
+      { action: action('forge_read', { path: 'sample.ts' }), accept: complete },
       { action: action('forge_read', { path: 'sample.ts' }), accept: complete },
     ]
-    const discovered = await f.execute(await f.model(rows))
-    assert.equal(discovered.isError, false)
-    assert.equal(f.surface().some(tool => tool.name === 'forge_history'), true, 'the real govern tool admits its conditional pack')
+    const read = await f.execute(await f.model(rows))
+    assert.equal(read.isError, false)
+    f.enableGovernance()
+    assert.equal(f.surface().some(tool => tool.name === 'forge_history'), true)
     assert.equal(await f.model(), undefined)
     assert.equal(f.counts.forwarded, 2)
     assert.equal(f.counts.executions, 1)

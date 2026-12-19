@@ -1,24 +1,16 @@
 /**
- * Three-way resident prompt-face meter (o200k_base), same basis as
- * ng-compare scenario 20: project every registered tool definition through
- * the host SDK schema renderer, serialize, tokenize; guidance sections
- * tokenized separately.
- *
- *   ng resident  — dsh-forge-ng built lib, only always-admitted schemas
- *                  (the 4 conditional govern schemas mount post-discover, so
- *                  they are NOT resident; the govern stub is).
- *   ng post-disc — same + the 4 conditional schemas (after forge_govern call).
- *   ops resident — installed dsh-ops 0.5.0 native face, assembled from its own
- *                  catalogue (NATIVE_RESIDENT_RAW + bash + discover_tools) and
- *                  its own renderToolingPolicy; host bash base schema inlined
- *                  from the live asar (dsh-tool-bash), ops overlay applied.
+ * Prompt-face meter for Forge's deferred capability packs and dsh-ops' resident face.
+ * The dynamic fake host captures registration conditions, measures the initially
+ * admitted tools, then executes the real forge_discover tool with an agent before
+ * measuring the loaded packs. The legacy fake host ignores registration options,
+ * exercising the static all-tools fallback without a discovery stub.
  *
  * Run: node --experimental-transform-types tools/prompt-3way.mjs
  */
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { getEncoding } from 'js-tiktoken'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const NG_ROOT = path.resolve(ROOT, '..')
@@ -33,41 +25,95 @@ const { promptSdk } = await import(pathToFileURL(path.join('D:/AI/dsh-plugins/ds
 const sdk = await promptSdk()
 
 function measure(definitions, sections) {
-  const schemas = definitions.map((d) => sdk.project(d))
-  const native = JSON.stringify(schemas)
-  const guidance = sections
-    .map((s) => (typeof s?.text === 'string' ? s.text : ''))
-    .filter(Boolean).join('\n\n')
+  const schemas = definitions.map((definition) => sdk.project(definition))
+  const serialized = JSON.stringify(schemas)
+  const guidance = sections.map((section) => typeof section?.text === 'string' ? section.text : '').filter(Boolean).join('\n\n')
   return {
-    tools: schemas.map((s) => s.name),
-    nativeTokens: tokens(native),
+    tools: schemas.map((schema) => schema.name),
+    schemaTokens: tokens(serialized),
     guidanceTokens: tokens(guidance),
-    residentTokens: tokens(native) + tokens(guidance),
+    schemaBytes: bytes(serialized),
+    guidanceBytes: bytes(guidance),
+    totalTokens: tokens(serialized) + tokens(guidance),
+    totalBytes: bytes(serialized) + bytes(guidance),
   }
 }
 
-// --- ng (built lib) --------------------------------------------------------------------------------------------
-{
-  const { apply } = await import(pathToFileURL(path.join(NG_ROOT, 'lib', 'index.js')).href)
-  const definitions = []
-  const sections = []
-  const host = {
-    fs: { resolve: async (f) => ({ targetKey: f, displayPath: f }), processPath: (t) => t?.displayPath ?? t, processPathFromHostPath: (f) => f },
-    get: () => undefined,
-    on: () => () => {},
-    logger: { warn: () => {} },
-    tools: { register: (d, options) => { definitions.push({ d, when: options?.when }); return () => {} }, get: () => undefined, view: () => undefined, restrict: () => () => {} },
-    commands: { register: () => {} },
-    systemPrompt: { section: (s) => { sections.push(s); return () => {} } },
+function fakeRegistry({ dynamic }) {
+  const definitions = new Map()
+  const agentDefinitions = new Map()
+  const inherited = new Map(['read', 'write', 'edit', 'glob', 'grep', 'pwsh'].map((name) => [name, { name }]))
+  const agent = { id: 'prompt-meter-agent', session: { header: { id: 'prompt-meter-session', cwd: NG_ROOT } },
+    ctx: { get: (name) => name === 'tools' ? scoped : undefined } }
+  const scoped = {
+    register(definition) { agentDefinitions.set(definition.name, definition); return () => { agentDefinitions.delete(definition.name) } },
+    restrict() { return () => {} },
   }
-  for await (const d of apply(host, { hideBuiltinTools: true, governPack: true, statusCommand: true })) { /* registrations captured above */ }
-  const resident = definitions.filter((r) => r.when === undefined).map((r) => r.d)
-  const postDisc = definitions.map((r) => r.d)
-  const mResident = measure(resident, sections)
-  const mPost = measure(postDisc, sections)
-  console.log('=== dsh-forge-ng (built lib) ===')
-  console.log(`resident  : ${mResident.residentTokens} tok (native ${mResident.nativeTokens} + guidance ${mResident.guidanceTokens}) — ${mResident.tools.join(', ')}`)
-  console.log(`post-disc : ${mPost.residentTokens} tok (native ${mPost.nativeTokens} + guidance ${mPost.guidanceTokens}) — ${mPost.tools.length} schemas`)
+  const visibleFor = (scope) => new Map([...inherited, ...definitions, ...(scope === agent ? agentDefinitions : [])])
+  const tools = {
+    register(definition) { definitions.set(definition.name, definition); return () => { definitions.delete(definition.name) } },
+    get(name) { return definitions.get(name) ?? inherited.get(name) },
+    restrict() { return () => {} },
+    ...(dynamic ? {
+      visible: visibleFor,
+      names: () => ({ restrictable: new Set([...inherited.keys(), ...definitions.keys()]),
+        known: new Set([...inherited.keys(), ...definitions.keys(), ...agentDefinitions.keys()]) }),
+    } : {}),
+  }
+  return { tools, definitions, agentDefinitions, agent, visibleFor }
+}
+
+async function mountForge({ dynamic }) {
+  const { apply } = await import(pathToFileURL(path.join(NG_ROOT, 'src-ng', 'index.ts')).href)
+  const sections = []
+  const registry = fakeRegistry({ dynamic })
+  const host = {
+    fs: { resolve: async (file) => ({ targetKey: file, displayPath: file }), processPath: (target) => target?.displayPath ?? target, processPathFromHostPath: (file) => file },
+    tools: registry.tools,
+    get: () => undefined,
+    logger: { warn: () => {} },
+    commands: { register: () => () => {} },
+    systemPrompt: { section: (section) => { sections.push(section); return () => {} } },
+  }
+  const disposers = []
+  for await (const dispose of apply(host)) if (typeof dispose === 'function') disposers.push(dispose)
+  return {
+    ...registry,
+    sections,
+    admitted: () => [...registry.visibleFor(registry.agent).values()],
+    async discover() {
+      const tool = registry.definitions.get('forge_discover')
+      if (!tool) return undefined
+      return tool.execute({ packs: ['documents', 'symbol_edit', 'file_ops', 'governance'] }, {
+        name: 'forge_discover', agent: registry.agent, cwd: NG_ROOT,
+        signal: new AbortController().signal, token: Symbol('prompt-meter-discovery'),
+      })
+    },
+    async dispose() { for (const dispose of disposers.reverse()) await dispose() },
+  }
+}
+
+// --- Forge dynamic initial/loaded faces and legacy static fallback ------------------------------------------------
+{
+  const dynamic = await mountForge({ dynamic: true })
+  try {
+    const initial = measure(dynamic.admitted(), dynamic.sections)
+    const discoveryResult = await dynamic.discover()
+    const loaded = measure(dynamic.admitted(), dynamic.sections)
+    console.log(`Forge initial: ${initial.totalTokens} tok (schema ${initial.schemaTokens} + guidance ${initial.guidanceTokens}), ${initial.tools.length} tools`)
+    console.log(`Forge loaded: ${loaded.totalTokens} tok (schema ${loaded.schemaTokens} + guidance ${loaded.guidanceTokens}), ${loaded.tools.length} tools`)
+    console.log(`Forge discovery: ${discoveryResult?.tools?.length ?? 0} tools (${(discoveryResult?.tools ?? []).join(', ')}); ${dynamic.agentDefinitions.size} agent-scoped tools admitted`)
+  } finally {
+    await dynamic.dispose()
+  }
+
+  const legacy = await mountForge({ dynamic: false })
+  try {
+    const fallback = measure(legacy.admitted(), legacy.sections)
+    console.log(`Forge legacy static fallback: ${fallback.totalTokens} tok (schema ${fallback.schemaTokens} + guidance ${fallback.guidanceTokens}), ${fallback.tools.length} tools`)
+  } finally {
+    await legacy.dispose()
+  }
 }
 
 // --- dsh-ops 0.5.0 native face (from its own catalogue) -----------------------------------------------------------
@@ -122,16 +168,16 @@ function measure(definitions, sections) {
     published: ['inspect_local_file', 'glob', 'grep', 'read_files', 'result', 'bash', 'discover_tools'].map(publicToolName),
     levels: { files: true, bash: true, pwsh: false },
   })
-  // Upper bound: the CLI full-ladder policy (all file tools listed).
-  const ladderFull = JSON.parse(readFileSync('C:/Users/Yukina Asaka/AppData/Local/Temp/ng-cmd-probe/ops-ladder.json', 'utf8')).policy
-
   const m = measure(defs, [{ text: policy }])
-  const mFullLadder = tokens(ladderFull)
   // Fairness cross-note: outside ops, the host's own bash stays resident — its
   // schema (base above, before the ops overlay) is the comparable quantity.
   const hostBashTokens = tokens(JSON.stringify(sdk.project(hostBashBase)))
   console.log('=== dsh-ops 0.5.0 native face (catalogue-assembled) ===')
   console.log(`resident  : ${m.residentTokens} tok (native ${m.nativeTokens} + guidance ${m.guidanceTokens}) — ${m.tools.join(', ')}`)
   console.log(`note      : host builtin bash alone = ${hostBashTokens} tok (ng/old world keep it; ops replaces it with ops_bash)`)
-  console.log(`note      : full-ladder policy variant = ${mFullLadder} tok guidance (upper bound if every preset row published at once)`)
+  const ladderPath = 'C:/Users/Yukina Asaka/AppData/Local/Temp/ng-cmd-probe/ops-ladder.json'
+  if (existsSync(ladderPath)) {
+    const { policy } = JSON.parse(readFileSync(ladderPath, 'utf8'))
+    console.log(`note      : full-ladder policy variant = ${tokens(policy)} tok guidance (upper bound if every preset row published at once)`)
+  }
 }

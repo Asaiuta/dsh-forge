@@ -13,7 +13,7 @@ const { FinderPool } = await import('../src/core.ts')
 const { storeFor, recordBatch, putBlob, readLedgerTail } = await import('../src/ledger.ts')
 const { defineTool, ToolRuntime } = await import('@deepseek-ai/dsh-tools')
 const pool = new FinderPool(), edit = createEditTool(pool), history = createHistoryTool()
-const exec = { agent: { session: { header: { cwd: workspace, id: 'diff-test' } } } }
+const exec = { agent: { id: 'diff-test-agent', session: { header: { cwd: workspace, id: 'diff-test' } } } }
 const buffer = s => s === null ? null : Buffer.from(s)
 const patchText = (a,b,file) => { const p = snapshotPatch(buffer(a),buffer(b),file); return p.header + p.hunks.join('') }
 let count = 0, fixture = 0
@@ -36,7 +36,7 @@ async function call(args) {
 }
 function batchFor(file, before, after) {
  const store = storeFor(workspace)
- const batch = recordBatch(store, {kind:'edit', reason:'test', actor:'test', nodes:[{file,op:'update',before:putBlob(store,Buffer.from(before)).id,after:putBlob(store,Buffer.from(after)).id,bytes:Buffer.byteLength(after),eol:'LF',bom:false}]})
+ const batch = recordBatch(store, {kind:'edit', reason:'test', actor:'diff-test', dsh:{sessionId:'diff-test',agentId:'diff-test-agent',rootSessionId:'diff-test',agentName:'父代理 (diff-test-agent)'}, nodes:[{file,op:'update',before:putBlob(store,Buffer.from(before)).id,after:putBlob(store,Buffer.from(after)).id,bytes:Buffer.byteLength(after),eol:'LF',bom:false}]})
  return { store, batch, picks: batch.nodes.map((node,index)=>({node,index})) }
 }
 try {
@@ -159,7 +159,7 @@ await test('multi-node pages preserve every node and inline diff cursors continu
  const store=storeFor(workspace)
  const before='old\n',after='new\n'
  const nodes=Array.from({length:40},(_,i)=>({file:`file-${i}.txt`,op:'update',before:putBlob(store,Buffer.from(before)).id,after:putBlob(store,Buffer.from(after)).id,bytes:4,eol:'LF',bom:false}))
- const batch=recordBatch(store,{kind:'edit',reason:'multi node',actor:'test',nodes})
+ const batch=recordBatch(store,{kind:'edit',reason:'multi node',actor:'diff-test',dsh:{sessionId:'diff-test',agentId:'diff-test-agent',rootSessionId:'diff-test',agentName:'父代理 (diff-test-agent)'},nodes})
  const seen=[];let cursor,pageCount=0
  do {
   const v=await call({batch:batch.id,...(cursor?{cursor}:{})})

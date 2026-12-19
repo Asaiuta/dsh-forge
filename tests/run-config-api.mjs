@@ -1,32 +1,29 @@
 import assert from 'node:assert/strict'
-import { CONFIG_PATH, ConfigEditError, FORGE_ROW_ID, HARNESSMM_ROW_ID, nextConfig, readSettings, nextHarnessConfig, readHarnessSettings } from '../lib/config-api.js'
+import { CONFIG_PATH, ConfigEditError, FORGE_ROW_ID, HARNESSMM_ROW_ID, nextConfig, readSettings, nextHarnessConfig, readHarnessSettings } from '../src/config-api.ts'
 
 let passed = 0
 const ok = (label) => console.log(`  ok ${++passed} - ${label}`)
 const rejects = (run, pattern) => assert.throws(run, (error) => error instanceof ConfigEditError && pattern.test(error.message))
 
-// Absent means the schema default, which is on.
-assert.deepEqual(readSettings(undefined), { surface: 'retrieval', hideBuiltinTools: true })
-assert.deepEqual(readSettings({ surface: 'unknown' }), { surface: 'retrieval', hideBuiltinTools: true })
-assert.deepEqual(readSettings({ surface: 'full', hideBuiltinTools: false }), { surface: 'full', hideBuiltinTools: false })
-assert.deepEqual(readSettings({ surface: 'full', hideBuiltinTools: true }), { surface: 'full', hideBuiltinTools: true })
-ok('config reads retrieval by default and preserves full')
+// Forge settings expose only switches that remain user-configurable.
+assert.deepEqual(readSettings(undefined), { hideBuiltinTools: true, statusCommand: true })
+assert.deepEqual(readSettings({ governPack: false, toolProfile: 'full', hideBuiltinTools: false }), { hideBuiltinTools: false, statusCommand: true })
+ok('retired discovery settings do not enter the settings state')
 
-const foreign = { legacy: { endpoint: 'secret' } }
-assert.deepEqual(nextConfig(foreign, { surface: 'full' }), { ...foreign, surface: 'full', hideBuiltinTools: true })
-ok('unknown config keys survive a save')
-assert.deepEqual(nextConfig({}, { surface: 'retrieval' }), { surface: 'retrieval', hideBuiltinTools: true })
-assert.deepEqual(nextConfig({ hideBuiltinTools: true }, { surface: 'full' }), { surface: 'full', hideBuiltinTools: true })
-assert.deepEqual(nextConfig({ hideBuiltinTools: true }, { surface: 'full', hideBuiltinTools: false }), { surface: 'full', hideBuiltinTools: false })
-rejects(() => nextConfig({}, { surface: 'full', hideBuiltinTools: 'true' }), /hideBuiltinTools/)
-rejects(() => nextConfig({}, { surface: 'replace' }), /surface/)
-rejects(() => nextConfig({}, ['full']), /surface/)
-ok('invalid surfaces are rejected')
+const foreign = { legacy: { endpoint: 'secret' }, governPack: false, toolProfile: 'full' }
+assert.deepEqual(nextConfig(foreign, { hideBuiltinTools: false }), { legacy: foreign.legacy, hideBuiltinTools: false, statusCommand: true })
+ok('save removes retired flags while preserving unrelated configuration')
+assert.deepEqual(nextConfig({}, { hideBuiltinTools: false }), { hideBuiltinTools: false, statusCommand: true })
+assert.deepEqual(nextConfig({ hideBuiltinTools: false }, { statusCommand: false }), { hideBuiltinTools: false, statusCommand: false })
+rejects(() => nextConfig({}, { hideBuiltinTools: 'true' }), /hideBuiltinTools/)
+rejects(() => nextConfig({}, { statusCommand: 1 }), /statusCommand/)
+rejects(() => nextConfig({}, ['full']), /./)
+ok('remaining settings validate and persist independently')
 
-assert.equal(FORGE_ROW_ID, 'dsh-forge')
+assert.equal(FORGE_ROW_ID, 'dsh-forge-ng')
 assert.equal(CONFIG_PATH, '/forge-config')
 ok('route path and row id are pinned')
-assert.equal(HARNESSMM_ROW_ID, 'dsh-forge-harnessmm')
+assert.equal(HARNESSMM_ROW_ID, 'dsh-forge-ng-harnessmm')
 // Exact state expectations include the newly public selector field in the schema.
 assert.deepEqual(readHarnessSettings(undefined, false, false), { harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
 assert.deepEqual(readHarnessSettings({ enabled: true }, true, false), { harnessmmEnabled: true, harnessmmSelector: 'abstain', harnessmmAvailable: true, harnessmmActive: false })
@@ -65,9 +62,9 @@ for (const body of [undefined, null, true, 1, 'model', [], {}, { selector: 'mode
   rejects(() => nextHarnessConfig(harness, body), /./)
 }
 for (const body of [
-  { harnessmmEnabled: true, surface: 'full' },
+  { harnessmmEnabled: true, statusCommand: false },
   { harnessmmEnabled: true, selector: 'model' },
-  { harnessmmSelector: 'model', surface: 'full' },
+  { harnessmmSelector: 'model', statusCommand: false },
   { harnessmmSelector: 'model', extra: 1 },
   { harnessmmEnabled: true, harnessmmSelector: 'model' },
   { harnessmmEnabled: false, harnessmmSelector: 'abstain' },

@@ -800,7 +800,7 @@ fn apply_line_steps(original_text: &str, steps: &[EditStep], options: &EditOptio
                 return EditOutcome::Ambiguous {
                     step_index,
                     candidates,
-                    reason: format!("step {step_index}: {reason} — resend edit with the ticket and a choice"),
+                    reason: format!("step {step_index}: {reason}"),
                     reports,
                 };
             }
@@ -815,7 +815,7 @@ fn apply_line_steps(original_text: &str, steps: &[EditStep], options: &EditOptio
                 if let Some(existing) = inserts.iter().find(|i| i.boundary == boundary) {
                     let mut report = op.report;
                     report.reason = Some(format!(
-                        "two insert steps share the same boundary (after line {boundary}: steps {} and {}) — merge them into one insert step whose text joins both blocks with \\n, or move one to a different after=",
+                        "two insert steps share the same boundary (after line {boundary}: steps {} and {}) — merge them into one insert step whose text joins both blocks with \\n, or choose a different insertion boundary",
                         existing.step_index, op.step_index,
                     ));
                     let reason = report.reason.clone().unwrap_or_default();
@@ -986,7 +986,7 @@ pub fn apply_edit_steps(original_text: &str, steps: &[EditStep], options: &EditO
                 return EditOutcome::Ambiguous {
                     step_index: index,
                     candidates: selected,
-                    reason: format!("step {index}: inline target matches {count} locations — resend edit with the ticket and a choice"),
+                    reason: format!("step {index}: inline target matches {count} locations"),
                     reports: vec![report],
                 };
             }
@@ -1067,7 +1067,7 @@ pub fn apply_literal_replace_all(raw: &str, find: &str, replace_with: &str) -> R
         return Err("literal find must not be empty".into());
     }
     if find == replace_with {
-        return Err("literal find and replaceWith must differ".into());
+        return Err("literal find and replacement text must differ".into());
     }
     let mut count = 0usize;
     let mut first = None;
@@ -1111,14 +1111,14 @@ pub fn apply_literal_edits(raw: &str, edits: &[(String, String)]) -> Result<(Str
             return Err(format!("step {index}: literal step requires nonempty find and explicit replaceWith"));
         }
         if find == replace_with {
-            return Err(format!("step {index}: literal find and replaceWith must differ"));
+            return Err(format!("step {index}: literal find and replacement text must differ"));
         }
         let start = match raw.find(find) {
             Some(start) => start,
             None => return Err(format!("step {index}: literal text not found in original snapshot; whitespace and line endings must match exactly")),
         };
         if raw[start + find.len()..].contains(find) {
-            return Err(format!("step {index}: literal text occurs more than once; narrow find (replaceAll is a single-pattern operation)"));
+            return Err(format!("step {index}: literal text occurs more than once; include more surrounding text in find, or use forge_replace to intentionally replace every occurrence"));
         }
         plans.push((index, start, start + find.len(), replace_with.clone()));
     }

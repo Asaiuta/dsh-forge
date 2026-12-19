@@ -23,6 +23,11 @@ pub fn read(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V
     } else { format };
     let mut forwarded = req.clone();
     let args = forwarded.as_object_mut().ok_or_else(|| V2Error::eparam("read request must be an object", "pass a read request"))?;
+    if !["csv", "tsv"].contains(&selected)
+        && ["encoding", "header"].iter().any(|field| req.get(field).is_some_and(|value| !value.is_null()))
+    {
+        return Err(V2Error::eparam("encoding and headerMode apply to CSV/TSV reads", "omit the table options or use format=csv or tsv"));
+    }
     if ["csv", "tsv", "docx", "pdf"].contains(&selected) {
         if req.get("symbol").is_some() || req.get("#").is_some() || req.get("view").is_some() {
             return Err(V2Error::eparam("document reads do not accept symbol or view", "use format=text for raw source, or format=hex for bytes"));

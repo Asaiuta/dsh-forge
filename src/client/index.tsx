@@ -67,7 +67,7 @@ const BUILTIN_GIT_TAB = 'git'
 const CONFIG_PATH = '/forge-config'
 
 interface Settings {
-  hideBuiltinTools: boolean; governPack: boolean; statusCommand: boolean
+  hideBuiltinTools: boolean; statusCommand: boolean
   harnessmmEnabled: boolean; harnessmmSelector: 'abstain' | 'model'
   harnessmmAvailable: boolean; harnessmmActive: boolean
 }
@@ -165,7 +165,6 @@ async function request(init?: RequestInit): Promise<Settings> {
 function signature(settings: Settings): string {
   return JSON.stringify({
     hideBuiltinTools: settings.hideBuiltinTools,
-    governPack: settings.governPack,
     statusCommand: settings.statusCommand,
   })
 }
@@ -223,7 +222,6 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           hideBuiltinTools: draft.hideBuiltinTools,
-          governPack: draft.governPack,
           statusCommand: draft.statusCommand,
         }),
       })
@@ -298,15 +296,6 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
               disabled={busy}
               onChange={(event) => { patch({ hideBuiltinTools: event.target.checked }) }} />
             {t('hideBuiltinTools')}
-          </label>
-        </div>
-
-        <div className="dfg-field">
-          <label className="dfg-label" htmlFor="dfg-govern-pack">
-            <input id="dfg-govern-pack" type="checkbox" checked={draft.governPack}
-              disabled={busy}
-              onChange={(event) => { patch({ governPack: event.target.checked }) }} />
-            {t('governPack')}
           </label>
         </div>
 

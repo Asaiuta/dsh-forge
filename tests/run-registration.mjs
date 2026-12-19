@@ -33,7 +33,6 @@ const rows = [
   { forge: 'ff_grep', surface: 'retrieval' },
   { forge: 'ff_symbols', surface: 'retrieval' },
   { forge: 'ff_edit', surface: 'full' },
-  { forge: 'ff_project', surface: 'full' },
 ]
 assert.deepEqual(planRegistration(resolveConfig(), rows).map((row) => row.forge), ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols'])
 assert.deepEqual(planRegistration(resolveConfig({ surface: 'full' }), rows).map((row) => row.forge), rows.map((row) => row.forge))
@@ -82,7 +81,7 @@ async function mount(config) {
   })
   const guidance = host.sections[0].text({})
   for (const name of ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols']) assert.ok(guidance.includes(name), name)
-  assert.ok(!/ff_edit|ff_trace|ff_verify|ff_project/.test(guidance), 'full-only tools stay out of the default prompt')
+  assert.ok(!/ff_edit|ff_trace|ff_verify/.test(guidance), 'full-only tools stay out of the default prompt')
   host.plugin.dispose()
   ok('default mount registers retrieval only and advertises the same surface')
 }
@@ -90,9 +89,9 @@ async function mount(config) {
 {
   const host = await mount({ surface: 'full' })
   const names = host.definitions.map((definition) => definition.name)
-  assert.equal(names.length, 11)
-  assert.equal(new Set(names).size, 11, 'SDK registration must not duplicate a public tool')
-  assert.deepEqual([...names].sort(), ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_rollback', 'ff_file', 'ff_trace', 'ff_project'].sort())
+  assert.equal(names.length, 10)
+  assert.equal(new Set(names).size, 10, 'SDK registration must not duplicate a public tool')
+  assert.deepEqual([...names].sort(), ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_file', 'ff_trace'].sort())
   // `ff_read` is back, deliberately and with a narrower meaning: the 2026-11-01
   // split moved its outline/definitions half to ff_symbols and its body half to
   // the built-in read. This restores the body half under the original name.

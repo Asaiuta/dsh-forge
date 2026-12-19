@@ -39,7 +39,7 @@ export async function promptSurface({ config, plugin, visibleNames } = {}) {
     on: () => () => {},
   }
   try {
-    for (const dispose of apply(host, config)) if (typeof dispose === 'function') disposers.push(dispose)
+    for await (const dispose of apply(host, config)) if (typeof dispose === 'function') disposers.push(dispose)
     const visible = [...definitions, ...scoped].filter(d => !allowed || allowed.has(d.name))
     const sdk = await promptSdk()
     const schemas = visible.map(sdk.project)

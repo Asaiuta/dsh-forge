@@ -22,7 +22,6 @@ mod budget;
 mod candidates;
 mod collect;
 mod documents_v2;
-mod read_dispatch;
 mod edit_tool;
 mod edit_v2;
 mod facts;
@@ -33,9 +32,10 @@ mod guard;
 mod lang;
 mod ledger;
 mod metadata;
-mod replace_v2;
+mod read_dispatch;
 mod read_v2;
 mod render;
+mod replace_v2;
 mod search;
 mod search_v2;
 mod symbol;
@@ -44,7 +44,10 @@ mod v2;
 /// The workspace root every v2 method resolves paths against; the TS shell
 /// passes it per request.
 fn root_of(req: &serde_json::Value) -> String {
-    req.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string()
+    req.get("root")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 mod symbols_v2;
@@ -60,22 +63,33 @@ fn v2_dispatch(
 ) -> serde_json::Value {
     let result: Result<(serde_json::Value, String), budget::V2Error> = match method {
         "search" => search_v2::search(req, cursors),
-        "read" => read_dispatch::read(req, cursors),
+        "read" => {
+            let store = ledger::store_for(&root_of(req));
+            ledger::with_consistent_read(&store, || read_dispatch::read(req, cursors))
+        },
         "symbols" => symbols_v2::symbols(req, cursors),
         "writeTargets" => edit_tool::ticket_paths(req.get("ticket").and_then(serde_json::Value::as_str).unwrap_or(""), &root_of(req))
             .map(|files| (serde_json::json!({ "files": files }), String::new())),
         "replaceTargets" => edit_tool::replacement_targets(req, &root_of(req)),
         "edit" => edit_tool::edit(req, &root_of(req)),
         "fileops" => fileops::fileops(req, &root_of(req)),
+        "recoveryTargets" => ledger::recovery_targets(&ledger::store_for(&root_of(req)))
+            .map(|files| (serde_json::json!({ "files": files.iter().map(|file| file.to_string_lossy().into_owned()).collect::<Vec<_>>() }), String::new())),
+        "recover" => ledger::recover_store_report(&ledger::store_for(&root_of(req)))
+            .map(|(targets, restored)| {
+                let files: Vec<String> = targets.iter().map(|file| file.to_string_lossy().into_owned()).collect();
+                let restored: Vec<String> = restored.iter().map(|file| file.to_string_lossy().into_owned()).collect();
+                let rendered = if files.is_empty() { "no interrupted Forge transaction".to_string() }
+                    else { format!("recovered interrupted transaction across {} file(s); restored {}", files.len(), restored.len()) };
+                (serde_json::json!({ "status": if files.is_empty() { "clean" } else { "recovered" }, "files": files, "restored": restored }), rendered)
+            }),
         "guard" => guard::guard_method(req),
         "history" => govern::history(req, &root_of(req)),
         "rollback" => govern::rollback(req, &root_of(req)),
         "trace" => govern::trace(req, &root_of(req)),
-        "project" => govern::project(req, &root_of(req)),
-        "discover" => govern::discover(req, &root_of(req)),
         _ => Err(budget::V2Error::eparam(
             format!("unknown method {method}"),
-            "v2 methods: search, read, edit, fileops, guard, history, rollback, trace, project, discover",
+            "v2 methods: search, read, edit, fileops, recoveryTargets, recover, guard, history, rollback, trace",
         )),
     };
     match result {
@@ -151,12 +165,22 @@ fn read_normalized(path: &str) -> Result<String, String> {
     read_capped(path).map(|bytes| normalize(&bytes))
 }
 
-fn signature_map(symbols: &[symbol::Symbol], text: &str) -> std::collections::BTreeMap<u32, String> {
+fn signature_map(
+    symbols: &[symbol::Symbol],
+    text: &str,
+) -> std::collections::BTreeMap<u32, String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut map = std::collections::BTreeMap::new();
-    fn visit(syms: &[symbol::Symbol], lines: &[&str], map: &mut std::collections::BTreeMap<u32, String>) {
+    fn visit(
+        syms: &[symbol::Symbol],
+        lines: &[&str],
+        map: &mut std::collections::BTreeMap<u32, String>,
+    ) {
         for sym in syms {
-            let line = lines.get((sym.start_line.saturating_sub(1)) as usize).copied().unwrap_or("");
+            let line = lines
+                .get((sym.start_line.saturating_sub(1)) as usize)
+                .copied()
+                .unwrap_or("");
             map.insert(sym.start_line, line.chars().take(500).collect());
             visit(&sym.children, lines, map);
         }
@@ -167,15 +191,36 @@ fn signature_map(symbols: &[symbol::Symbol], text: &str) -> std::collections::BT
 
 fn compute(abs: &str, mtime_ms: u64, size: u64) -> Result<FileOut, String> {
     let Some(l) = lang::detect_lang(abs) else {
-        return Ok(FileOut { lang: None, symbols: Vec::new(), signatures: Default::default(), partial: false, mtime_ms, size });
+        return Ok(FileOut {
+            lang: None,
+            symbols: Vec::new(),
+            signatures: Default::default(),
+            partial: false,
+            mtime_ms,
+            size,
+        });
     };
     if !lang::supported(l) {
-        return Ok(FileOut { lang: Some(l.to_string()), symbols: Vec::new(), signatures: Default::default(), partial: false, mtime_ms, size });
+        return Ok(FileOut {
+            lang: Some(l.to_string()),
+            symbols: Vec::new(),
+            signatures: Default::default(),
+            partial: false,
+            mtime_ms,
+            size,
+        });
     }
     let text = read_normalized(abs)?;
     let (symbols, partial) = Collector::extract(&text, l);
     let signatures = signature_map(&symbols, &text);
-    Ok(FileOut { lang: Some(l.to_string()), symbols, signatures, partial, mtime_ms, size })
+    Ok(FileOut {
+        lang: Some(l.to_string()),
+        symbols,
+        signatures,
+        partial,
+        mtime_ms,
+        size,
+    })
 }
 
 /// Parse-or-cache a batch, keyed by (mtime, size). Phase 1 stats + cache-checks
@@ -185,14 +230,15 @@ fn compute(abs: &str, mtime_ms: u64, size: u64) -> Result<FileOut, String> {
 /// Returns the per-file results plus the number of files that actually had to
 /// be **parsed** (cache misses). The miss count is the honest cache-effectiveness
 /// signal: a fully warm call reports 0.
-fn load_parallel(cache: &mut HashMap<String, Entry>, files: &[String]) -> (Vec<(String, Result<Arc<FileOut>, String>)>, usize) {
+fn load_parallel(
+    cache: &mut HashMap<String, Entry>,
+    files: &[String],
+) -> (Vec<(String, Result<Arc<FileOut>, String>)>, usize) {
     let n = files.len();
     // Stat every path in parallel — a warm query is exactly this per-file stat,
     // and serial metadata syscalls are the dominant warm cost on Windows.
-    let metas: Vec<(String, Option<(u64, u64)>)> = files
-        .par_iter()
-        .map(|f| (f.clone(), fs_meta(f)))
-        .collect();
+    let metas: Vec<(String, Option<(u64, u64)>)> =
+        files.par_iter().map(|f| (f.clone(), fs_meta(f))).collect();
 
     let mut results: Vec<Option<Result<Arc<FileOut>, String>>> = vec![None; n];
     let mut parse_jobs: Vec<(usize, String, u64, u64)> = Vec::new();
@@ -222,7 +268,15 @@ fn load_parallel(cache: &mut HashMap<String, Entry>, files: &[String]) -> (Vec<(
     for (k, (i, f, mtime, size)) in parse_jobs.into_iter().enumerate() {
         let r = parsed[k].clone();
         if let Ok(out) = &r {
-            cache.insert(f, Entry { mtime_ms: mtime, size, out: out.clone(), last_used: std::time::Instant::now() });
+            cache.insert(
+                f,
+                Entry {
+                    mtime_ms: mtime,
+                    size,
+                    out: out.clone(),
+                    last_used: std::time::Instant::now(),
+                },
+            );
         }
         results[i] = Some(r);
     }
@@ -231,15 +285,27 @@ fn load_parallel(cache: &mut HashMap<String, Entry>, files: &[String]) -> (Vec<(
     let out = files
         .iter()
         .enumerate()
-        .map(|(i, f)| (f.clone(), results[i].take().unwrap_or_else(|| Err("parse skipped".to_string()))))
+        .map(|(i, f)| {
+            (
+                f.clone(),
+                results[i]
+                    .take()
+                    .unwrap_or_else(|| Err("parse skipped".to_string())),
+            )
+        })
         .collect();
     (out, misses)
 }
 
 /// Bound retained metadata across workspace switches, preserving recent hits.
 fn trim_cache(cache: &mut HashMap<String, Entry>, cap: usize) {
-    if cache.len() <= cap { return; }
-    let mut oldest: Vec<_> = cache.iter().map(|(key, entry)| (key.clone(), entry.last_used)).collect();
+    if cache.len() <= cap {
+        return;
+    }
+    let mut oldest: Vec<_> = cache
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.last_used))
+        .collect();
     oldest.sort_unstable_by_key(|(_, used)| *used);
     for (key, _) in oldest.into_iter().take(cache.len() - cap) {
         cache.remove(&key);
@@ -265,41 +331,80 @@ fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 fn trace_outcome(abs: &str, bytes: &[u8]) -> Result<String, String> {
-    let l = lang::detect_lang(abs).filter(|l| facts::supports_trace_facts(l)).ok_or("unsupported trace language")?;
-    let (value, partial) = facts::trace_facts(&normalize(bytes), l).ok_or("native extraction declined")?;
-    let outcome = serde_json::json!({ "value": value, "parseErrors": 0, "partialFiles": u8::from(partial) });
+    let l = lang::detect_lang(abs)
+        .filter(|l| facts::supports_trace_facts(l))
+        .ok_or("unsupported trace language")?;
+    let (value, partial) =
+        facts::trace_facts(&normalize(bytes), l).ok_or("native extraction declined")?;
+    let outcome =
+        serde_json::json!({ "value": value, "parseErrors": 0, "partialFiles": u8::from(partial) });
     serde_json::to_string(&outcome).map_err(|e| e.to_string())
 }
 
 /// Read and hash every file in parallel, reuse entries whose content is
 /// unchanged, extract the rest. Errors are never cached.
-fn trace_parallel(cache: &mut HashMap<String, TraceEntry>, files: &[String]) -> Vec<Result<Arc<str>, String>> {
+fn trace_parallel(
+    cache: &mut HashMap<String, TraceEntry>,
+    files: &[String],
+) -> Vec<Result<Arc<str>, String>> {
     let shared: &HashMap<String, TraceEntry> = cache;
-    let computed: Vec<Result<(u64, Arc<str>, bool), String>> = files.par_iter().map(|file| {
-        let bytes = read_capped(file)?;
-        let hash = content_hash(&bytes);
-        if let Some(entry) = shared.get(file).filter(|e| e.hash == hash) { return Ok((hash, entry.json.clone(), false)); }
-        trace_outcome(file, &bytes).map(|json| (hash, Arc::from(json), true))
-    }).collect();
+    let computed: Vec<Result<(u64, Arc<str>, bool), String>> = files
+        .par_iter()
+        .map(|file| {
+            let bytes = read_capped(file)?;
+            let hash = content_hash(&bytes);
+            if let Some(entry) = shared.get(file).filter(|e| e.hash == hash) {
+                return Ok((hash, entry.json.clone(), false));
+            }
+            trace_outcome(file, &bytes).map(|json| (hash, Arc::from(json), true))
+        })
+        .collect();
     let now = std::time::Instant::now();
-    let results = files.iter().zip(computed).map(|(file, result)| result.map(|(hash, json, fresh)| {
-        if fresh { cache.insert(file.clone(), TraceEntry { hash, json: json.clone(), last_used: now }); }
-        else if let Some(entry) = cache.get_mut(file) { entry.last_used = now; }
-        json
-    })).collect();
+    let results = files
+        .iter()
+        .zip(computed)
+        .map(|(file, result)| {
+            result.map(|(hash, json, fresh)| {
+                if fresh {
+                    cache.insert(
+                        file.clone(),
+                        TraceEntry {
+                            hash,
+                            json: json.clone(),
+                            last_used: now,
+                        },
+                    );
+                } else if let Some(entry) = cache.get_mut(file) {
+                    entry.last_used = now;
+                }
+                json
+            })
+        })
+        .collect();
     if cache.len() > MAX_CACHED_FILES {
-        let mut oldest: Vec<_> = cache.iter().map(|(key, entry)| (key.clone(), entry.last_used)).collect();
+        let mut oldest: Vec<_> = cache
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.last_used))
+            .collect();
         oldest.sort_unstable_by_key(|(_, used)| *used);
-        for (key, _) in oldest.into_iter().take(cache.len() - MAX_CACHED_FILES) { cache.remove(&key); }
+        for (key, _) in oldest.into_iter().take(cache.len() - MAX_CACHED_FILES) {
+            cache.remove(&key);
+        }
     }
     results
 }
 
 /// `{"id":..,"ok":true,"results":[...]}` assembled from cached JSON text.
-fn write_trace_response(writer: &mut impl Write, id: &serde_json::Value, results: &[Result<Arc<str>, String>]) -> std::io::Result<()> {
+fn write_trace_response(
+    writer: &mut impl Write,
+    id: &serde_json::Value,
+    results: &[Result<Arc<str>, String>],
+) -> std::io::Result<()> {
     write!(writer, "{{\"id\":{id},\"ok\":true,\"results\":[")?;
     for (index, result) in results.iter().enumerate() {
-        if index > 0 { writer.write_all(b",")?; }
+        if index > 0 {
+            writer.write_all(b",")?;
+        }
         match result {
             Ok(json) => writer.write_all(json.as_bytes())?,
             Err(e) => serde_json::to_writer(&mut *writer, &serde_json::json!({ "error": e }))?,
@@ -316,10 +421,29 @@ mod cache_tests {
     #[test]
     fn eviction_keeps_recent_workspace_entries() {
         let now = std::time::Instant::now();
-        let out = Arc::new(FileOut { lang: None, symbols: vec![], signatures: Default::default(), partial: false, mtime_ms: 0, size: 0 });
+        let out = Arc::new(FileOut {
+            lang: None,
+            symbols: vec![],
+            signatures: Default::default(),
+            partial: false,
+            mtime_ms: 0,
+            size: 0,
+        });
         let mut cache = HashMap::new();
-        for (key, age) in [("old-workspace", 3), ("recent-workspace", 1), ("current-workspace", 0)] {
-            cache.insert(key.to_string(), Entry { mtime_ms: 0, size: 0, out: out.clone(), last_used: now - std::time::Duration::from_secs(age) });
+        for (key, age) in [
+            ("old-workspace", 3),
+            ("recent-workspace", 1),
+            ("current-workspace", 0),
+        ] {
+            cache.insert(
+                key.to_string(),
+                Entry {
+                    mtime_ms: 0,
+                    size: 0,
+                    out: out.clone(),
+                    last_used: now - std::time::Duration::from_secs(age),
+                },
+            );
         }
         trim_cache(&mut cache, 2);
         assert_eq!(cache.len(), 2);
@@ -362,7 +486,16 @@ impl RespItem {
         }
     }
     fn from_err(abs: String, e: String) -> Self {
-        RespItem { abs_path: abs, lang: None, symbols: None, signatures: None, partial: None, mtime_ms: None, size: None, error: Some(e) }
+        RespItem {
+            abs_path: abs,
+            lang: None,
+            symbols: None,
+            signatures: None,
+            partial: None,
+            mtime_ms: None,
+            size: None,
+            error: Some(e),
+        }
     }
 }
 
@@ -383,7 +516,11 @@ struct FindItem {
 fn files_arg(req: &serde_json::Value) -> Vec<String> {
     req.get("files")
         .and_then(|f| f.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -414,16 +551,41 @@ mod stamp {
 
         #[repr(C)]
         #[derive(Default)]
-        struct BasicInfo { creation: i64, access: i64, write: i64, change: i64, attributes: u32 }
+        struct BasicInfo {
+            creation: i64,
+            access: i64,
+            write: i64,
+            change: i64,
+            attributes: u32,
+        }
 
         #[repr(C)]
         #[derive(Default)]
-        struct StandardInfo { allocation: i64, eof: i64, links: u32, delete_pending: u8, directory: u8 }
+        struct StandardInfo {
+            allocation: i64,
+            eof: i64,
+            links: u32,
+            delete_pending: u8,
+            directory: u8,
+        }
 
         #[link(name = "kernel32")]
         extern "system" {
-            fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disposition: u32, flags: u32, template: Handle) -> Handle;
-            fn GetFileInformationByHandleEx(handle: Handle, class: u32, info: *mut c_void, len: u32) -> i32;
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                sa: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+            fn GetFileInformationByHandleEx(
+                handle: Handle,
+                class: u32,
+                info: *mut c_void,
+                len: u32,
+            ) -> i32;
             fn CloseHandle(handle: Handle) -> i32;
         }
 
@@ -450,20 +612,42 @@ mod stamp {
             let mut wide: Vec<u16> = std::ffi::OsStr::new(name.as_ref()).encode_wide().collect();
             wide.push(0);
             unsafe {
-                let handle = CreateFileW(wide.as_ptr(), FILE_READ_ATTRIBUTES, SHARE_ALL, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut());
+                let handle = CreateFileW(
+                    wide.as_ptr(),
+                    FILE_READ_ATTRIBUTES,
+                    SHARE_ALL,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
                 if handle == INVALID_HANDLE_VALUE {
                     return Err(std::io::Error::last_os_error().to_string());
                 }
                 let mut basic = BasicInfo::default();
                 let mut standard = StandardInfo::default();
-                let basic_ok = GetFileInformationByHandleEx(handle, FILE_BASIC_INFO, &mut basic as *mut _ as *mut c_void, std::mem::size_of::<BasicInfo>() as u32);
-                let size_ok = GetFileInformationByHandleEx(handle, FILE_STANDARD_INFO, &mut standard as *mut _ as *mut c_void, std::mem::size_of::<StandardInfo>() as u32);
+                let basic_ok = GetFileInformationByHandleEx(
+                    handle,
+                    FILE_BASIC_INFO,
+                    &mut basic as *mut _ as *mut c_void,
+                    std::mem::size_of::<BasicInfo>() as u32,
+                );
+                let size_ok = GetFileInformationByHandleEx(
+                    handle,
+                    FILE_STANDARD_INFO,
+                    &mut standard as *mut _ as *mut c_void,
+                    std::mem::size_of::<StandardInfo>() as u32,
+                );
                 let error = std::io::Error::last_os_error();
                 CloseHandle(handle);
                 if basic_ok == 0 || size_ok == 0 {
                     return Err(error.to_string());
                 }
-                Ok((ticks_to_ms(basic.write), standard.eof.max(0) as u64, ticks_to_ms(basic.change)))
+                Ok((
+                    ticks_to_ms(basic.write),
+                    standard.eof.max(0) as u64,
+                    ticks_to_ms(basic.change),
+                ))
             }
         }
     }
@@ -604,19 +788,32 @@ fn fold_hash(name: &str) -> u64 {
     };
     let mut hash = OFFSET;
     for byte in source {
-        let value = if name.is_ascii() { byte.to_ascii_lowercase() } else { *byte };
+        let value = if name.is_ascii() {
+            byte.to_ascii_lowercase()
+        } else {
+            *byte
+        };
         hash ^= u64::from(value);
         hash = hash.wrapping_mul(PRIME);
     }
     hash
 }
 
-fn ensure_listing(cache: &mut HashMap<String, ProbeListing>, dir: &str, root_prefix: &str, reads: &mut usize) {
+fn ensure_listing(
+    cache: &mut HashMap<String, ProbeListing>,
+    dir: &str,
+    root_prefix: &str,
+    reads: &mut usize,
+) {
     if cache.contains_key(dir) {
         return;
     }
     let mut value = ProbeListing::default();
-    let parent = if dir.starts_with(root_prefix) { probe_parent(dir) } else { None };
+    let parent = if dir.starts_with(root_prefix) {
+        probe_parent(dir)
+    } else {
+        None
+    };
     if let Some(parent) = parent {
         ensure_listing(cache, parent, root_prefix, reads);
         let listed = &cache[parent];
@@ -659,7 +856,8 @@ fn ensure_listing(cache: &mut HashMap<String, ProbeListing>, dir: &str, root_pre
             Err(error) => {
                 // A missing directory holds no files; anything else (permission
                 // denied, a device) has to be checked probe by probe.
-                let not_a_dir = error.raw_os_error() == Some(267) || error.raw_os_error() == Some(20);
+                let not_a_dir =
+                    error.raw_os_error() == Some(267) || error.raw_os_error() == Some(20);
                 if error.kind() == std::io::ErrorKind::NotFound || not_a_dir {
                     value.empty = true;
                 } else {
@@ -678,12 +876,21 @@ fn ensure_listing(cache: &mut HashMap<String, ProbeListing>, dir: &str, root_pre
 /// not contain is answered from the parent. Links, case-only matches and
 /// unreadable directories fall back to the exact per-probe check.
 fn probes_unchanged(root: &str, probes: &[(String, bool, Option<String>)]) -> (bool, ProbeStats) {
-    let mut stats = ProbeStats { probes: probes.len(), ..ProbeStats::default() };
-    let root_prefix = if root.ends_with('\\') { root.to_string() } else { format!("{root}\\") };
+    let mut stats = ProbeStats {
+        probes: probes.len(),
+        ..ProbeStats::default()
+    };
+    let root_prefix = if root.ends_with('\\') {
+        root.to_string()
+    } else {
+        format!("{root}\\")
+    };
     let mut cache: HashMap<String, ProbeListing> = HashMap::new();
     for (rel, expected_exists, identity) in probes {
         let absolute = probe_join(root, rel);
-        let Some((dir, name)) = probe_split(&absolute) else { return (false, stats) };
+        let Some((dir, name)) = probe_split(&absolute) else {
+            return (false, stats);
+        };
         ensure_listing(&mut cache, dir, &root_prefix, &mut stats.reads);
         let listed = cache.get_mut(dir).expect("listing inserted above");
         let kind = listed.entries.get(name).copied();
@@ -713,7 +920,11 @@ fn probes_unchanged(root: &str, probes: &[(String, bool, Option<String>)]) -> (b
         }
         if listed.real.is_none() {
             stats.reals += 1;
-            listed.real = Some(std::fs::canonicalize(dir).ok().map(|p| strip_verbatim(&p.to_string_lossy())));
+            listed.real = Some(
+                std::fs::canonicalize(dir)
+                    .ok()
+                    .map(|p| strip_verbatim(&p.to_string_lossy())),
+            );
         }
         let Some(real) = listed.real.as_ref().and_then(|v| v.as_ref()) else {
             stats.exact += 1;
@@ -724,7 +935,11 @@ fn probes_unchanged(root: &str, probes: &[(String, bool, Option<String>)]) -> (b
         };
         // `path.join(dir, name)` never doubles a separator, and a drive root
         // canonicalizes to `D:\`.
-        let joined = if real.ends_with('\\') { format!("{real}{name}") } else { format!("{real}\\{name}") };
+        let joined = if real.ends_with('\\') {
+            format!("{real}{name}")
+        } else {
+            format!("{real}\\{name}")
+        };
         if Some(&joined) != identity.as_ref() {
             stats.mismatches += 1;
             return (false, stats);
@@ -738,8 +953,20 @@ fn probes_unchanged(root: &str, probes: &[(String, bool, Option<String>)]) -> (b
 /// (not `.ignore`/global/exclude/parent) are honoured, and the fixed ignore
 /// directories never descend. The root itself is always walked.
 const IGNORE_DIRS: &[&str] = &[
-    "node_modules", ".git", "dist", "build", "out", "target", "vendor",
-    "coverage", ".next", "__pycache__", ".venv", "venv", "tmp", ".cache",
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "vendor",
+    "coverage",
+    ".next",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "tmp",
+    ".cache",
 ];
 
 fn walk_code_files(root: &str) -> Vec<String> {
@@ -752,9 +979,13 @@ fn walk_code_files(root: &str) -> Vec<String> {
         .parents(false)
         .hidden(false)
         .filter_entry(|e| {
-            if e.depth() == 0 { return true }
+            if e.depth() == 0 {
+                return true;
+            }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if !is_dir { return true }
+            if !is_dir {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !IGNORE_DIRS.iter().any(|d| *d == name)
         })
@@ -772,9 +1003,11 @@ fn walk_code_files(root: &str) -> Vec<String> {
 }
 
 fn kinds_arg(req: &serde_json::Value) -> Option<Vec<String>> {
-    req.get("kinds")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+    req.get("kinds").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
+    })
 }
 
 /// Returns the matched items plus the number of supported files that were
@@ -813,7 +1046,9 @@ fn collect_matches(
 fn main() {
     // The fact walk recurses per syntax level (bounded by facts::js MAX_DEPTH);
     // give pool threads room so a deep tree declines instead of overflowing.
-    let _ = rayon::ThreadPoolBuilder::new().stack_size(64 * 1024 * 1024).build_global();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(64 * 1024 * 1024)
+        .build_global();
     let mut reader = std::io::stdin().lock();
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -841,7 +1076,21 @@ fn main() {
 
         // Protocol v2 methods answer with their own envelope and never touch
         // the legacy caches.
-        const V2_METHODS: &[&str] = &["search", "read", "symbols", "writeTargets", "replaceTargets", "edit", "fileops", "guard", "history", "rollback", "trace", "project", "discover"];
+        const V2_METHODS: &[&str] = &[
+            "search",
+            "read",
+            "symbols",
+            "writeTargets",
+            "replaceTargets",
+            "edit",
+            "fileops",
+            "recoveryTargets",
+            "recover",
+            "guard",
+            "history",
+            "rollback",
+            "trace",
+        ];
         if V2_METHODS.contains(&method) {
             let response = v2_dispatch(&req, &id, method, &mut cursors);
             let _ = serde_json::to_writer(&mut writer, &response);
@@ -858,10 +1107,18 @@ fn main() {
         let response = match method {
             "textFacts" => {
                 let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let lang = match req.get("syntax").and_then(|v| v.as_str()) { Some("typescript") => "typescript", Some("tsx") => "tsx", _ => "javascript" };
+                let lang = match req.get("syntax").and_then(|v| v.as_str()) {
+                    Some("typescript") => "typescript",
+                    Some("tsx") => "tsx",
+                    _ => "javascript",
+                };
                 match rayon::scope(|_| facts::text_facts(text, lang)) {
-                    Some((facts, partial)) => serde_json::json!({ "id": id, "ok": true, "facts": facts, "partial": partial }),
-                    None => serde_json::json!({ "id": id, "ok": false, "error": "native extraction declined" }),
+                    Some((facts, partial)) => {
+                        serde_json::json!({ "id": id, "ok": true, "facts": facts, "partial": partial })
+                    }
+                    None => {
+                        serde_json::json!({ "id": id, "ok": false, "error": "native extraction declined" })
+                    }
                 }
             }
             // Batched identity stamps for the caller's warm-path cache check.
@@ -900,8 +1157,10 @@ fn main() {
                             .filter_map(|item| {
                                 let fields = item.as_array()?;
                                 let rel = fields.first()?.as_str()?.to_string();
-                                let exists = fields.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-                                let identity = fields.get(2).and_then(|v| v.as_str()).map(String::from);
+                                let exists =
+                                    fields.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+                                let identity =
+                                    fields.get(2).and_then(|v| v.as_str()).map(String::from);
                                 Some((rel, exists, identity))
                             })
                             .collect()
@@ -933,7 +1192,9 @@ fn main() {
                 let cwd = req.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
                 let pattern = req.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
                 match search::glob(root, cwd, pattern) {
-                    Ok(paths) => serde_json::json!({ "id": id, "ok": true, "complete": true, "paths": paths }),
+                    Ok(paths) => {
+                        serde_json::json!({ "id": id, "ok": true, "complete": true, "paths": paths })
+                    }
                     Err(error) => serde_json::json!({ "id": id, "ok": false, "error": error }),
                 }
             }
@@ -943,7 +1204,9 @@ fn main() {
                 let pattern = req.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
                 let include = req.get("include").and_then(|v| v.as_str());
                 match search::grep(root, cwd, pattern, include) {
-                    Ok(matches) => serde_json::json!({ "id": id, "ok": true, "complete": true, "matches": matches }),
+                    Ok(matches) => {
+                        serde_json::json!({ "id": id, "ok": true, "complete": true, "matches": matches })
+                    }
                     Err(error) => serde_json::json!({ "id": id, "ok": false, "error": error }),
                 }
             }
@@ -977,22 +1240,36 @@ fn main() {
             }
             "findSymbols" => {
                 let files = files_arg(&req);
-                let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let name = req
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let kinds = kinds_arg(&req);
                 let (loaded, misses) = load_parallel(&mut cache, &files);
                 let (items, scanned) = collect_matches(loaded, &name, &kinds);
                 serde_json::json!({ "id": id, "ok": true, "items": items, "parsed": scanned, "reparsed": misses })
             }
             "findSymbolsRoot" => {
-                let root = req.get("root").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let root = req
+                    .get("root")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = req
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let kinds = kinds_arg(&req);
                 let files = walk_code_files(&root);
                 // Mixed-language trees are served natively now that all eleven
                 // grammars ship; `allSupported` stays in the protocol so a future
                 // ungrammared extension degrades instead of silently dropping
                 // matches. The caller falls back to its hybrid WASM path when false.
-                let all_supported = files.iter().all(|f| matches!(lang::detect_lang(f.as_str()), Some(l) if lang::supported(l)));
+                let all_supported = files.iter().all(
+                    |f| matches!(lang::detect_lang(f.as_str()), Some(l) if lang::supported(l)),
+                );
                 if !all_supported {
                     serde_json::json!({ "id": id, "ok": true, "allSupported": false })
                 } else {
@@ -1001,7 +1278,9 @@ fn main() {
                     serde_json::json!({ "id": id, "ok": true, "allSupported": true, "items": items, "parsed": scanned, "reparsed": misses })
                 }
             }
-            _ => serde_json::json!({ "id": id, "ok": false, "error": format!("unknown method {method}") }),
+            _ => {
+                serde_json::json!({ "id": id, "ok": false, "error": format!("unknown method {method}") })
+            }
         };
 
         let _ = serde_json::to_writer(&mut writer, &response);

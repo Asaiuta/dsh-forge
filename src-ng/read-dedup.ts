@@ -64,9 +64,8 @@ function harmless(exec: Readonly<ToolExecution>): boolean {
     'ops_read_pdf', 'ops_read_docx', 'ops_read_table', 'ops_glob', 'ops_grep', 'ops_stat', 'ops_diff', 'ops_status', 'ops_discover_tools'].includes(exec.name)) return true
   const args = data(exec.arguments)
   return exec.name === 'forge_file' && args?.action === 'stat'
-    || exec.name === 'forge_edit' && args?.dryRun === true
-    || exec.name === 'forge_govern' && (['discover', 'history', 'trace'].includes(args?.action)
-      || args?.action === 'rollback' && args?.dryRun !== false)
+    || ['forge_edit', 'forge_edit_lines', 'forge_edit_symbol'].includes(exec.name) && args?.dryRun === true
+    || exec.name === 'forge_rollback' && args?.rollbackMode === 'preview'
 }
 
 /** Wrap the final content hook only: execution, permissions, I/O and value remain intact. */

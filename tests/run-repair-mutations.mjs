@@ -12,7 +12,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-repair-'))
 import { defineTool, ToolRuntime } from '@deepseek-ai/dsh-tools'
 const root = path.join(dir, 'work'); fs.mkdirSync(root)
 process.env.DSH_FORGE_DATA_DIR = path.join(dir, 'data')
-const exec = { agent: { session: { header: { cwd: root, id: 'repair' } } }, token: {} }
+const exec = { agent: { id: 'repair-agent', session: { header: { cwd: root, id: 'repair' } } }, token: {} }
 const pool = new FinderPool(), file = createFileTool(), edit = createEditTool(pool)
 const put = (name, text) => fs.writeFileSync(path.join(root, name), text)
 const get = name => fs.readFileSync(path.join(root, name))

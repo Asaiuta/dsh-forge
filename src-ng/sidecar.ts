@@ -31,7 +31,6 @@ function mutates(request: Omit<SidecarRequest, 'id'>): boolean {
   return request.method === 'edit' && request.dryRun !== true
     || request.method === 'fileops' && request.action !== 'stat'
     || request.method === 'rollback' && request.dryRun === false
-    || request.method === 'project' && ['create', 'task'].includes(String(request.action))
 }
 
 export class Sidecar {

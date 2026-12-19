@@ -5,8 +5,6 @@ import path from 'node:path'
 import assert from 'node:assert/strict'
 import { getEncoding } from 'js-tiktoken'
 const { createEditTool, createHistoryTool } = await import(process.argv.includes('--built') ? '../lib/tools-edit.js' : '../src/tools-edit.ts')
-import { createProjectTool } from '../src/tools-project.ts'
-import { captureTodoProject, projectAction } from '../src/projects.ts'
 import { FinderPool } from '../src/core.ts'
 import { recordBatch, storeFor, putBlob } from '../src/ledger.ts'
 import { snapshotPatch, oversizedHunk } from '../src/history.ts'
@@ -20,11 +18,11 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-workflow-'))
 const previous = process.env.DSH_FORGE_DATA_DIR
 process.env.DSH_FORGE_DATA_DIR = path.join(root, 'private')
 const workspace = path.join(root, 'work'); fs.mkdirSync(workspace)
-const exec = { agent: { session: { header: { cwd: workspace, id: 'workflow-cost' } } } }
+const exec = { agent: { id: 'workflow-agent', session: { header: { cwd: workspace, id: 'workflow-cost' } } } }
 const subprocess = testSubprocess(), pool = new FinderPool()
 const services = { get: n => ({ subprocess, sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: workspace }) } })[n] }
 const factory = createEditTool(pool, services), edit = defineForgeTool(factory)
-const history = defineForgeTool(createHistoryTool()), project = defineForgeTool(createProjectTool())
+const history = defineForgeTool(createHistoryTool())
 const runtime = Object.create(ToolRuntime.prototype); runtime.canonicalResults = new WeakMap(); runtime.concludingExecutions = new WeakSet()
 const encodings = Object.fromEntries(['o200k_base', 'cl100k_base'].map(n => [n, getEncoding(n)]))
 const results = []
@@ -99,24 +97,6 @@ try {
     results.at(-1).completeEvidence = true
   }
 
-  const callProject = measurement('task pagination across an unrelated report submission')
-  const p = await captureTodoProject(workspace, { sessionId: 'workflow', callId: 'one', turn: 1 },
-    Array.from({ length: 3 }, (_, i) => ({ content: `Task ${i}`, status: 'pending' })))
-  const query = { action: 'get', projectId: p.id, detail: 'tasks', limit: 1 }
-  const first = (await callProject(project, query)).payload
-  assert.ok(first.nextCursor)
-  await projectAction({ action: 'report', workspace, projectId: p.id, revision: p.revision, status: 'draft', conclusion: 'unrelated report', issues: [] })
-  let seen = [...first.tasks], cursor = first.nextCursor, restarted = false
-  while (cursor) {
-    let next = await callProject(project, { ...query, cursor })
-    if (next.error) {
-      assert.match(next.error, /snapshot changed/); assert.equal(restarted, false); restarted = true; seen = []
-      next = await callProject(project, query)
-    }
-    seen.push(...next.payload.tasks); cursor = next.payload.nextCursor
-  }
-  assert.deepEqual(seen.map(t => t.id), p.tasks.map(t => t.id)); results.at(-1).completeEvidence = true
-
   const callDiff = measurement('long path near-budget hunk: full applicable patch')
   const filename = Array.from({ length: 9 }, (_, i) => `${i}${'d'.repeat(54)}`).join('/') + '/sample.txt'
   const before = Array.from({ length: 8 }, (_, i) => `${i}${'a'.repeat(849)}\n`).join('')
@@ -124,6 +104,7 @@ try {
   const patch = snapshotPatch(Buffer.from(before), Buffer.from(after), filename)
   assert.equal(patch.hunks.length, 1); assert.equal(oversizedHunk(patch.hunks[0]), false)
   const store = storeFor(workspace), batch = recordBatch(store, { kind: 'edit', reason: 'near boundary', actor: 'workflow-cost',
+    dsh: { sessionId: 'workflow-cost', agentId: 'workflow-agent', rootSessionId: 'workflow-cost', agentName: '父代理 (workflow-agent)' },
     nodes: [{ file: filename, op: 'update', before: putBlob(store, Buffer.from(before)).id, after: putBlob(store, Buffer.from(after)).id, bytes: Buffer.byteLength(after), eol: 'LF', bom: false }] })
   const selected = await callDiff(history, { batch: batch.id })
   let text = ''
@@ -137,10 +118,6 @@ try {
   }
   assert.equal(text, patch.header + patch.hunks.join('')); results.at(-1).completeEvidence = true
 
-  const callVerify = measurement('path verification with default checks')
-  const checked = await callVerify(edit, { action: 'verify', path: 'eval.mjs' })
-  results.at(-1).status = checked.check.status
-  results.at(-1).checks = checked.check.checks.map(c => ({ kind: c.kind, status: c.status }))
   for (const row of results) {
     row.callCount = row.calls.length; row.errorCount = row.calls.filter(c => c.error || c.value.error).length
     row.totals = Object.fromEntries(Object.entries(encodings).map(([n, enc]) => {

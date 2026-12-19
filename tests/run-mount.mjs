@@ -59,11 +59,11 @@ const plugin = ctx.plugin(apply, { surface: 'full' })
 // Services were provided before mount; activation should be immediate.
 await new Promise((resolve) => setImmediate(resolve))
 
-assert.equal(registeredTools.length, 11, `expected 11 tools, got ${registeredTools.length}`)
+assert.equal(registeredTools.length, 9, `expected 9 tools, got ${registeredTools.length}`)
 assert.equal(registeredCommands.length, 1, 'expected 1 command')
 assert.deepEqual(
   registeredTools.map((d) => d.name),
-  ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_rollback', 'ff_file', 'ff_trace', 'ff_project'],
+  ['ff_read', 'ff_glob', 'ff_find', 'ff_grep', 'ff_symbols', 'ff_edit', 'ff_history', 'ff_file', 'ff_trace'],
   'tool registration order changed',
 )
 assert.equal(registeredCommands[0].name, 'forge-status')
@@ -80,7 +80,7 @@ assert.equal(section.text({}), '', 'no reachable forge tool must render no guida
 reachable = new Set(['ff_grep'])
 const subset = section.text({})
 assert.ok(subset.includes('ff_grep'), 'guidance must name the reachable tool')
-assert.ok(!/ff_symbols|ff_find|ff_edit|ff_trace|ff_file|ff_history|ff_rollback|ff_verify|ff_project/.test(subset), 'a subset must not promise unavailable capabilities')
+assert.ok(!/ff_symbols|ff_find|ff_edit|ff_trace|ff_file|ff_history|ff_rollback|ff_verify/.test(subset), 'a subset must not promise unavailable capabilities')
 reachable = new Set(registeredTools.map(d => d.name))
 // Both host shapes, because the routing line differs and only one of them is
 // allowed to mention a built-in that is not there. A registry with no built-in
@@ -145,7 +145,6 @@ const REBILLED = [
   ['ff_file read-before-write', /read before chang/i, /Read before writing/],
   ['host-path re-rooting', /Pass path at any/, /re-roots onto it/],
   ['ff_file read-before-write', /Read before writing/, /Read before writing/],
-  ['ff_rollback dry run', /dry[- ]run first/, /Inspect the default dry run/],
 ]
 for (const [name, forbidden, owner] of REBILLED) {
   assert.ok(!forbidden.test(rendered), `${name} is back in the guidance — a schema already states it`)

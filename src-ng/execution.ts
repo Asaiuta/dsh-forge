@@ -1,5 +1,23 @@
 /** Shared-local provider adapter: policy checks precede byte transactions. */
 import path from 'node:path'
+
+const workspaceWriteTails = new Map<string, Promise<void>>()
+
+async function withWorkspaceWrite<T>(workspace: string, operation: () => Promise<T>): Promise<T> {
+  const absolute = path.resolve(workspace)
+  const key = process.platform === 'win32' ? absolute.toLowerCase() : absolute
+  const previous = workspaceWriteTails.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>(resolve => { release = resolve })
+  workspaceWriteTails.set(key, current)
+  await previous
+  try {
+    return await operation()
+  } finally {
+    release()
+    if (workspaceWriteTails.get(key) === current) workspaceWriteTails.delete(key)
+  }
+}
 import { canonicalTarget } from './fs-paths.ts'
 import { resolveWorkdir, type WorkingDirectories, type ForgeExec } from './exec.ts'
 
@@ -76,26 +94,28 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
       }
     }
     const withNativeWrite = async <T>(files: readonly string[], operation: () => Promise<T> | T): Promise<T> => {
-      await authorizeNativePaths(files)
-      if (provider.sandboxMode !== undefined && !provider.withLock) throw new Error('forge requires the DSH shared-local provider transaction lock')
-      const targets = await Promise.all(files.map(file => provider.resolve(file, { cwd, signal: exec?.signal })))
-      const keys = [...new Set(targets.map(target => target.targetKey))].sort((a, b) => String(a).localeCompare(String(b)))
-      const lock = async (index: number): Promise<T> => {
-        if (index < keys.length && provider.withLock) return provider.withLock(keys[index], () => lock(index + 1))
-        const current = await Promise.all(files.map(file => provider.resolve(file, { cwd, signal: exec?.signal })))
-        if (current.some((target, i) => target.targetKey !== targets[i].targetKey)) throw new Error('native target changed while waiting for the DSH provider lock')
-        await prepareNativeWrite(files)
-        exec?.signal?.throwIfAborted()
-        const result = await operation()
-        if (provider.stat && events.emit) {
-          for (const target of current) {
-            const state = await provider.stat(target)
-            events.emit('fs/observed', target, state ? { kind: 'present', version: state.version } : { kind: 'absent' }, exec)
+      return withWorkspaceWrite(cwd, async () => {
+        await authorizeNativePaths(files)
+        if (provider.sandboxMode !== undefined && !provider.withLock) throw new Error('forge requires the DSH shared-local provider transaction lock')
+        const targets = await Promise.all(files.map(file => provider.resolve(file, { cwd, signal: exec?.signal })))
+        const keys = [...new Set(targets.map(target => target.targetKey))].sort((a, b) => String(a).localeCompare(String(b)))
+        const lock = async (index: number): Promise<T> => {
+          if (index < keys.length && provider.withLock) return provider.withLock(keys[index], () => lock(index + 1))
+          const current = await Promise.all(files.map(file => provider.resolve(file, { cwd, signal: exec?.signal })))
+          if (current.some((target, i) => target.targetKey !== targets[i].targetKey)) throw new Error('native target changed while waiting for the DSH provider lock')
+          await prepareNativeWrite(files)
+          exec?.signal?.throwIfAborted()
+          const result = await operation()
+          if (provider.stat && events.emit) {
+            for (const target of current) {
+              const state = await provider.stat(target)
+              events.emit('fs/observed', target, state ? { kind: 'present', version: state.version } : { kind: 'absent' }, exec)
+            }
           }
+          return result
         }
-        return result
-      }
-      return lock(0)
+        return lock(0)
+      })
     }
     const beginNativeRead = async (file: string) => {
       await authorizeNativePaths([file])

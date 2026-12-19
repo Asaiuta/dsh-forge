@@ -8,7 +8,7 @@ import { testSubprocess } from './lib/eval-subprocess.mjs'
 import { ToolRuntime } from '@deepseek-ai/dsh-tools'
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-eval-'))
 process.env.DSH_FORGE_DATA_DIR = path.join(root, 'private')
-const exec = { agent: { session: { header: { cwd: root, id: 'eval-test' } } } }
+const exec = { agent: { id: 'eval-test-agent', session: { header: { cwd: root, id: 'eval-test' } } } }
 const subprocess = testSubprocess()
 let mode = 'danger-full-access', sandbox
 const services = { get: n => ({ subprocess, sandboxPolicy: { resolve: () => ({ mode, workspaceRoot: root }) }, sandbox })[n] }

@@ -1,21 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives'
-import { jsonRequest } from './project-http'
+import { jsonRequest } from './http'
 import { InfoTip } from './info-tip'
 
-interface Operation { id: string; tool: string; state: string; actor: string; startedAt: number; finishedAt?: number; batches: number[]; note?: string; active: boolean; cancellable: boolean; cancelRequestedAt?: number }
+interface Operation { id: string; tool: string; state: string; actor: string; agentName?: string; parentAgentName?: string; startedAt: number; finishedAt?: number; batches: number[]; note?: string; active: boolean; cancellable: boolean; cancelRequestedAt?: number }
 interface Page { items: Operation[]; total: number; snapshot: string; nextCursor?: string }
 interface Detail { operation: Operation; digest: string; receipt: { snapshot: string; text: string; offset: number; total: number; complete: boolean; nextOffset?: number } }
 const states: Record<string, string> = { running: '进行中', completed: '已完成', committed: '已提交', rejected: '已拒绝', unknown: '待核对' }
-const names: Record<string, string> = { ff_project: '项目', ff_edit: '编辑', ff_file: '文件', ff_rollback: '回退' }
-export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { workspace: string; projectId?: string; initialId?: string; onBatch(batch: number): void }) {
-  const [page, setPage] = useState<Page | null>(null), [detail, setDetail] = useState<Detail | null>(null), [query, setQuery] = useState(initialId ?? '')
+const names: Record<string, string> = { ff_edit: '编辑', ff_file: '文件', ff_rollback: '回退' }
+export function OperationsPanel({ workspace, sessionId, onBatch }: { workspace: string; sessionId: string; onBatch(batch: number): void }) {
+  const [page, setPage] = useState<Page | null>(null), [detail, setDetail] = useState<Detail | null>(null), [query, setQuery] = useState('')
   const [listBusy, setListBusy] = useState(false), [detailBusy, setDetailBusy] = useState(false), [cancelBusy, setCancelBusy] = useState(false)
   const [error, setError] = useState(''), [confirmCancel, setConfirmCancel] = useState(false)
   const busy = listBusy || detailBusy || cancelBusy
   const epoch = useRef(0), selected = useRef(''), listRequest = useRef(0), detailRequest = useRef(0)
-  const params = (extra: Record<string, string> = {}) => new URLSearchParams({ workspace, ...(projectId ? { projectId } : {}), ...extra }).toString()
+  const params = (extra: Record<string, string> = {}) => new URLSearchParams({ sessionId, workspace, ...extra }).toString()
   async function list(more = false) {
+    if (!sessionId || !workspace) { setPage(null); setListBusy(false); return }
     const generation = epoch.current, request = ++listRequest.current; setListBusy(true); setError('')
     try {
       const value = await jsonRequest<Page>('/forge-operations', params(more && page?.nextCursor ? { cursor: page.nextCursor } : {}))
@@ -24,6 +25,7 @@ export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { 
     finally { if (generation === epoch.current && request === listRequest.current) setListBusy(false) }
   }
   async function inspect(id: string, more = false) {
+    if (!sessionId || !workspace) return
     const generation = epoch.current, request = ++detailRequest.current; selected.current = id; setDetailBusy(true); setError(''); setConfirmCancel(false)
     if (detail?.operation.id !== id) setDetail(null)
     try {
@@ -36,10 +38,10 @@ export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { 
     finally { if (generation === epoch.current && request === detailRequest.current) setDetailBusy(false) }
   }
   useEffect(() => {
-    epoch.current++; selected.current = ''; setDetail(null); setPage(null); setQuery(initialId ?? ''); setConfirmCancel(false); setDetailBusy(false); setCancelBusy(false)
-    void list(); if (initialId) void inspect(initialId)
+    epoch.current++; selected.current = ''; setDetail(null); setPage(null); setQuery(''); setConfirmCancel(false); setDetailBusy(false); setCancelBusy(false)
+    void list()
     return () => { epoch.current++ }
-  }, [workspace, projectId, initialId])
+  }, [workspace, sessionId])
   useEffect(() => {
     if (!detail?.operation.active) return
     const timer = setInterval(() => { if (!busy && !confirmCancel) void inspect(detail.operation.id) }, 2000)
@@ -49,7 +51,7 @@ export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { 
     if (!detail) return
     const generation = epoch.current; setCancelBusy(true); setError('')
     try {
-      await jsonRequest('/forge-operations', '', { action: 'cancel', workspace, operationId: detail.operation.id })
+      await jsonRequest('/forge-operations', '', { action: 'cancel', workspace, sessionId, operationId: detail.operation.id })
       if (generation === epoch.current) { setConfirmCancel(false); await inspect(detail.operation.id) }
     } catch (cause) { if (generation === epoch.current) setError(String(cause instanceof Error ? cause.message : cause)) }
     finally { if (generation === epoch.current) setCancelBusy(false) }
@@ -70,7 +72,7 @@ export function OperationsPanel({ workspace, projectId, initialId, onBatch }: { 
     {detail ? <section className="dfg-operation-detail" aria-label={`操作详情 ${detail.operation.id}`}>
       <div className="dfg-section-bar"><h4>{names[detail.operation.tool] ?? detail.operation.tool}</h4><span className={`dfg-op-state dfg-op-${detail.operation.state}`}>{states[detail.operation.state] ?? detail.operation.state}</span>
         <Button size="sm" disabled={busy} onClick={() => { selected.current = ''; setDetail(null); setConfirmCancel(false) }}>返回操作记录</Button></div>
-      <dl className="dfg-record-fields"><dt>操作 ID</dt><dd>{detail.operation.id}</dd><dt>发起者</dt><dd>{detail.operation.actor === 'forge-projects-http' ? '管理界面' : detail.operation.actor}</dd><dt>开始</dt><dd>{new Date(detail.operation.startedAt).toLocaleString()}</dd>
+      <dl className="dfg-record-fields"><dt>操作 ID</dt><dd>{detail.operation.id}</dd><dt>署名</dt><dd>{detail.operation.agentName ? `${detail.operation.parentAgentName ? `${detail.operation.parentAgentName} / ` : ''}${detail.operation.agentName}` : detail.operation.actor}</dd><dt>开始</dt><dd>{new Date(detail.operation.startedAt).toLocaleString()}</dd>
         {detail.operation.finishedAt ? <><dt>结束</dt><dd>{new Date(detail.operation.finishedAt).toLocaleString()}</dd></> : null}</dl>
       {detail.operation.state === 'unknown' ? <p role="status" className="dfg-consequence">结果未确认。先核对文件与批次，不要换操作 ID 重复提交。</p> : null}
       {detail.operation.note && detail.operation.state !== 'unknown' ? <p className="dfg-error dfg-break">{detail.operation.note}</p> : null}

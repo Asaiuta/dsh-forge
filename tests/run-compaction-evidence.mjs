@@ -53,8 +53,6 @@ try {
   assert.deepEqual(archived.result.archived,{id:'archive-1',persisted:true})
   const captured=compactionEvidence('ff_trace',{capture:true},{snapshot:{snapshotId:'frozen-snapshot',strength:'content'}},workspace)
   assert.equal(captured.result.snapshot.snapshotId,'frozen-snapshot')
-  const task=compactionEvidence('ff_project',{action:'task_update',projectId:'p1',taskId:'t1'}, {ok:true,payload:{project:{id:'p1',revision:3,status:'active'},task:{id:'t1',status:'doing',coordination:{revision:2,owner:'session-a'}}}},workspace)
-  assert.equal(task.result.payload.task.coordination.owner,'session-a')
   const receiptRef='b'.repeat(64)
   assert.equal(compactionEvidence('ff_edit',{}, {status:'ticket',receiptRef,receiptComplete:false},workspace).result.receiptRef,receiptRef)
   console.log('PASS real edit/create/move metadata, JSON replay, non-commits, stale checks, identities and ephemeral cursors')

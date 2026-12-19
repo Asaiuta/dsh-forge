@@ -11,9 +11,9 @@
  *
  * @module dsh-forge-ng/host
  */
-import { defineTool, type ParameterSchemaSpec, type ValueSchemaSpec, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, type ParameterSchemaSpec, type ValueSchemaSpec, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
-import { cleanArgs, type ArgHygiene } from './param-hygiene.ts'
+import { normalizeToolArgs, type ArgHygiene } from './param-hygiene.ts'
 import type { ForgeFileSystem, ForgeFsEvents } from './execution.ts'
 import { compactionEvidence, type EvidenceValue } from './compaction-evidence.ts'
 
@@ -28,6 +28,7 @@ interface Factory<V, O extends ValueSchemaSpec> {
   output: { schema: O; render(args: unknown, value: V): Array<{ type: 'text'; text: string }> }
   isConcurrencySafe(args?: Record<string, unknown>): boolean
   hygiene?: ArgHygiene
+  argumentHelp?: string
   execute(args: Record<string, unknown>, exec: ForgeExec | undefined, raw?: ForgeExec): Promise<unknown>
 }
 function assertJson(value: unknown): asserts value is Json {
@@ -36,46 +37,6 @@ function assertJson(value: unknown): asserts value is Json {
   if (Array.isArray(value)) { value.forEach(assertJson); return }
   if (typeof value === 'object') { Object.values(value).forEach(assertJson); return }
   throw new TypeError('forge returned a non-JSON value')
-}
-/** The empty form a strict upstream leaves behind: no value, therefore no intent. */
-function isEmptyForm(value: unknown): boolean {
-  return value === 0 || typeof value === 'string' && value.trim() === ''
-}
-/**
- * Step-level twin of `cleanArgs`.
- *
- * A strict function-schema upstream marks every declared step property as
- * required, so a `find` step arrives as `{find, replaceWith, start:0, end:0,
- * after:0, text:'', expect:''}`. The line engine reads presence rather than
- * value, so that filler makes every target step contradict itself ("target
- * cannot use start, end, after, text") and the whole batch is refused.
- *
- * Only the empty/zero form is dropped, and only next to `find`: `after:0` alone
- * is a real insert at the file start, and a non-default coordinate next to
- * `find` is still the caller contradicting itself — that trade stays refused.
- * `replaceWith:''` is never touched: an empty replacement deletes the match.
- *
- * The filler can also be the `find` itself. When the caller used a numbered
- * range, the same upstream fills `find` and `replaceWith` with `''`; an empty
- * string names no text to locate, so it is filler too and must go, otherwise
- * the engine reads a `target` step and rejects the range that carries the
- * intent. A non-empty `find` keeps its `replaceWith:''` — that deletes a match.
- */
-function cleanSteps(steps: unknown): unknown {
-  if (!Array.isArray(steps)) return steps
-  return steps.map((step) => {
-    if (!step || typeof step !== 'object' || Array.isArray(step)) return step
-    const next = { ...(step as Record<string, unknown>) }
-    if (typeof next.find !== 'string') return next
-    for (const key of ['start', 'end', 'after', 'text', 'expect']) {
-      if (isEmptyForm(next[key])) delete next[key]
-    }
-    if (next.find.trim() === '') {
-      delete next.find
-      if (next.replaceWith === '') delete next.replaceWith
-    }
-    return next
-  })
 }
 export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V, O>, guard?: (exec: ForgeExec | undefined, args: Record<string, unknown>, tool: string) => Promise<ForgeExec>,
   integration?: { fs?: ForgeFileSystem; events: ForgeFsEvents }) {
@@ -104,17 +65,7 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
       return saved ?? factory.output.render(args, value as unknown as V)
     } },
     async execute(input, exec) {
-      const args = cleanArgs(input, factory.hygiene)
-      args.steps = cleanSteps(args.steps)
-      if (Array.isArray(args.files)) args.files = args.files.map(file => {
-        if (!file || typeof file !== 'object' || Array.isArray(file)) return file
-        const selection = { ...file }
-        for (const key of ['symbol', 'revision']) {
-          if (typeof selection[key] === 'string' && selection[key].trim() === '') delete selection[key]
-        }
-        selection.steps = cleanSteps(selection.steps)
-        return selection
-      })
+      const args = input
       const guarded: ForgeExec = guard ? await guard(exec, args, factory.name) : exec
       const value = await factory.execute(args, guarded, exec as unknown as ForgeExec)
       if (typeof value === 'object' && value !== null && 'error' in value && typeof value.error === 'string') {
@@ -139,11 +90,48 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
       return result
     },
   })
+  definition.parameters.additionalProperties = false
   ;(definition as unknown as Record<string, unknown>)[FORGE_DEFINITION_TAG] = factory.name
   definition.output.presentationMeta = (args, value) => {
     if (typeof args !== 'object' || args === null || typeof value !== 'object' || value === null || Array.isArray(value)) return null
     const forgeEvidence = evidence.get(args)?.get(JSON.stringify(value))
     return forgeEvidence ? { forgeEvidence } as unknown as Json : null
   }
+
+  const normalizeArguments = (input: unknown) => normalizeToolArgs(input, definition.parameters, factory.hygiene)
+  const sdkExecute = definition.execute
+  definition.execute = async (input, exec) => {
+    const args = normalizeArguments(input)
+    let value
+    try {
+      value = await sdkExecute(args, exec)
+    } catch (error) {
+      if (error instanceof ToolArgsError && factory.argumentHelp) {
+        throw new ToolArgsError([...error.violations, factory.argumentHelp])
+      }
+      throw error
+    }
+    if (args !== input && typeof input === 'object' && input !== null && !Array.isArray(input) &&
+      typeof args === 'object' && args !== null && !Array.isArray(args)) {
+      const savedProjections = projections.get(args)
+      const savedEvidence = evidence.get(args)
+      if (savedProjections) projections.set(input, savedProjections)
+      if (savedEvidence) evidence.set(input, savedEvidence)
+    }
+    return value
+  }
+
+  if (definition.isConcurrencySafe) {
+    const sdkIsConcurrencySafe = definition.isConcurrencySafe
+    definition.isConcurrencySafe = (args) => sdkIsConcurrencySafe(normalizeArguments(args))
+  }
+  const sdkRender = definition.output.render
+  definition.output.render = (args, value) => {
+    const saved = typeof args === 'object' && args !== null && !Array.isArray(args)
+      ? projections.get(args)?.get(JSON.stringify(value)) : undefined
+    if (saved) return saved
+    return sdkRender(normalizeArguments(args), value)
+  }
+
   return definition
 }

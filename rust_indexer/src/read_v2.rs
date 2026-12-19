@@ -83,8 +83,8 @@ pub fn resolve_symbol_exact<'a>(symbols: &'a [Symbol], name: &str) -> Result<&'a
         0 => Err(V2Error::eparam(format!("symbol not found: {name}"), "read the whole file and copy the exact qualified name, or use forge_symbols")),
         1 => Ok(found[0]),
         n => Err(V2Error::eparam(
-            format!("ambiguous symbol ({n} matches); use its qualified name and declaration line"),
-            "prefix the name with its parent scope (a::b) to disambiguate",
+            format!("ambiguous symbol ({n} matches)"),
+            "use forge_symbols view=outline and copy a unique qualified name; if names repeat, use line ranges for reads or start/end steps for edits",
         )),
     }
 }
@@ -148,7 +148,7 @@ fn same_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     { left.created().ok() == right.created().ok() }
 }
 
-fn opened_identity(file: &std::fs::File) -> Result<(u64, u64), V2Error> {
+pub(crate) fn opened_identity(file: &std::fs::File) -> Result<(u64, u64), V2Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -550,7 +550,7 @@ pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
         return Err(V2Error::eparam("files must contain 1-20 selections", "split the batch"));
     }
     let mut out = Vec::with_capacity(arr.len());
-    for sel in arr {
+    for (index, sel) in arr.iter().enumerate() {
         let obj = sel.as_object().ok_or_else(|| V2Error::eparam("each selection must be an object", "files:[{path,...}]"))?;
         let path = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
         if path.is_empty() || path.len() > 2048 {
@@ -582,7 +582,10 @@ pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
         }
         if let (Some(s), Some(e)) = (start_line, end_line) {
             if e < s {
-                return Err(V2Error::eparam("endLine precedes startLine", "swap or fix the range"));
+                return Err(V2Error::eparam(
+                    format!("files[{index}] ({path:?}): endLine ({e}) precedes startLine ({s})"),
+                    "startLine/endLine are 1-based absolute inclusive line numbers; set endLine >= startLine. For N lines, use endLine = startLine + N - 1. Top-level offset/limit do not apply to files batches",
+                ));
             }
         }
         out.push(Selection { path: path.to_string(), symbol, start_line, end_line });
@@ -962,8 +965,16 @@ mod tests {
         assert_eq!(selections_of(&ok).unwrap().len(), 2);
         let empty = json!([]);
         assert!(selections_of(&empty).is_err());
-        let bad_range = json!([{ "path": "a.rs", "startLine": 5, "endLine": 2 }]);
-        assert!(selections_of(&bad_range).is_err());
+        let bad_range = json!([
+            { "path": "a.rs", "startLine": 150, "endLine": 235 },
+            { "path": "queue.rs", "startLine": 1070, "endLine": 290 },
+        ]);
+        let error = selections_of(&bad_range).unwrap_err();
+        assert_eq!(error.code, "EPARAM");
+        assert_eq!(error.message, "files[1] (\"queue.rs\"): endLine (290) precedes startLine (1070)");
+        assert!(error.recover.contains("absolute inclusive line numbers"));
+        assert!(error.recover.contains("endLine = startLine + N - 1"));
+        assert!(error.recover.contains("offset/limit do not apply"));
         let bad_field = json!([{ "path": "a.rs", "wat": 1 }]);
         assert!(selections_of(&bad_field).is_err());
         let both = json!([{ "path": "a.rs", "symbol": "x", "startLine": 1 }]);

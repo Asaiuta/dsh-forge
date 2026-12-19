@@ -9,8 +9,8 @@ import { resolveBeforeEvidence } from './tools-trace.ts'
 import { findSymbol, parseFile, normalizeText, symbolSpan, syntaxValid, detectLanguage } from './ast.ts'
 import { applyEditSteps } from './edit-engine.ts'
 import { isSymbolicLink } from './fs-paths.ts'
-import { validateAttribution, withTaskClaim } from './projects.ts'
 import { operationTool } from './operations.ts'
+import { resolveLedgerAuthor } from '../src-ng/ledger-origin.ts'
 
 /** Leading spaces of the nearest usable line at/after the insertion point (then before),
  *  skipping the moved range in same-file moves and tab-indented lines — space re-indent only.
@@ -144,7 +144,7 @@ function validateFileArgs(args: Record<string, unknown>): void {
   const action = required(args, 'action')
   const fields = FILE_FIELDS[action]
   if (!fields) throw new Error(`unknown file action: ${action}; symbol editing belongs to ff_edit`)
-  const allowed = new Set(['action', 'path', 'reason', 'snapshotId', 'projectId', 'taskId', ...fields])
+  const allowed = new Set(['action', 'path', 'reason', 'snapshotId', 'teamTaskId', ...fields])
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) throw new Error(`${key} is not allowed for action=${action}`)
     if (args[key] === undefined) continue
@@ -190,8 +190,7 @@ function fileToolDefinition() {
       beforeSymbol: { type: 'string', description: 'Insert before this destination symbol.' },
       indent: { type: 'string', enum: ['auto', 'none'], description: 'Transfers only: auto (default) re-indents, none keeps block bytes.' },
       reason: { type: 'string', description: 'Required for writes: why this change; recorded in history.' },
-      projectId: { type: 'string', description: 'Optional explicit project attribution in this workspace; not inferred from GUI selection.' },
-      taskId: { type: 'string', description: 'Optional non-archived task; requires projectId.' },
+      teamTaskId: { type: 'string', description: 'Optional active DSH Team task owned by this Agent; recorded in construction history.' },
       snapshotId: { type: 'string', description: 'Baseline from ff_trace capture=true: reads must match those bytes, a create must be absent from it.' },
     },
     output: { schema: { type: 'object', additionalProperties: false, properties: {
@@ -252,7 +251,7 @@ function fileToolDefinition() {
         }
         const snapshotId = typeof args.snapshotId === 'string' ? args.snapshotId.trim() : ''
         const committed = await withFileLock(store.dir, () => withFileLocks([source, ...(destination ? [destination] : [])], async () => {
-          const attribution = validateAttribution(workspace, args, exec?.agent?.session?.header?.id ?? 'unknown')
+          const author = resolveLedgerAuthor(exec, args.teamTaskId)
           await prepareWorkspace(store, exec)
           exec?.signal?.throwIfAborted()
           // Checked inside the locks, for the same reason ff_edit checks inside
@@ -411,7 +410,7 @@ function fileToolDefinition() {
           }
           exec?.signal?.throwIfAborted()
           return await withNativeWrite(exec, changes.map(change => change.file), () => {
-            validateAttribution(workspace, attribution ?? {}, exec?.agent?.session?.header?.id ?? 'unknown')
+            const author = resolveLedgerAuthor(exec, args.teamTaskId)
             for (const change of changes) {
               const current = read(change.file)
               if ((current === null) !== (change.before === null) || current && change.before && !current.equals(change.before)) throw new Error('file changed during planning; nothing written')
@@ -420,11 +419,11 @@ function fileToolDefinition() {
               const file = path.relative(store.root, change.file).split(path.sep).join('/')
               const enc = detectEncoding((change.after ?? change.before ?? Buffer.alloc(0)).toString('utf8'))
               const known = readKnownState(store, file)
-              if (change.before && known && putBlob(store, change.before).id !== known.hash) recordExternalState(store, file, change.before, enc.eol, enc.bom)
+              if (change.before && known && putBlob(store, change.before).id !== known.hash) recordExternalState(store, file, change.before, enc.eol, enc.bom, author.dsh)
               return { file, op: change.after === null ? 'delete' : change.before === null ? 'create' : 'update', before: change.before === null ? null : putBlob(store, change.before).id,
                 after: change.after === null ? null : putBlob(store, change.after).id, bytes: change.after?.length ?? 0, eol: enc.eol, bom: enc.bom }
             })
-            const commit = () => withTaskClaim(workspace, attribution, exec?.agent?.session?.header?.id ?? 'unknown', () => commitFiles(store, { kind: 'edit', actor: exec?.agent?.session?.header?.id ?? 'unknown', reason, nodes, ...(attribution ? { attribution } : {}) }, changes))
+            const commit = () => commitFiles(store, { kind: 'edit', actor: author.actor, reason, nodes, ...(author.dsh ? { dsh: author.dsh } : {}) }, changes)
             const batch = action === 'create' ? withCreateParents(source, workspace, () => hasPendingTransaction(store), commit) : commit()
             return { batch: batch.id, files: nodes.map(node => node.file), ...(transferNote ? { note: transferNote } : {}) }
           })

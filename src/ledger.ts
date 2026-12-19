@@ -167,6 +167,23 @@ export interface LedgerNode {
 
 export interface BatchAttribution { projectId: string; taskId?: string }
 
+export interface DshLedgerTask {
+  id: string
+  revision: number
+  subject: string
+  ownerId: string
+}
+
+export interface DshLedgerOrigin {
+  sessionId: string
+  agentId: string
+  rootSessionId?: string
+  agentName: string
+  parentAgentName?: string
+  teamId?: string
+  task?: DshLedgerTask
+}
+
 export interface LedgerBatch {
   t: 'b'
   id: number
@@ -177,6 +194,7 @@ export interface LedgerBatch {
   reverted?: number
   transaction?: string
   attribution?: BatchAttribution
+  dsh?: DshLedgerOrigin
   operation?: OperationIdentity
   nodes: LedgerNode[]
 }
@@ -293,12 +311,14 @@ export function recordExternalState(
   raw: Buffer,
   eol: LedgerNode['eol'],
   bom: boolean,
+  dsh?: DshLedgerOrigin,
 ): { batch: LedgerBatch; blobId: string } {
   const { id } = putBlob(store, raw)
   const batch = recordBatch(store, {
     kind: 'external',
     reason: 'external modification detected before edit (hash mismatch vs ledger)',
     actor: 'system:external',
+    ...(dsh ? { dsh } : {}),
     nodes: [{ file: relFile, op: 'external', before: null, after: id, bytes: raw.length, eol, bom }],
   })
   return { batch, blobId: id }
@@ -336,6 +356,21 @@ function freezeRecord<T>(value: T): T {
   return value
 }
 function validateRecord(rec: LedgerBatch, previousId: number, line: number): void {
+  const dsh = rec?.dsh
+  const validDsh = dsh === undefined || !!dsh && typeof dsh === 'object' && !Array.isArray(dsh)
+    && typeof dsh.sessionId === 'string' && !!dsh.sessionId.trim()
+    && typeof dsh.agentId === 'string' && !!dsh.agentId.trim()
+    && typeof dsh.agentName === 'string' && !!dsh.agentName.trim()
+    && (dsh.rootSessionId === undefined || typeof dsh.rootSessionId === 'string' && !!dsh.rootSessionId.trim())
+    && (dsh.parentAgentName === undefined || typeof dsh.parentAgentName === 'string' && !!dsh.parentAgentName.trim())
+    && (dsh.teamId === undefined || typeof dsh.teamId === 'string' && !!dsh.teamId.trim())
+    && (dsh.task === undefined || !!dsh.task && typeof dsh.task === 'object' && !Array.isArray(dsh.task)
+      && typeof dsh.task.id === 'string' && !!dsh.task.id.trim()
+      && Number.isSafeInteger(dsh.task.revision) && dsh.task.revision > 0
+      && typeof dsh.task.subject === 'string' && !!dsh.task.subject.trim()
+      && typeof dsh.task.ownerId === 'string' && dsh.task.ownerId === dsh.agentId && !!dsh.teamId)
+    && Object.keys(dsh).every(key => ['sessionId', 'agentId', 'rootSessionId', 'agentName', 'parentAgentName', 'teamId', 'task'].includes(key))
+    && (dsh.task === undefined || Object.keys(dsh.task).every(key => ['id', 'revision', 'subject', 'ownerId'].includes(key)))
   if (!rec || rec.t !== 'b' || !Number.isSafeInteger(rec.id) || rec.id !== previousId + 1
     || !Number.isFinite(rec.ts) || !['edit', 'rollback', 'external', 'project'].includes(rec.kind)
     || typeof rec.reason !== 'string' || typeof rec.actor !== 'string' || !Array.isArray(rec.nodes)
@@ -343,6 +378,7 @@ function validateRecord(rec: LedgerBatch, previousId: number, line: number): voi
       || typeof rec.attribution.projectId !== 'string' || !rec.attribution.projectId.trim()
       || rec.attribution.taskId !== undefined && (typeof rec.attribution.taskId !== 'string' || !rec.attribution.taskId.trim())
       || Object.keys(rec.attribution).some(key => !['projectId', 'taskId'].includes(key)))
+    || !validDsh
     || rec.operation !== undefined && (!rec.operation || typeof rec.operation.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(rec.operation.id) || typeof rec.operation.digest !== 'string' || !/^[a-f0-9]{64}$/.test(rec.operation.digest))
     || rec.nodes.some(node => !node || typeof node.file !== 'string' || !['update', 'create', 'delete', 'external'].includes(node.op)
       || ![node.before, node.after].every(hash => hash === null || typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))

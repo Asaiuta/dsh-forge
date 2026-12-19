@@ -71,3 +71,33 @@ automatic prepare), but the host was not reloaded; generated local artifacts
 do not establish deployment to the running GUI.
 The existing GUI URL returned `403 Browser access disabled`, so neither deployment
 nor browser E2E acceptance is claimed.
+
+## Paired native-tool token fixtures
+
+`native-parity.mjs` replays fixed file/search/edit tasks against the installed DSH `read`/`write`/`edit`/`glob`/`grep` implementations in separate temporary workspaces. It asserts equal evidence or final file bytes before reporting rendered-result and token counts. The report includes native package versions, fixture hash, Forge source hash, and core binary hash.
+
+```sh
+node --experimental-transform-types tools/native-parity.mjs --host "D:/tmp/native-parity-modules/node_modules" --json tools/native-parity-report.json
+node --test tools/native-parity-accounting.test.mjs
+```
+
+`native-parity-accounting.mjs` uses the installed DSH schema projector, counts each explicit synthetic model turn, and carries earlier tool-call/result text into later rounds. `--reuse-discount` defaults to `0` (cold); a positive value is only a cache what-if. It includes a synthetic final reply with zero output tokens because no reply text is supplied. The fixtures model scripted workflows, not the original 438-step session. They omit user/assistant prose and provider envelopes; the cache discount is a what-if, not measured billing. The native arm mounts the installed `dsh-fs-sandbox` in `danger-full-access` mode and projects six definitions; only `read`/`write`/`edit`/`glob`/`grep` are callable. This includes the real escalation fields on `write`/`edit`. `pwsh` schema and guidance come from `dsh-tool-pwsh`, captured with background fields enabled and an inert shell stub carrying the current `danger-full-access` policy. No PowerShell command is run. If the real session uses sandboxed PowerShell, its schema variant differs and must be projected with that mode.
+
+## Per-step usage extraction
+
+`session-usage-sanitize.mjs` reads one explicitly selected `session.v4.jsonl.zstd` file and emits only step indexes, numeric usage, tool names/counts, and local token estimates. It never writes tool arguments or message text. `--max-events` reproduces a known event-count snapshot without loading other sessions.
+
+```sh
+node tools/session-usage-sanitize.mjs "<session.v4.jsonl.zstd>" --max-events 2651 --out "<new-redacted-report.json>"
+node --test tools/session-usage-sanitize.test.mjs
+```
+
+The audited 2,651-event cut is preserved in `original-session-token-usage-redacted-v2.json`. It contains 438 `step/start` records and 436 usage-bearing assistant messages; two started steps have no provider usage record.
+
+The context estimate is `inputTokens + cacheReadTokens`; result and call-payload text estimates use local `o200k_base`, not provider billing. The report separates these measurements and labels the estimates.
+
+The native host can be smoke-tested independently. It reports the six definitions while rejecting `pwsh` execution:
+
+```sh
+node tools/native-parity-host.mjs --host "D:/tmp/native-parity-modules/node_modules" --root "D:/tmp/native-parity-workspace"
+```

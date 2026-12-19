@@ -77,8 +77,7 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
       }
       assertJson(value)
       const resultEvidence = compactionEvidence(factory.name, args, value,
-        typeof (value as Record<string, unknown>)?.workspace === 'string' ? (value as Record<string, string>).workspace
-          : factory.name === 'ff_project' && typeof args.workspace === 'string' ? args.workspace : workdirOf(guarded))
+        typeof (value as Record<string, unknown>)?.workspace === 'string' ? (value as Record<string, string>).workspace : workdirOf(guarded))
       let presentation
       try { presentation = await freezePresentation(factory.name, args, value as Record<string, unknown>, guarded ?? {}, integration?.fs, integration?.events) }
       catch { /* committed operations must remain visible as success */ }

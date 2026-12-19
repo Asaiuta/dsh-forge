@@ -12,9 +12,9 @@ test('retrieval and trace factories expose canonical names only', () => {
   assert.equal(createReadTool().name, 'ff_symbols')
   assert.equal(createTraceTool().name, 'ff_trace')
 })
-test('guidance covers independent verification and project governance', () => {
+test('guidance covers independent verification and available governance', () => {
   assert.ok(!('verify' in FORGE_TOOLS))
-  assert.equal(FORGE_TOOLS.project, 'ff_project')
+  assert.ok(!Object.values(FORGE_TOOLS).includes('ff_project'))
   const text = forgeGuidance(Object.keys(FORGE_TOOLS))
   for (const name of Object.values(FORGE_TOOLS)) assert.ok(text.includes(name), name)
   // `ff_read` is live again (source reading, not the retired outline/definitions
@@ -36,6 +36,7 @@ test('irrelevant trace parameters fail before scanning', async () => {
 })
 test('grep describes positive context and non-ASCII literal matching explicitly', () => {
   const tool = createGrepTool(pool)
-  assert.match(tool.parameters.context.description, /positive/)
+  assert.match(tool.parameters.beforeContext.description, /Lines before/)
+  assert.match(tool.parameters.afterContext.description, /Lines after/)
   assert.match(tool.description, /non-ASCII/)
 })

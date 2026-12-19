@@ -1,5 +1,5 @@
 /**
- * dsh-forge-ng tool factories: four resident tools over the forge-core
+ * dsh-forge-ng tool factories: focused resident tools over the forge-core
  * sidecar (docs/ng-rewrite-spec.md §1). The Rust engine owns semantics and
  * byte budgets; each factory only declares a lean schema, forwards the call,
  * and hands the sidecar's rendered text to the model through a WeakMap —
@@ -7,11 +7,14 @@
  *
  * @module dsh-forge-ng/tools
  */
-import path from 'node:path'
 import type { ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import path from 'node:path'
 import { workdirOf, type ForgeExec, type ToolFailure } from './exec.ts'
 import { Sidecar, SidecarCallError } from './sidecar.ts'
 import { runRequest } from './requests.ts'
+import type { DshLedgerServices } from './ledger-origin.ts'
+import { EDIT_OUTPUT_SCHEMA, createEditTool, createEditLinesTool, createEditSymbolTool } from './tools-edit.ts'
+export { createEditTool, createEditLinesTool, createEditSymbolTool }
 
 /** Rendered text travels beside the value via WeakMap, never inside it. */
 const renderedByValue = new WeakMap<object, string>()
@@ -45,18 +48,18 @@ const LIMIT = { default: 100, max: 500 } as const
 // ---------------------------------------------------------------------------
 
 const SEARCH_PARAMETERS: ParameterSchemaSpec = {
-  what: { type: 'string', required: true, enum: ['name', 'path', 'content'], description: 'name: fuzzy filename (typos tolerated); path: glob pattern relative to path root; content: text search.' },
-  pattern: { type: 'string', description: 'name/path: the query or glob ("!" prefix excludes, in path mode). content: the text to find.' },
-  patterns: { type: 'array', items: { type: 'string' }, description: 'content only: 2-16 literals OR-matched in one pass. Excludes pattern.' },
-  mode: { type: 'string', enum: ['fuzzy', 'plain', 'regex'], description: 'content only: default fuzzy for a word; plain literal; regex case-sensitive unless (?i).' },
-  path: { type: 'string', description: 'Root directory or file; absolute or workspace-relative, default workspace.' },
-  glob: { type: 'array', items: { type: 'string' }, description: 'Relative-path glob filter; "!" excludes. Applies after path.' },
-  multiline: { type: 'boolean', description: 'content + plain/regex: match across lines; counts nonoverlapping matches, not matching lines. Default false; regex dot needs (?s) to include newlines.' },
-  beforeContext: { type: 'integer', description: 'content: lines before each hit, 0-20; default 0.' },
-  afterContext: { type: 'integer', description: 'content: lines after each hit, 0-20; default 0.' },
-  outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count', 'summary'], description: 'content (default) returns lines; the others answer the whole tree.' },
-  limit: { type: 'integer', description: `Hits per page (default ${LIMIT.default}, max ${LIMIT.max}); pages also stop at 32 KiB rendered.` },
-  cursor: { type: 'string', description: 'Previous nextCursor; keep all other arguments unchanged.' },
+  what: { type: 'string', required: true, enum: ['name', 'path', 'content'], description: 'name=fuzzy filename; path=glob; content=matching text.' },
+  pattern: { type: 'string', description: 'Query or glob. Path mode accepts ! exclusions; content OR terms belong in patterns.' },
+  patterns: { type: 'array', items: { type: 'string' }, description: 'Content only: 2-16 literal OR terms; use instead of pattern.' },
+  mode: { type: 'string', enum: ['auto', 'fuzzy', 'plain', 'regex'], description: 'Content only: auto/fuzzy/plain/regex; plain is literal; regex is case-sensitive unless (?i).' },
+  path: { type: 'string', description: 'Workspace-relative or absolute search root; default workspace.' },
+  glob: { type: 'array', items: { type: 'string' }, description: 'Relative path filters after path; ! excludes.' },
+  multiline: { type: 'boolean', description: 'Content + plain/regex only; cross-line matching. Default false; regex dot spans lines with (?s).' },
+  beforeContext: { type: 'integer', description: 'Optional context for content results: 0-20 lines before each hit.' },
+  afterContext: { type: 'integer', description: 'Optional context for content results: 0-20 lines after each hit.' },
+  outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count', 'summary'], description: 'files_with_matches, count and summary locate; content returns matching lines.' },
+  limit: { type: 'integer', description: `Hits/page: default ${LIMIT.default}, max ${LIMIT.max}; rendered cap 32 KiB.` },
+  cursor: { type: 'string', description: 'Continue from nextCursor with the same query.' },
 }
 
 const SEARCH_ITEM_SCHEMA = {
@@ -80,9 +83,12 @@ const SEARCH_ITEM_SCHEMA = {
 export function createSearchTool(sidecar: Sidecar, _execProps: ExecProps) {
   return {
     name: 'forge_search',
-    description: 'Search the workspace: fuzzy file names (what=name, typo-tolerant), path patterns (what=path, glob syntax), or contents (what=content: fuzzy/plain/regex, 2-16 literal OR via patterns). '
-      + 'Pages stop at 32 KiB rendered; paginate with cursor. Counts scan beyond display caps; scanComplete=false means totals are lower bounds.',
+    description: 'Search filenames, paths or contents. Use cursor for more pages; scanComplete=false means totals are lower bounds.',
     parameters: SEARCH_PARAMETERS,
+    hygiene: {
+      zeroMeansAbsent: ['limit'],
+      keepEmptyWhen: (args: Record<string, unknown>) => args.multiline === true ? ['pattern'] : [],
+    },
     output: {
       schema: {
         type: 'object',
@@ -114,7 +120,7 @@ export function createSearchTool(sidecar: Sidecar, _execProps: ExecProps) {
           what: args.what,
           pattern: args.pattern ?? '',
           ...(args.patterns !== undefined ? { patterns: args.patterns } : {}),
-          ...(args.mode !== undefined ? { mode: args.mode } : {}),
+          ...(args.mode !== undefined && args.mode !== 'auto' ? { mode: args.mode } : {}),
           root: workdirOf(exec),
           ...(args.path !== undefined ? { rel: args.path } : {}),
           ...(args.glob !== undefined ? { globs: args.glob } : {}),
@@ -138,22 +144,29 @@ export function createSearchTool(sidecar: Sidecar, _execProps: ExecProps) {
 // ---------------------------------------------------------------------------
 
 const READ_PARAMETERS: ParameterSchemaSpec = {
-  path: { type: 'string', description: 'Single file, absolute or workspace-relative; `<file>#<Symbol>` reads that definition. Literal, including #.' },
-  symbol: { type: 'string', description: 'With path: exact qualified symbol, including its leading comment. Excludes offset/limit.' },
-  format: { type: 'string', enum: ['auto', 'text', 'hex', 'csv', 'tsv', 'docx', 'pdf'], description: 'Single file: auto detects document extensions; otherwise UTF-8 text. hex shows 16 bytes per row; text forces raw source.' },
-  encoding: { type: 'string', enum: ['utf-8', 'utf-16le', 'utf-16be'], description: 'CSV/TSV encoding; default BOM detection, then utf-8.' },
-  header: { type: 'boolean', description: 'CSV/TSV first record is the header; default true.' },
-  revision: { type: 'string', description: 'Document continuation: previous SHA-256; refuse changed content before combining record fragments.' },
-  charOffset: { type: 'integer', description: 'Document continuation only: copy nextCharOffset for an oversized record fragment; default 0.' },
-  offset: { type: 'integer', description: '1-based line, hex row, CSV record, DOCX paragraph or PDF page; continue with nextOffset.' },
-  limit: { type: 'integer', description: 'Maximum units per page; text/hex up to 2000, documents up to 1000 (PDF 100).' },
-  files: { type: 'array', description: '1-20 selections instead of path: [{path, symbol?, startLine?, endLine?}]. Shared 32 KiB page.', items: { type: 'object', additionalProperties: false, properties: {
+  path: { type: 'string', description: 'Absolute or workspace-relative file; path#Symbol selects a definition.' },
+  symbol: { type: 'string', description: 'Exact qualified symbol; excludes offset and limit.' },
+  format: { type: 'string', enum: ['text', 'hex'], description: 'text by default; hex shows 16-byte rows.' },
+  offset: { type: 'integer', description: 'Single path: 1-based line or hex row; ignored with files/cursor.' },
+  limit: { type: 'integer', description: 'Single path: up to 2,000 lines or hex rows; ignored with files/cursor.' },
+  files: { type: 'array', description: '1-20 selections instead of path; each may specify a symbol or inclusive line range. Shared 32 KiB page; continue with cursor.', items: { type: 'object', additionalProperties: false, properties: {
     path: { type: 'string', required: true },
-    symbol: { type: 'string' },
-    startLine: { type: 'integer' },
-    endLine: { type: 'integer' },
+    symbol: { type: 'string', description: 'Exact symbol; excludes line ranges.' },
+    startLine: { type: 'integer', description: '1-based inclusive start; defaults to 1 and excludes symbol.' },
+    endLine: { type: 'integer', description: '1-based inclusive end >= startLine; defaults to EOF; excludes symbol.' },
   } } },
-  cursor: { type: 'string', description: 'Continue the same batch snapshot, alone.' },
+  cursor: { type: 'string', description: 'Continue the same batch snapshot.' },
+}
+
+const DOCUMENT_READ_PARAMETERS: ParameterSchemaSpec = {
+  path: { type: 'string', required: true, description: 'One CSV, TSV, DOCX or PDF file, absolute or workspace-relative.' },
+  format: { type: 'string', enum: ['auto', 'csv', 'tsv', 'docx', 'pdf'], description: 'auto detects the supported document format from the file extension.' },
+  encoding: { type: 'string', enum: ['auto', 'utf-8', 'utf-16le', 'utf-16be'], description: 'CSV/TSV only. Auto detects the BOM and otherwise uses UTF-8.' },
+  headerMode: { type: 'string', enum: ['first-row-header', 'no-header'], description: 'CSV/TSV only. Defaults to first-row-header.' },
+  revision: { type: 'string', description: 'Continue a document read only when its previous SHA-256 still matches.' },
+  charOffset: { type: 'integer', description: 'Continue an oversized document record using nextCharOffset.' },
+  offset: { type: 'integer', description: '1-based record, paragraph or page offset. Continue with nextOffset.' },
+  limit: { type: 'integer', description: 'Maximum records, paragraphs or pages per response.' },
 }
 
 const READ_ITEM_SCHEMA = {
@@ -194,56 +207,70 @@ const DOCUMENT_ITEM_SCHEMA = {
   },
 } as const
 
+const READ_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    items: { type: 'array', required: true, items: { oneOf: [READ_ITEM_SCHEMA, DOCUMENT_ITEM_SCHEMA] } },
+    complete: { type: 'boolean', required: true },
+    total: { type: 'integer', required: true },
+    failed: { type: 'integer' },
+    successComplete: { type: 'boolean' },
+    format: { type: 'string' }, path: { type: 'string' }, revision: { type: 'string' }, bytes: { type: 'integer' },
+    encoding: { type: 'string' }, header: { type: 'boolean' }, columns: { type: 'array', items: { type: 'string' } },
+    nextCharOffset: { type: 'integer' }, notes: { type: 'array', items: { type: 'string' } },
+    snapshot: { type: 'string' },
+    nextCursor: { type: 'string' },
+    nextOffset: { type: 'integer' },
+    symbol: { type: 'string' },
+  },
+} as const
+
 export function createReadTool(sidecar: Sidecar, _execProps: ExecProps) {
   return {
     name: 'forge_read',
-    description: 'Read files: streaming UTF-8, exact path#Symbol, hex, CSV/TSV, DOCX or PDF text. Single-file pages up to 64 KiB; files batches 1-20 text selections with per-item errors. Successful reads carry full-file SHA-256 revision; continue with returned coordinates.',
+    description: 'Read source, symbols or hex. Batch with files; continue pages with cursor or offset.',
     parameters: READ_PARAMETERS,
-    hygiene: {
-      modeFrom: (args: Record<string, unknown>) => args.files || args.cursor ? 'batch'
-        : args.format && args.format !== 'auto' ? String(args.format)
-          : path.extname(String(args.path ?? '')).slice(1).toLowerCase() || 'text',
-      onlyIn: { encoding: ['csv', 'tsv'], header: ['csv', 'tsv'] },
-      defaultOnlyIn: { charOffset: ['csv', 'tsv', 'docx', 'pdf'] },
-      defaults: { charOffset: 0 },
-    },
+    hygiene: { zeroMeansAbsent: ['offset', 'limit'] },
     output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          items: { type: 'array', required: true, items: { oneOf: [READ_ITEM_SCHEMA, DOCUMENT_ITEM_SCHEMA] } },
-          complete: { type: 'boolean', required: true },
-          total: { type: 'integer', required: true },
-          failed: { type: 'integer' },
-          successComplete: { type: 'boolean' },
-          format: { type: 'string' }, path: { type: 'string' }, revision: { type: 'string' }, bytes: { type: 'integer' },
-          encoding: { type: 'string' }, header: { type: 'boolean' }, columns: { type: 'array', items: { type: 'string' } },
-          nextCharOffset: { type: 'integer' }, notes: { type: 'array', items: { type: 'string' } },
-          snapshot: { type: 'string' },
-          nextCursor: { type: 'string' },
-          nextOffset: { type: 'integer' },
-          symbol: { type: 'string' },
-        },
-      },
+      schema: READ_OUTPUT_SCHEMA,
       render: renderStored,
     },
     isConcurrencySafe: () => true,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       try {
+        const files = Array.isArray(args.files) ? normalizeReadSelections(args.files) : undefined
+        if (files && (files.length < 1 || files.length > 20)) throw new Error('files must contain 1-20 read selections')
+        if (files && typeof args.path === 'string' && args.path.trim()) {
+          throw new Error('files and path are mutually exclusive; choose one read target')
+        }
+        if (files && typeof args.symbol === 'string' && args.symbol.trim()) {
+          throw new Error('batch reads use per-file symbol or line selectors; omit the top-level symbol')
+        }
+        if (args.format === 'hex' && files) {
+          throw new Error('hex reads take one path; omit files')
+        }
+        if (args.format === 'hex' && typeof args.symbol === 'string' && args.symbol.trim()) {
+          throw new Error('hex reads do not accept a symbol selector')
+        }
+        if (!files && args.cursor === undefined && (typeof args.path !== 'string' || !args.path.trim())) {
+          throw new Error('path is required unless continuing a batch with cursor or passing files')
+        }
+        if (typeof args.path === 'string' && args.path.includes('#') && typeof args.symbol === 'string' && args.symbol.trim()) {
+          throw new Error('use either path#Symbol or symbol, not both')
+        }
+        if (typeof args.symbol === 'string' && args.symbol.trim() && (args.offset !== undefined || args.limit !== undefined)) {
+          throw new Error('symbol and offset/limit are mutually exclusive; read the symbol without page coordinates')
+        }
         const { rendered, value } = await runRequest(sidecar, {
           method: 'read',
           root: workdirOf(exec),
+          format: args.format === 'hex' ? 'hex' : 'text',
           ...(args.path !== undefined ? { path: args.path } : {}),
           ...(args.symbol !== undefined ? { symbol: args.symbol } : {}),
-          ...(args.format !== undefined ? { format: args.format } : {}),
-          ...(args.encoding !== undefined ? { encoding: args.encoding } : {}),
-          ...(args.header !== undefined ? { header: args.header } : {}),
-          ...(args.charOffset !== undefined ? { charOffset: args.charOffset } : {}),
-          ...(args.revision !== undefined ? { revision: args.revision } : {}),
           ...(args.offset !== undefined ? { offset: args.offset } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
-          ...(args.files !== undefined ? { files: args.files } : {}),
+          ...(files !== undefined ? { files } : {}),
           ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
         }, exec)
         return withRendered(rendered, value)
@@ -254,110 +281,130 @@ export function createReadTool(sidecar: Sidecar, _execProps: ExecProps) {
   } as const
 }
 
-// ---------------------------------------------------------------------------
-// forge_edit — batch edits, one file or several
-// ---------------------------------------------------------------------------
-
-const STEP_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    find: { type: 'string', description: 'Text to locate (whole lines unless match=literal).' },
-    replaceWith: { type: 'string', description: 'Replacement; empty deletes the match.' },
-    start: { type: 'integer', description: 'First line, 1-based. With text replaces those lines; alone deletes; with after omitted.' },
-    end: { type: 'integer', description: 'Inclusive last line; default start.' },
-    after: { type: 'integer', description: 'Insert after this line instead; 0 = file start.' },
-    text: { type: 'string', description: 'New content for start/end or after.' },
-    expect: { type: 'string', description: 'Expected existing text; re-anchor within ±20 lines when it moved.' },
-    inline: { type: 'boolean', description: 'Single-line find: match a substring.' },
-  },
-} as const
-
-const EDIT_PARAMETERS: ParameterSchemaSpec = {
-  dryRun: { type: 'boolean', description: 'Preview the real edit plan and diff without writing files, ledger or tickets. Default false.' },
-  pattern: { type: 'string', description: 'Directory/file-wide literal replacement mode; excludes steps/files/sourceSymbol/ticket.' },
-  replacement: { type: 'string', description: 'Literal replacement text for pattern; empty deletes all occurrences.' },
-  glob: { type: 'array', items: { type: 'string' }, description: 'Replacement mode only: same include/exclude glob semantics as forge_search.' },
-  maxReplacements: { type: 'integer', description: 'Replacement mode: total occurrence limit, default 100, max 100000. More than 10 matched files or this limit rejects the whole plan.' },
-  path: { type: 'string', description: 'File to edit; required unless files or ticket.' },
-  steps: { type: 'array', items: STEP_SCHEMA, description: '1-50 edits to path in ONE call; the present fields pick the verb. All steps address the ORIGINAL snapshot; overlaps fail.' },
-  files: { type: 'array', description: '1-10 files instead: [{path, steps:[...], revision?}]. One ledger batch.', items: { type: 'object', additionalProperties: false, properties: {
-    path: { type: 'string', required: true },
-    steps: { type: 'array', required: true, items: STEP_SCHEMA },
-    revision: { type: 'string' },
-  } } },
-  match: { type: 'string', enum: ['block', 'literal'], description: 'Default block (indentation tolerance); literal is exact substrings.' },
-  reason: { type: 'string', description: 'Why this change; recorded in the ledger. Required.' },
-  revision: { type: 'string', description: 'Optional CAS from forge_read; mismatch refuses the write.' },
-  receipt: { type: 'string', enum: ['summary', 'diff'], description: 'Default summary; diff appends committed hunks.' },
-  sourceSymbol: { type: 'string', description: 'Exact qualified symbol to replace/delete or anchor an insert.' },
-  edit: { type: 'string', enum: ['replace', 'delete', 'insert_before', 'insert_after'], description: 'Required with sourceSymbol.' },
-  content: { type: 'string', description: 'Required for symbol edit except delete.' },
-  ticket: { type: 'string', description: 'Ticket id from an ambiguous edit. Path-less resend with choice.' },
-  choice: { type: 'string', description: 'Ticket only: one index, "2,3", or "all".' },
-  revertOnSyntaxError: { type: 'boolean', description: 'Default true: reject syntax errors introduced into a clean file.' },
+function normalizeReadSelections(files: Record<string, unknown>[]): Record<string, unknown>[] {
+  return files.map(file => {
+    const selection = { ...file }
+    if (typeof selection.symbol === 'string' && !selection.symbol.trim()) delete selection.symbol
+    if (selection.startLine === 0) delete selection.startLine
+    if (selection.endLine === 0) delete selection.endLine
+    if (typeof selection.symbol === 'string' && (selection.startLine !== undefined || selection.endLine !== undefined)) {
+      throw new Error('symbol and line range are mutually exclusive; drop one of them')
+    }
+    return selection
+  })
 }
 
-export function createEditTool(sidecar: Sidecar, _execProps: ExecProps) {
+export function createDocumentReadTool(sidecar: Sidecar, _execProps: ExecProps) {
   return {
-    name: 'forge_edit',
-    description: 'Batch independent edits in ONE call: {path,steps:[...]} or files:[{path,steps}] for 1-10 files. Block matching tolerates indentation; expect re-anchors ±20 lines; ambiguity writes nothing and returns a ticket. revision (from forge_read) makes the write content-bound.',
-    parameters: EDIT_PARAMETERS,
-    hygiene: { keepEmptyWhen: (args: Record<string, unknown>) => [
-      ...(typeof args.sourceSymbol === 'string' && args.sourceSymbol.trim() ? ['content'] : []),
-      ...(typeof args.pattern === 'string' && args.pattern.length ? ['pattern', 'replacement'] : []),
-    ] },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          status: { type: 'string', required: true },
-          batch: { type: 'integer' },
-          applied: { type: 'integer' },
-          dryRun: { type: 'boolean' },
-          wouldApply: { type: 'integer' },
-          planRevision: { type: 'string' },
-          matched: { type: 'integer' },
-          filesMatched: { type: 'integer' },
-          skipped: { type: 'integer' },
-          files: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          ticket: { type: 'string' },
-          file: { type: 'string' },
-          reports: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          reason: { type: 'string' },
-          candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
-          diff: { type: 'object', additionalProperties: true },
-          notes: { type: 'array', items: { type: 'string' } },
-        },
-      },
-      render: renderStored,
+    name: 'forge_read_document',
+    description: 'Read CSV, TSV, DOCX or PDF files. Use forge_read for source text, symbols or hex.',
+    parameters: DOCUMENT_READ_PARAMETERS,
+    hygiene: {
+      zeroMeansAbsent: ['offset', 'limit', 'charOffset'],
+      modeFrom: (args: Record<string, unknown>) => documentFormat(args),
+      defaultOnlyIn: { encoding: ['csv', 'tsv'], headerMode: ['csv', 'tsv'] },
+      defaults: { encoding: 'auto', headerMode: 'first-row-header' },
     },
+    output: { schema: READ_OUTPUT_SCHEMA, render: renderStored },
+    isConcurrencySafe: () => true,
+    async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
+      try {
+        if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('path is required for a document read')
+        const format = documentFormat(args)
+        if (!format) throw new Error('format=auto requires a .csv, .tsv, .docx or .pdf path')
+        const table = format === 'csv' || format === 'tsv'
+        const encoding = args.encoding === 'auto' || (!table && args.encoding === 'utf-8') ? undefined : args.encoding
+        if (!table && encoding !== undefined) throw new Error('encoding applies only to CSV/TSV reads')
+        if (!table && args.headerMode === 'no-header') throw new Error('headerMode applies only to CSV/TSV reads')
+        const { rendered, value } = await runRequest(sidecar, {
+          method: 'read',
+          root: workdirOf(exec),
+          path: args.path,
+          format,
+          ...(encoding !== undefined ? { encoding } : {}),
+          ...(table && args.headerMode === 'no-header' ? { header: false } : {}),
+          ...(args.revision !== undefined ? { revision: args.revision } : {}),
+          ...(args.charOffset !== undefined ? { charOffset: args.charOffset } : {}),
+          ...(args.offset !== undefined ? { offset: args.offset } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }, exec)
+        return withRendered(rendered, value)
+      } catch (error) {
+        return failure(callErrorMessage(error))
+      }
+    },
+  } as const
+}
+
+function documentFormat(args: Record<string, unknown>): string | undefined {
+  const requested = typeof args.format === 'string' && args.format !== 'auto'
+    ? args.format
+    : path.extname(String(args.path ?? '')).slice(1).toLowerCase()
+  return ['csv', 'tsv', 'docx', 'pdf'].includes(requested) ? requested : undefined
+}
+
+// ---------------------------------------------------------------------------
+// Scoped replacement and ambiguity resolution
+// ---------------------------------------------------------------------------
+
+export function createReplaceTool(sidecar: Sidecar, ledgerServices?: DshLedgerServices) {
+  return {
+    name: 'forge_replace',
+    description: 'Replace literal text in a file or directory scope. Use forge_edit for anchored changes.',
+    parameters: {
+      path: { type: 'string', required: true, description: 'File or directory scope; at most 10 matching files.' },
+      pattern: { type: 'string', required: true, description: 'Nonempty literal to find.' },
+      replacement: { type: 'string', required: true, description: 'Replacement text; empty deletes matches.' },
+      glob: { type: 'array', items: { type: 'string' }, description: 'Relative include/exclude filters for directories.' },
+      maxReplacements: { type: 'integer', description: 'Occurrence limit (default 100; range 1-100000).' },
+      reason: { type: 'string', description: 'Required on commit; recorded in the ledger.' },
+      dryRun: { type: 'boolean', description: 'Preview without writing files or ledger.' },
+      teamTaskId: { type: 'string', description: 'Optional active Team task ID; auto-selected when unique.' },
+    } satisfies ParameterSchemaSpec,
+    hygiene: { keepEmpty: ['replacement'], zeroMeansAbsent: ['maxReplacements'] },
+    output: { schema: EDIT_OUTPUT_SCHEMA, render: renderStored },
     isConcurrencySafe: (args?: Record<string, unknown>) => args?.dryRun === true,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       try {
+        if (typeof args.path !== 'string' || !args.path.trim()) throw new Error('path is required for forge_replace')
+        if (typeof args.pattern !== 'string' || !args.pattern.length) throw new Error('pattern must be nonempty')
+        if (typeof args.replacement !== 'string') throw new Error('replacement is required and may be empty')
         const { rendered, value } = await runRequest(sidecar, {
-          method: 'edit',
-          root: workdirOf(exec),
-          ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
-          ...(args.pattern !== undefined ? { pattern: args.pattern } : {}),
-          ...(args.replacement !== undefined ? { replacement: args.replacement } : {}),
+          method: 'edit', root: workdirOf(exec), path: args.path, pattern: args.pattern,
+          replacement: args.replacement,
           ...(args.glob !== undefined ? { glob: args.glob } : {}),
           ...(args.maxReplacements !== undefined ? { maxReplacements: args.maxReplacements } : {}),
-          ...(args.path !== undefined ? { path: args.path } : {}),
-          ...(args.steps !== undefined ? { steps: args.steps } : {}),
-          ...(args.files !== undefined ? { files: args.files } : {}),
-          ...(args.match !== undefined ? { match: args.match } : {}),
           ...(args.reason !== undefined ? { reason: args.reason } : {}),
-          ...(args.revision !== undefined ? { revision: args.revision } : {}),
+          ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
+          ...(args.teamTaskId !== undefined ? { teamTaskId: args.teamTaskId } : {}),
+        }, exec, ledgerServices)
+        return withRendered(rendered, value)
+      } catch (error) {
+        return failure(callErrorMessage(error))
+      }
+    },
+  } as const
+}
+
+export function createEditChoiceTool(sidecar: Sidecar, ledgerServices?: DshLedgerServices) {
+  return {
+    name: 'forge_edit_choice',
+    description: 'Resolve a forge_edit ticket with zero-based indexes, a comma-separated list, or all. Ticket stays bound to its Agent, task, workspace and revision.',
+    parameters: {
+      ticket: { type: 'string', required: true, description: 'Ticket from forge_edit.' },
+      choice: { type: 'string', required: true, description: 'Zero-based index(es), comma-separated, or all.' },
+      receipt: { type: 'string', enum: ['summary', 'diff'], description: 'Default summary; diff appends committed hunks.' },
+    } satisfies ParameterSchemaSpec,
+    output: { schema: EDIT_OUTPUT_SCHEMA, render: renderStored },
+    isConcurrencySafe: () => false,
+    async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
+      try {
+        if (typeof args.ticket !== 'string' || !args.ticket.trim()) throw new Error('ticket is required')
+        if (typeof args.choice !== 'string' || !args.choice.trim()) throw new Error('choice is required')
+        const { rendered, value } = await runRequest(sidecar, {
+          method: 'edit', root: workdirOf(exec), ticket: args.ticket, choice: args.choice,
           ...(args.receipt !== undefined ? { receipt: args.receipt } : {}),
-          ...(args.sourceSymbol !== undefined ? { sourceSymbol: args.sourceSymbol } : {}),
-          ...(args.edit !== undefined ? { edit: args.edit } : {}),
-          ...(args.content !== undefined ? { content: args.content } : {}),
-          ...(args.ticket !== undefined ? { ticket: args.ticket } : {}),
-          ...(args.choice !== undefined ? { choice: args.choice } : {}),
-          ...(args.revertOnSyntaxError !== undefined ? { revertOnSyntaxError: args.revertOnSyntaxError } : {}),
-        }, exec)
+        }, exec, ledgerServices)
         return withRendered(rendered, value)
       } catch (error) {
         return failure(callErrorMessage(error))
@@ -371,16 +418,16 @@ export function createEditTool(sidecar: Sidecar, _execProps: ExecProps) {
 // ---------------------------------------------------------------------------
 
 const SYMBOLS_PARAMETERS: ParameterSchemaSpec = {
-  view: { type: 'string', required: true, enum: ['outline', 'definitions', 'references'], description: 'outline: definitions in one file; definitions: locate a symbol across the workspace; references: usage candidates by evidence type.' },
-  path: { type: 'string', description: 'outline: one file. definitions/references: scope root, default workspace.' },
-  symbol: { type: 'string', description: 'definitions/references: symbol name, exact or qualified.' },
-  cursor: { type: 'string', description: 'Continue a paged result.' },
+  view: { type: 'string', required: true, enum: ['outline', 'definitions', 'references'], description: 'outline lists one file; definitions locate a symbol; references return candidates.' },
+  path: { type: 'string', description: 'outline: one file; definitions/references: search root (default workspace).' },
+  symbol: { type: 'string', description: 'Symbol name for definitions/references; omit for outline.' },
+  cursor: { type: 'string', description: 'Continue from nextCursor.' },
 }
 
 export function createSymbolsTool(sidecar: Sidecar, _execProps: ExecProps) {
   return {
     name: 'forge_symbols',
-    description: 'Symbol layer: view=outline lists definitions of one file; view=definitions locates a symbol; view=references shows usage candidates (not rename-proof). 11 languages via tree-sitter.',
+    description: 'Inspect symbol definitions or reference candidates in 11 languages.',
     parameters: SYMBOLS_PARAMETERS,
     output: {
       schema: {
@@ -425,7 +472,12 @@ export function residentFactories(sidecar: Sidecar, execProps: ExecProps) {
   return [
     createSearchTool(sidecar, execProps),
     createReadTool(sidecar, execProps),
+    createDocumentReadTool(sidecar, execProps),
     createEditTool(sidecar, execProps),
+    createEditLinesTool(sidecar),
+    createEditSymbolTool(sidecar),
+    createReplaceTool(sidecar),
+    createEditChoiceTool(sidecar),
     createSymbolsTool(sidecar, execProps),
   ]
 }

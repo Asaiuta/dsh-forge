@@ -10,7 +10,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-literal-batch-'))
 const previous = process.env.DSH_FORGE_DATA_DIR
 process.env.DSH_FORGE_DATA_DIR = path.join(root, 'ledger')
 const pool = new FinderPool(), edit = createEditTool(pool), history = createHistoryTool(), rollback = createRollbackTool(pool)
-const exec = { agent: { session: { header: { cwd: root, id: 'literal-batch' } } } }
+const exec = { agent: { id: 'literal-batch-agent', session: { header: { cwd: root, id: 'literal-batch' } } } }
 const raw = '\uFEFFone\r\ntwo\nthree\rfour'
 const steps = [{ find: 'four', replaceWith: 'four\nlast' }, { find: 'one', replaceWith: 'first\r\nextra' }, { find: 'three', replaceWith: '$&' }]
 const expected = '\uFEFFfirst\r\nextra\r\ntwo\n$&\rfour\nlast'

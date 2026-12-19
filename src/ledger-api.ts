@@ -5,7 +5,7 @@
  * from `ledger.jsonl`, the content-addressed snapshots they point at, and the
  * archived verification records — into plain JSON. No new file, no write path,
  * no git. A workspace forge has never written reads as an empty list rather
- * than as an error, because "this project has no construction history" is an
+ * than as an error, because "this workspace has no construction history" is an
  * answer, not a failure.
  *
  * Diffs are rendered per batch and only when asked for: `snapshotDiff` previews
@@ -21,16 +21,22 @@ import { createHash, randomBytes } from 'node:crypto'
 export class LedgerApiError extends Error {
   constructor(message: string, public status: 400 | 409 | 503 = 400) { super(message) }
 }
-export interface LedgerListOptions { limit?: number; keyword?: string; pathContains?: string; actor?: string; kind?: string; cursor?: string; projectId?: string; taskId?: string; file?: string; unassigned?: boolean }
+export interface LedgerListOptions { limit?: number; keyword?: string; pathContains?: string; actor?: string; kind?: string; teamId?: string; teamTaskId?: string; agentName?: string; parentAgentName?: string; cursor?: string; file?: string; sessionScope?: { rootSessionId: string; rootAgentId: string } }
 interface PageCursor { workspace: string; filter: string; anchor: number; before: number; fingerprint: string; expires: number }
 const cursors = new Map<string, PageCursor>()
 const CURSOR_TTL = 10 * 60_000
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex') }
 
+export function ledgerBatchVisibleToSession(batch: { dsh?: LedgerBatch['dsh'] }, scope: Pick<DshSessionScope, 'rootSessionId' | 'rootAgentId'>): boolean {
+  const origin = batch.dsh
+  return !!origin && (origin.rootSessionId === scope.rootSessionId
+    || (!origin.rootSessionId && origin.sessionId === scope.rootSessionId))
+}
+
 import { getBlob, readLedgerTail, storeFor, type LedgerBatch, type LedgerNode, type StorePaths } from './ledger.ts'
+import type { DshSessionScope } from './dsh-identity.ts'
 import { snapshot, snapshotDiff } from './history.ts'
 import { applicabilityOf, listRecords, readRevision } from './verification.ts'
-import { getProject, listProjects, projectBatchMembership } from './projects.ts'
 import { readNode } from './history.ts'
 import { addLineStats, emptyLineStats, nodeLineStats, type LineStats } from './line-stats.ts'
 
@@ -69,9 +75,9 @@ export interface LedgerBatchRow {
   kind: string
   reason: string
   actor: string
+  dsh?: LedgerBatch['dsh']
   reverted?: number
   attribution?: LedgerBatch['attribution']
-  membership?: 'direct' | 'linked'
   files: LedgerFileRow[]
   lineChanges?: LineStats
   check?: LedgerCheckRow
@@ -100,6 +106,7 @@ export interface LedgerListView {
   verification: { revision: number; records: number; updatedAt?: string }
   summary: { changes: number; files: number; lastActivity: number; lineChanges: LineStats }
   actors: string[]
+  signers: Array<{ sessionId: string; agentId: string; agentName: string; parentAgentName?: string }>
 }
 
 export interface LedgerBatchView {
@@ -114,6 +121,7 @@ function toRow(batch: LedgerBatch, check: LedgerCheckRow | undefined): LedgerBat
     kind: batch.kind,
     reason: batch.reason,
     actor: batch.actor,
+    ...(batch.dsh ? { dsh: batch.dsh } : {}),
     ...(batch.reverted === undefined ? {} : { reverted: batch.reverted }),
     ...(batch.attribution ? { attribution: batch.attribution } : {}),
     files: batch.nodes.map((node) => ({ file: node.file, op: node.op, bytes: node.bytes })),
@@ -161,25 +169,22 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
   const limit = input.limit ?? DEFAULT_BATCHES
   if (!Number.isFinite(limit)) throw new LedgerApiError('limit must be finite')
   const count = Math.min(Math.max(1, Math.trunc(limit)), MAX_BATCHES)
-  const filters = { keyword: (input.keyword ?? '').trim().toLowerCase(), pathContains: (input.pathContains ?? '').trim().toLowerCase(), actor: (input.actor ?? '').trim(), kind: (input.kind ?? '').trim() }
+  const filters = { keyword: (input.keyword ?? '').trim().toLowerCase(), pathContains: (input.pathContains ?? '').trim().toLowerCase(), actor: (input.actor ?? '').trim(), kind: (input.kind ?? '').trim(), teamId: (input.teamId ?? '').trim(), teamTaskId: (input.teamTaskId ?? '').trim(), agentName: (input.agentName ?? '').trim(), parentAgentName: (input.parentAgentName ?? '').trim() }
   if (filters.kind && !['edit', 'rollback', 'external', 'project'].includes(filters.kind)) throw new LedgerApiError('invalid kind')
-  if (input.unassigned !== undefined && typeof input.unassigned !== 'boolean') throw new LedgerApiError('unassigned must be boolean')
-  if (input.taskId && !input.projectId) throw new LedgerApiError('taskId requires projectId')
-  if (input.projectId && input.unassigned) throw new LedgerApiError('projectId and unassigned are exclusive')
-  const project = input.projectId ? getProject(workspace, input.projectId) : undefined
-  // Bind cursor membership to the same project revisions as the first page.
-  const projects = input.unassigned ? listProjects({ workspace }) : project ? [project] : []
-  const membershipVersion = projects.map(p => [p.id, p.revision]).sort((a,b) => String(a[0]).localeCompare(String(b[0])))
-  const matchesScope = (batch: LedgerBatch) => (!project || !!projectBatchMembership(project, batch, input.taskId))
-    && (!input.unassigned || !batch.attribution && !projects.some(p => p.links.some(l => l.batchId === batch.id)))
-    && (!input.file || batch.nodes.some(n => n.file === input.file))
-  const filter = JSON.stringify({ ...filters, limit: count, projectId: input.projectId, taskId: input.taskId, file: input.file, unassigned: input.unassigned === true })
+  // HTTP callers can supply a live session scope containing the Agent's Cordis context.
+  const sessionScope = input.sessionScope && {
+    rootSessionId: input.sessionScope.rootSessionId,
+    rootAgentId: input.sessionScope.rootAgentId,
+  }
+  const matchesFile = (batch: LedgerBatch) => !input.file || batch.nodes.some(node => node.file === input.file)
+  const matchesSession = (batch: LedgerBatch) => !sessionScope || ledgerBatchVisibleToSession(batch, sessionScope)
+  const filter = JSON.stringify({ ...filters, limit: count, file: input.file, sessionScope })
   const all = readLedgerTail(store, Number.MAX_SAFE_INTEGER)
   const now = Date.now()
   for (const [key, value] of cursors) if (value.expires <= now) cursors.delete(key)
   let anchor = all.at(-1)?.id ?? 0
   let before = Number.MAX_SAFE_INTEGER
-  const fingerprintOf = (batches: LedgerBatch[]) => digest({ batches, membershipVersion })
+  const fingerprintOf = (batches: LedgerBatch[]) => digest(batches)
   let fingerprint = fingerprintOf(all)
   if (input.cursor !== undefined) {
     const cursor = cursors.get(input.cursor)
@@ -188,11 +193,16 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
     fingerprint = fingerprintOf(all.filter(batch => batch.id <= anchor))
     if (fingerprint !== cursor.fingerprint) throw new LedgerApiError('cursor ledger snapshot changed', 409)
   }
-  const matchingSnapshot = all.filter(batch => batch.id <= anchor && matchesScope(batch)
+  const scopedSnapshot = all.filter(batch => batch.id <= anchor && matchesSession(batch))
+  const matchingSnapshot = scopedSnapshot.filter(batch => matchesFile(batch)
     && (!filters.actor || batch.actor === filters.actor)
+    && (!filters.teamId || batch.dsh?.teamId === filters.teamId)
+    && (!filters.teamTaskId || batch.dsh?.task?.id === filters.teamTaskId)
+    && (!filters.agentName || batch.dsh?.agentName === filters.agentName)
+    && (!filters.parentAgentName || batch.dsh?.parentAgentName === filters.parentAgentName)
     && (!filters.kind || batch.kind === filters.kind)
     && (!filters.pathContains || batch.nodes.some(node => node.file.toLowerCase().includes(filters.pathContains)))
-    && (!filters.keyword || [batch.reason, batch.actor, batch.kind, ...batch.nodes.map(node => node.file)].join('\n').toLowerCase().includes(filters.keyword))).reverse()
+    && (!filters.keyword || [batch.reason, batch.actor, batch.kind, batch.dsh?.agentName, batch.dsh?.parentAgentName, batch.dsh?.task?.id, batch.dsh?.task?.subject, ...batch.nodes.map(node => node.file)].join('\n').toLowerCase().includes(filters.keyword))).reverse()
   const lineChanges = emptyLineStats(), files = new Set<string>(), deltas = new Map<number, LineStats>()
   let changes = 0
   for (const batch of matchingSnapshot) {
@@ -209,9 +219,17 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
     cursors.set(nextCursor, { workspace: store.root, filter, anchor, before: batches.at(-1)!.id, fingerprint, expires: now + CURSOR_TTL })
   }
   const checks = checksByBatch(store, batches.map(batch => batch.id))
-  return { workspace: store.root, batches: batches.map(batch => ({ ...toRow(batch, checks.get(batch.id)), lineChanges: deltas.get(batch.id), ...(project ? { membership: projectBatchMembership(project, batch, input.taskId) } : {}) })), total: matchingSnapshot.length, returned: batches.length,
+  const signers = new Map<string, { sessionId: string; agentId: string; agentName: string; parentAgentName?: string }>()
+  for (const batch of scopedSnapshot) {
+    const dsh = batch.dsh
+    if (!dsh) continue
+    signers.set(dsh.sessionId, { sessionId: dsh.sessionId, agentId: dsh.agentId, agentName: dsh.agentName,
+      ...(dsh.parentAgentName ? { parentAgentName: dsh.parentAgentName } : {}) })
+  }
+  return { workspace: store.root, batches: batches.map(batch => ({ ...toRow(batch, checks.get(batch.id)), lineChanges: deltas.get(batch.id) })), total: matchingSnapshot.length, returned: batches.length,
     summary: { changes, files: files.size, lastActivity: matchingSnapshot.reduce((ts, batch) => Math.max(ts, batch.ts), 0), lineChanges },
-    actors: [...new Set(all.filter(batch => batch.id <= anchor && matchesScope(batch)).map(batch => batch.actor))].sort(),
+    actors: [...new Set(scopedSnapshot.map(batch => batch.actor))].sort(),
+    signers: [...signers.values()].sort((a, b) => a.agentName.localeCompare(b.agentName) || a.sessionId.localeCompare(b.sessionId)),
     verification: readRevision(store), ...(nextCursor ? { nextCursor } : {}) }
 }
 
@@ -220,10 +238,10 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
  *
  * @returns `undefined` when the id names no batch in this workspace's ledger.
  */
-export function ledgerBatchDetail(workspace: string, id: number): LedgerBatchView | undefined {
+export function ledgerBatchDetail(workspace: string, id: number, sessionScope?: Pick<DshSessionScope, 'rootSessionId' | 'rootAgentId'>): LedgerBatchView | undefined {
   const store = storeFor(workspace)
   const batch = readLedgerTail(store, Number.MAX_SAFE_INTEGER).find((candidate) => candidate.id === id)
-  if (batch === undefined) return undefined
+  if (batch === undefined || sessionScope && !ledgerBatchVisibleToSession(batch, sessionScope)) return undefined
   const nodes = batch.nodes.map((node, index): LedgerDetailNode => {
     const address = `b${batch.id}:n${index}`
     try {
@@ -251,9 +269,14 @@ export interface LedgerSnapshotPage {
  status: 'text' | 'absent' | 'binary' | 'unreadable'; bytes: number; total: number; offset: number; nextOffset: number | null; text?: string
 }
 /** Immutable UTF-8 text is paged by UTF-16 code units; concatenating pages is lossless. */
-export function ledgerNodeSnapshot(workspace: string, address: string, side: 'before' | 'after', offset = 0, limit = 32768): LedgerSnapshotPage {
+export function ledgerNodeSnapshot(workspace: string, address: string, side: 'before' | 'after', offset = 0, limit = 32768, sessionScope?: Pick<DshSessionScope, 'rootSessionId' | 'rootAgentId'>): LedgerSnapshotPage {
  if (side !== 'before' && side !== 'after') throw new LedgerApiError('side must be before or after')
  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 65536) throw new LedgerApiError('invalid snapshot offset/limit')
+ if (sessionScope) {
+  const batchId = /^b([1-9]\d*):n(?:0|[1-9]\d*)$/.exec(address)?.[1]
+  const batch = batchId ? readLedgerTail(storeFor(workspace), Number.MAX_SAFE_INTEGER).find(item => item.id === Number(batchId)) : undefined
+  if (!batch || !ledgerBatchVisibleToSession(batch, sessionScope)) throw new LedgerApiError('ledger batch not found', 409)
+ }
  const store = storeFor(workspace), { node } = readNode(store, address), hash = node[side]
  const base: LedgerSnapshotPage = { node: address, file: node.file, side, hash, status: 'absent', bytes: 0, total: 0, offset, nextOffset: null }
  if (hash === null) return base

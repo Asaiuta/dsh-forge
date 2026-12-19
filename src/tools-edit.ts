@@ -55,8 +55,6 @@ import { detectLanguage, enclosingSymbol, findSymbol, normalizeText, parseFile, 
 import { AUDIT_REASONS, AUDIT_STATUSES, auditCommit, renderAudit, type EditAudit } from './edit-audit.ts'
 import { persistRecord } from './check-record.ts'
 import { resolveBeforeEvidence } from './tools-trace.ts'
-import { validateAttribution, withTaskClaim, getProject, listProjects, projectBatchMembership } from './projects.ts'
-import type { BatchAttribution } from './ledger.ts'
 import { createSymbolEvaluator } from './symbol-eval.ts'
 import type { EvalServices } from './eval-process.ts'
 
@@ -66,6 +64,12 @@ import type { FinderPool } from './core.ts'
 import { clampInt } from './grep-shared.ts'
 import { takeQueryFor } from './query-memory.ts'
 import { withFileLock, withFileLocks, observedRead, withNativeWrite, workdirOf, type ForgeExec, type ToolFailure } from './write-gates.ts'
+import { dshAgentIdentity } from './dsh-identity.ts'
+import { resolveLedgerAuthor } from '../src-ng/ledger-origin.ts'
+
+function batchInSession(batch: { dsh?: { sessionId: string; rootSessionId?: string } }, rootSessionId: string): boolean {
+  return !!batch.dsh && (batch.dsh.rootSessionId ?? batch.dsh.sessionId) === rootSessionId
+}
 
 function failure(error: string): ToolFailure {
   return { error }
@@ -150,13 +154,13 @@ export function normalizeLegacyRollbackArgs(args: Record<string, unknown>): Reco
 interface ApplyParams {
   literalSteps?: boolean
   literalEdit?: import('./edit-literal.ts').LiteralEdit
-  attribution?: BatchAttribution
   exec?: ForgeExec
   abs: string
   workdir: string
   steps: EditStep[]
   reason: string
   actor: string
+  teamTaskId?: string
   mode: 'atomic' | 'bestEffort'
   /** Refuse the write when the planned text introduces syntax errors into a file that parsed cleanly. */
   revertOnSyntaxError?: boolean
@@ -221,7 +225,6 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
   const { abs, workdir, steps, reason, actor, mode } = params
   const store = storeFor(workspaceForFile(abs, workdir))
   const workspace = store.root
-  validateAttribution(workspace, params.attribution ?? {}, params.actor)
   await prepareWorkspace(store, params.exec)
   const rel = relForward(workspace, abs)
   const exists = existsSync(abs)
@@ -278,9 +281,9 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
         candidates,
         reason,
         mode: 'atomic',
+        ...(params.teamTaskId ? { teamTaskId: params.teamTaskId } : {}),
         ...(params.revertOnSyntaxError ? { revertOnSyntaxError: true } : {}),
         sourceHash: hash,
-        ...(params.attribution ? { attribution: params.attribution } : {}),
         workdir,
         decisions: params.pinned ?? [],
       })
@@ -345,17 +348,18 @@ async function applyBatch(pool: FinderPool, params: ApplyParams): Promise<ApplyR
   let batch: ReturnType<typeof recordBatch>
   try {
     batch = await withNativeWrite(params.exec, [abs], () => {
-      validateAttribution(workspace, params.attribution ?? {}, actor)
+      const author = resolveLedgerAuthor(params.exec, params.teamTaskId)
+      if (author.actor !== actor) throw new Error('DSH Agent identity changed before the Forge write')
       if ((existsSync(abs) ? sha256(readFileSync(abs)) : '') !== hash) throw new Error('file changed while planning; nothing written')
       if (rawBuf) {
         const known = readKnownState(store, rel)
-        if (known && known.hash !== hash) externalBatchId = recordExternalState(store, rel, rawBuf, enc.eol, enc.bom).batch.id
+        if (known && known.hash !== hash) externalBatchId = recordExternalState(store, rel, rawBuf, enc.eol, enc.bom, author.dsh).batch.id
       }
       const after = putBlob(store, newRaw).id
-      return withTaskClaim(workspace, params.attribution, actor, () => commitFiles(store, {
-        kind: 'edit', reason, actor, ...(params.attribution ? { attribution: params.attribution } : {}),
+      return commitFiles(store, {
+        kind: 'edit', reason, actor, ...(author.dsh ? { dsh: author.dsh } : {}),
         nodes: [{ file: rel, op, before, after, bytes: newRaw.length, eol: newEncoding.eol, bom: newEncoding.bom }],
-      }, [{ file: abs, before: rawBuf, after: newRaw }]))
+      }, [{ file: abs, before: rawBuf, after: newRaw }])
     })
   } catch (cause) {
     return { ok: false, error: `write failed for ${abs}: ${causeMessage(cause)}`, reports: planned.reports }
@@ -488,12 +492,11 @@ function createEditMutator(pool: FinderPool) {
       edit: { type: 'string', enum: ['replace', 'delete', 'insert_before', 'insert_after'], description: 'Required with sourceSymbol.' },
       content: { type: 'string', description: 'Required for symbol edit except delete; literal UTF-8 text.' },
       replaceAll: { type: 'boolean', description: 'Single top-level find with match=literal only: replace all non-overlapping occurrences. Default false requires one match.' },
-      projectId: { type: 'string', description: 'Optional explicit project attribution in this workspace; never inferred from GUI selection.' },
-      taskId: { type: 'string', description: 'Optional task in projectId. Requires projectId; archived tasks/projects refuse construction.' },
       revertOnSyntaxError: { type: 'boolean', description: 'Default false: reject introduced syntax errors in a clean file; dirty files stay report-only.' },
       ticket: { type: 'string', description: 'Ticket id from an ambiguous ff_edit. Applies that saved batch; requires a path-less resend carrying choice.' },
       choice: { type: 'string', description: 'Ticket only: one index, "2,3", or "all".' },
       snapshotId: { type: 'string', description: 'Baseline from ff_trace capture=true; the write is refused if those bytes moved.' },
+      teamTaskId: { type: 'string', description: 'Optional active DSH Team task owned by this Agent; recorded in the construction history.' },
     },
     output: {
       schema: {
@@ -640,10 +643,10 @@ function createEditMutator(pool: FinderPool) {
     },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
-      const allowed = new Set(['match', 'replaceAll', 'receipt', 'path', 'find', 'replaceWith', 'steps', 'reason', 'revertOnSyntaxError', 'ticket', 'choice', 'snapshotId', 'sourceSymbol', 'includeLeadingComment', 'edit', 'content', 'projectId', 'taskId'])
+      const allowed = new Set(['match', 'replaceAll', 'receipt', 'path', 'find', 'replaceWith', 'steps', 'reason', 'revertOnSyntaxError', 'ticket', 'choice', 'snapshotId', 'sourceSymbol', 'includeLeadingComment', 'edit', 'content', 'teamTaskId'])
       for (const key of Object.keys(args)) if (!allowed.has(key)) return failure(`${key} is not a parameter of ff_edit`)
       for (const key of ['revertOnSyntaxError', 'includeLeadingComment']) if (args[key] !== undefined && typeof args[key] !== 'boolean') return failure(`${key} must be boolean`)
-      for (const key of ['path', 'reason', 'snapshotId']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
+      for (const key of ['path', 'reason', 'snapshotId', 'teamTaskId']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
       if (args.receipt !== undefined && !['summary', 'diff'].includes(String(args.receipt))) return failure('receipt must be summary or diff')
       const ticketId = typeof args.ticket === 'string' ? args.ticket.trim() : ''
       if (ticketId !== '') {
@@ -664,6 +667,8 @@ function createEditMutator(pool: FinderPool) {
       if (reason === '') {
         return failure('reason is required for every construction step (development-history ledger). Re-send with e.g. {"path": ..., "steps": [...], "reason": "fix: guard empty token in putBlob"}')
       }
+      try { resolveLedgerAuthor(exec, args.teamTaskId) }
+      catch (cause) { return failure(causeMessage(cause)) }
       if (args.choice !== undefined) {
         return failure('choice only applies to a ticket reply — pass ticket with it')
       }
@@ -723,13 +728,13 @@ function createEditMutator(pool: FinderPool) {
       // exactly the window the check exists to close.
       const committed: ApplyResult | { throwable: string } | { beforeRejected: BeforeRejection } = await withFileLock(storeFor(workdir).dir, () => withFileLock(abs, async () => {
         try {
-          const attribution = validateAttribution(workdir, args, actorOf(exec))
           if (snapshotId !== '') {
             await prepareWorkspace(storeFor(workspaceForFile(abs, workdir)), exec)
             const before = resolveBeforeEvidence(workdir, snapshotId, abs)
             if (!before.ok) return { beforeRejected: before }
           }
-          return await applyBatch(pool, { abs, workdir, steps, reason, actor: actorOf(exec), attribution, mode: 'atomic', exec, symbolEdit,
+          return await applyBatch(pool, { abs, workdir, steps, reason, actor: actorOf(exec), mode: 'atomic', exec, symbolEdit,
+            ...(typeof args.teamTaskId === 'string' ? { teamTaskId: args.teamTaskId } : {}),
             ...(args.match === 'literal' ? args.steps !== undefined ? { literalSteps: true } : { literalEdit: { find: args.find as string, replaceWith: args.replaceWith as string, replaceAll: args.replaceAll === true } } : {}),
             revertOnSyntaxError: symbolEdit !== undefined || args.revertOnSyntaxError === true })
         } catch (cause) { return { throwable: causeMessage(cause) } }
@@ -804,7 +809,6 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
     try {
       const live = loadTicket(id)
       if ('error' in live) return { throwable: live.error }
-      validateAttribution(workdir, ticket.attribution ?? {}, actorOf(exec))
       await prepareWorkspace(storeFor(workspaceForFile(abs, workdir)), exec)
       // All choices refer to one original snapshot; any drift requires a new decision.
       const stillThere = existsSync(abs) && sha256(readFileSync(abs)) === ticket.sourceHash
@@ -817,9 +821,9 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
           steps: ticket.steps,
           reason: ticket.reason,
           actor: actorOf(exec),
+          ...(ticket.teamTaskId ? { teamTaskId: ticket.teamTaskId } : {}),
           mode: 'atomic',
           ...(ticket.revertOnSyntaxError === true ? { revertOnSyntaxError: true } : {}),
-          attribution: ticket.attribution,
           exec,
           pinned: [...ticket.decisions, ...chosen.map(candidate => ({ ...candidate, stepIndex: ticket.stepIndex }))],
         })
@@ -833,7 +837,7 @@ async function decideTicket(pool: FinderPool, id: string, args: Record<string, u
       // Invalidated — re-plan against current content.
       deleteTicket(id)
       const fresh = await applyBatch(pool, { abs, workdir, steps: ticket.steps, reason: ticket.reason,
-        actor: actorOf(exec), attribution: ticket.attribution, mode: 'atomic', noWrite: true, exec,
+        actor: actorOf(exec), ...(ticket.teamTaskId ? { teamTaskId: ticket.teamTaskId } : {}), mode: 'atomic', noWrite: true, exec,
         ...(ticket.revertOnSyntaxError === true ? { revertOnSyntaxError: true } : {}) })
       return { fresh }
     } catch (cause) { return { throwable: causeMessage(cause) } }
@@ -1021,7 +1025,7 @@ export function createHistoryTool() {
     description:
       'Search persistent change history, newest first: what changed, when, by which actor and why. ' +
       'Pass batch or node for that batch\'s immutable snapshot diffs instead of a listing (independent of the files and of Git). ' +
-      'Diffs use 3 context lines and whole-hunk pages. Repeat selection with cursor to continue. For oversized hunks use node + detail=patch and concatenate diff fragments. Returns IDs for ff_rollback. Filters combine; narrow project/path if content scanning is truncated.',
+      'Diffs use 3 context lines and whole-hunk pages. Repeat selection with cursor to continue. For oversized hunks use node + detail=patch and concatenate diff fragments. Returns batch IDs for the preview-confirmed rollback service. Filters combine; narrow by file path or signer.',
     parameters: {
       operationId: { type: 'string', description: 'Query a recorded mutation in this session/workspace; exclusive with history filters. Unknown outcomes must be inspected before retrying.' },
       batch: { type: 'integer', description: 'Positive batch ID from a previous call: return its nodes\' snapshot diffs, not a listing.' },
@@ -1032,14 +1036,15 @@ export function createHistoryTool() {
       pathContains: { type: 'string', description: 'Substring filter on file paths; not a filesystem path.' },
       keyword: { type: 'string', description: 'Case-insensitive substring filter on reasons.' },
       actor: { type: 'string', description: 'Exact actor (session id) filter.' },
-      kind: { type: 'string', enum: ['edit', 'rollback', 'external', 'project'], description: 'Batch-kind filter.' },
+      kind: { type: 'string', enum: ['edit', 'rollback', 'external'], description: 'Batch-kind filter.' },
       content: { type: 'string', description: 'Case-insensitive literal in UTF-8 before/after snapshots; 32MB scan budget.' },
       limit: { type: 'integer', description: 'Max batches (default 20, max 100).' },
       checks: { type: 'boolean', description: 'Attach the archived verification records and their CURRENT applicability. A record that no longer matches its inputs is shown as stale; the recorded verdict itself never changes.' },
-      projectId: { type: 'string', description: 'Filter direct and manually linked batches of this project in the current workspace.' },
-      taskId: { type: 'string', description: 'Task membership filter; requires projectId.' },
+      teamId: { type: 'string', description: 'Filter by DSH Team root Agent ID.' },
+      teamTaskId: { type: 'string', description: 'Filter by native DSH Team task ID.' },
+      agentName: { type: 'string', description: 'Filter by DSH Agent display name.' },
+      parentAgentName: { type: 'string', description: 'Filter by parent DSH Agent display name.' },
       file: { type: 'string', description: 'Exact workspace-relative file path.' },
-      unassigned: { type: 'boolean', description: 'Only batches without direct project attribution or any manual link; exclusive with projectId.' },
     },
     output: {
       schema: {
@@ -1111,13 +1116,13 @@ export function createHistoryTool() {
         try { return { items: [], operation: queryOperation(args.operationId, exec) } }
         catch (cause) { return failure(causeMessage(cause)) }
       }
-      const allowed = new Set(['detail', 'cursor', 'receiptRef', 'batch', 'node', 'pathContains', 'keyword', 'actor', 'kind', 'content', 'limit', 'checks', 'projectId', 'taskId', 'file', 'unassigned'])
+      const allowed = new Set(['detail', 'cursor', 'receiptRef', 'batch', 'node', 'pathContains', 'keyword', 'actor', 'kind', 'content', 'limit', 'checks', 'teamId', 'teamTaskId', 'agentName', 'parentAgentName', 'file'])
       for (const key of Object.keys(args)) if (!allowed.has(key)) return failure(`${key} is not a parameter of ff_history`)
       for (const key of ['node', 'pathContains', 'keyword', 'actor', 'content']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
       if (args.checks !== undefined && typeof args.checks !== 'boolean') return failure('checks must be boolean')
       if (args.limit !== undefined && (!Number.isSafeInteger(args.limit) || Number(args.limit) < 1 || Number(args.limit) > 100)) return failure('limit must be an integer between 1 and 100')
-      if (args.kind !== undefined && !['edit', 'rollback', 'external', 'project'].includes(String(args.kind))) return failure('invalid history kind')
-      if ((args.batch !== undefined || args.node !== undefined) && ['pathContains', 'keyword', 'actor', 'kind', 'content', 'limit', 'projectId', 'taskId', 'file', 'unassigned'].some(key => args[key] !== undefined)) return failure('batch/node diff selection is exclusive with listing filters')
+      if (args.kind !== undefined && !['edit', 'rollback', 'external'].includes(String(args.kind))) return failure('invalid history kind')
+      if ((args.batch !== undefined || args.node !== undefined) && ['pathContains', 'keyword', 'actor', 'kind', 'content', 'limit', 'teamId', 'teamTaskId', 'agentName', 'parentAgentName', 'file'].some(key => args[key] !== undefined)) return failure('batch/node diff selection is exclusive with listing filters')
       if (args.detail !== undefined && !['hunks', 'patch', 'record', 'receipt'].includes(String(args.detail))) return failure('detail must be hunks, patch, record or receipt')
       if (args.cursor !== undefined && (typeof args.cursor !== 'string' || !args.cursor)) return failure('cursor must be a nonempty string')
       if ((args.detail !== undefined || args.cursor !== undefined) && args.batch === undefined && args.node === undefined && args.detail !== 'receipt') return failure('detail/cursor require batch or node')
@@ -1126,12 +1131,14 @@ export function createHistoryTool() {
       if (args.receiptRef !== undefined && args.detail !== 'receipt') return failure('receiptRef requires detail=receipt')
       const workdir = canonicalWorkspace(workdirOf(exec))
       const store = storeFor(workdir)
+      const identity = dshAgentIdentity(exec?.agent)
+      if (!identity) return failure('an active DSH Agent session is required for session-scoped history')
       if (args.detail === 'receipt') {
         if (Object.keys(args).some(key => !['detail', 'receiptRef', 'cursor', 'batch'].includes(key))) return failure('receipt reads accept only detail, receiptRef, cursor and optional batch')
         if (args.batch !== undefined && (!Number.isSafeInteger(args.batch) || Number(args.batch) < 1)) return failure('batch must be a positive integer')
         try {
           const archived = readOutputReceipt(store, args.receiptRef as string), parsed = JSON.parse(archived)
-          const toolReceipt = parsed.version === 1 && parsed.kind === 'tool-receipt' && ['ff_edit', 'ff_file', 'ff_rollback', 'ff_project'].includes(parsed.tool) && parsed.value && typeof parsed.value === 'object'
+          const toolReceipt = parsed.version === 1 && parsed.kind === 'tool-receipt' && ['ff_edit', 'ff_file', 'ff_rollback'].includes(parsed.tool) && parsed.value && typeof parsed.value === 'object'
           if ((!toolReceipt && !['applied', 'ticket'].includes(parsed.status)) || (args.batch !== undefined && (toolReceipt ? parsed.value.newBatch ?? parsed.value.batch : parsed.batch) !== args.batch)) throw new Error('receiptRef does not identify a receipt for this batch')
           const { diffs: _diffs, ...page } = historyDiffOutput.record(archived,
             JSON.stringify([store.root, args.batch ?? null, 'receipt', args.receiptRef]), args.cursor as string | undefined)
@@ -1168,11 +1175,12 @@ export function createHistoryTool() {
           const pick = (): { batch: NonNullable<ReturnType<typeof readLedgerTail>[number]>; picks: Array<{ node: LedgerNode; index: number }> } | ToolFailure => {
             if (typeof args.node === 'string') {
               const read = readNode(store, args.node)
+              if (!read.batch.dsh || (read.batch.dsh.rootSessionId ?? read.batch.dsh.sessionId) !== identity.rootSessionId) return failure(`batch ${read.batch.id} not found`)
               return { batch: read.batch, picks: [{ node: read.node, index: read.index }] }
             }
             if (!Number.isSafeInteger(args.batch) || Number(args.batch) < 1) return failure('batch must be a positive integer')
             const found = readLedgerTail(store, Number.MAX_SAFE_INTEGER).find((b) => b.id === args.batch)
-            if (!found) return failure(`batch ${String(args.batch)} not found`)
+            if (!found || !found.dsh || (found.dsh.rootSessionId ?? found.dsh.sessionId) !== identity.rootSessionId) return failure(`batch ${String(args.batch)} not found`)
             if (args.detail !== 'record' && found.nodes.length > 50) return failure('batch has more than 50 nodes; query individual nodes')
             return { batch: found, picks: found.nodes.map((node, index) => ({ node, index })) }
           }
@@ -1200,27 +1208,22 @@ export function createHistoryTool() {
       const limit = clampInt(args.limit, 20, 1, 100)
       const content = typeof args.content === 'string' && args.content.trim() ? args.content : undefined
       const budget = { remaining: 32 * 1024 * 1024 }
-      const scoped = args.projectId !== undefined || args.taskId !== undefined || args.file !== undefined || args.unassigned !== undefined
-      let scopeMatch: ((batch: ReturnType<typeof readLedgerTail>[number]) => boolean) | undefined
-      try {
-        for (const key of ['projectId', 'taskId', 'file']) if (args[key] !== undefined && (typeof args[key] !== 'string' || !String(args[key]).trim())) throw new Error(`${key} must be nonempty`)
-        if (args.unassigned !== undefined && typeof args.unassigned !== 'boolean') throw new Error('unassigned must be boolean')
-        if (args.taskId && !args.projectId) throw new Error('taskId requires projectId')
-        if (args.projectId && args.unassigned) throw new Error('projectId and unassigned are exclusive')
-        const project = args.projectId ? getProject(workdir, String(args.projectId)) : undefined
-        const projects = args.unassigned ? listProjects({ workspace: workdir }) : []
-        scopeMatch = batch => (!project || !!projectBatchMembership(project, batch, args.taskId as string | undefined))
-          && (!args.file || batch.nodes.some(n => n.file === args.file))
-          && (!args.unassigned || !batch.attribution && !projects.some(p => p.links.some(l => l.batchId === batch.id)))
-      } catch (cause) { return failure(causeMessage(cause)) }
+      const scoped = args.file !== undefined || args.teamId !== undefined || args.teamTaskId !== undefined || args.agentName !== undefined || args.parentAgentName !== undefined
+      const scopeMatch = (batch: ReturnType<typeof readLedgerTail>[number]) => !!batch.dsh
+        && (batch.dsh.rootSessionId ?? batch.dsh.sessionId) === identity.rootSessionId
+        && (!args.file || batch.nodes.some(node => node.file === args.file))
+        && (!args.teamId || batch.dsh.teamId === args.teamId)
+        && (!args.teamTaskId || batch.dsh.task?.id === args.teamTaskId)
+        && (!args.agentName || batch.dsh.agentName === args.agentName)
+        && (!args.parentAgentName || batch.dsh.parentAgentName === args.parentAgentName)
       let batches = searchHistory(store, {
         path: typeof args.pathContains === 'string' && args.pathContains.trim() !== '' ? args.pathContains.trim() : undefined,
         keyword: typeof args.keyword === 'string' && args.keyword.trim() !== '' ? args.keyword.trim() : undefined,
         actor: typeof args.actor === 'string' && args.actor.trim() !== '' ? args.actor.trim() : undefined,
-        kind: args.kind === 'edit' || args.kind === 'rollback' || args.kind === 'external' || args.kind === 'project' ? args.kind : undefined,
+        kind: args.kind === 'edit' || args.kind === 'rollback' || args.kind === 'external' ? args.kind : undefined,
         limit: content || scoped ? Number.MAX_SAFE_INTEGER : limit,
       })
-      if (scopeMatch) batches = batches.filter(scopeMatch)
+      batches = batches.filter(scopeMatch)
       if (!content) batches = batches.slice(0, limit)
       if (content) {
         try { batches = batches.filter(batch => historyContentMatches(store, batch, content, budget)).slice(0, limit) }
@@ -1269,16 +1272,17 @@ function rollbackToolDefinition(pool: FinderPool) {
     name: 'ff_rollback',
     description:
       'Restore full file snapshots, overwriting later changes; files created after the selected state are deleted. Current bytes are saved for redo. ' +
-      'Provide exactly one of batch, latest=true or throughBatch. Project/task records remain. Inspect the default dry run, then resend with dryRun=false.',
+      'Provide exactly one of batch, latest=true or throughBatch. Rollback targets are limited to batches in the current DSH session tree. Inspect the default dry run, then resend with dryRun=false.',
     parameters: {
       batch: { type: 'integer', description: 'Undo this positive integer batch id; exclusive with latest=true and throughBatch.' },
-      latest: { type: 'boolean', description: 'Select the latest non-project batch when true. Exclusive with batch and throughBatch.' },
+      latest: { type: 'boolean', description: 'Select the latest eligible batch in the current DSH session tree. Exclusive with batch and throughBatch.' },
       throughBatch: { type: 'integer', description: 'Restore files to the state after this batch; 0 = initial state.' },
       path: { type: 'string', description: 'Restrict files by path substring.' },
       dryRun: { type: 'boolean', description: 'Default true (plan only); false writes the rollback.' },
       reason: { type: 'string', required: true, description: 'Why this rollback; recorded in history.' },
       node: { type: 'string', description: 'With batch only: one node (e.g. b12:n0) that belongs to that batch.' },
       version: { type: 'string', enum: ['before', 'after'], description: 'With explicit batch + node only: restore this file to the node before/after snapshot. Does not affect other files.' },
+      teamTaskId: { type: 'string', description: 'Attribute the rollback batch to this active DSH Team task owned by the current Agent.' },
     },
     output: {
       schema: {
@@ -1314,15 +1318,13 @@ function rollbackToolDefinition(pool: FinderPool) {
         return text(lines.join('\n'))
       },
     },
-    // 两个选择器补成 0 与「没选」同义；宁可要求重选，也不拿 0 去回滚。
-    hygiene: { zeroMeansAbsent: ['batch', 'throughBatch'] },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       const reason = typeof args.reason === 'string' ? args.reason.trim() : ''
       if (reason === '') {
         return failure('reason is required for every construction step (development-history ledger). Re-send with e.g. {"batch": "last", "dryRun": false, "reason": "revert: approach X broke login"}')
       }
-      const allowed = new Set(['batch', 'latest', 'throughBatch', 'path', 'dryRun', 'reason', 'node', 'version'])
+      const allowed = new Set(['batch', 'latest', 'throughBatch', 'path', 'dryRun', 'reason', 'node', 'version', 'teamTaskId'])
       for (const key of Object.keys(args)) if (!allowed.has(key)) return failure(`${key} is not a parameter of ff_rollback`)
       for (const key of ['latest', 'dryRun']) if (args[key] !== undefined && typeof args[key] !== 'boolean') return failure(`${key} must be boolean`)
       if (args.batch !== undefined && (!Number.isSafeInteger(args.batch) || Number(args.batch) < 1)) return failure('batch must be a positive integer')
@@ -1330,11 +1332,17 @@ function rollbackToolDefinition(pool: FinderPool) {
       if ([args.batch !== undefined, args.latest === true, args.throughBatch !== undefined].filter(Boolean).length !== 1) return failure('provide exactly one of batch, latest=true or throughBatch')
       if (args.latest !== undefined && args.latest !== true && (args.batch !== undefined || args.throughBatch !== undefined)) return failure('omit latest when selecting batch or throughBatch')
       for (const key of ['path', 'node']) if (args[key] !== undefined && typeof args[key] !== 'string') return failure(`${key} must be a string`)
+      if (args.teamTaskId !== undefined && typeof args.teamTaskId !== 'string') return failure('teamTaskId must be a string')
       if (args.version !== undefined && (args.version !== 'before' && args.version !== 'after' || args.batch === undefined || args.node === undefined || args.path !== undefined)) return failure('version requires explicit batch + node, before|after, and no path filter')
       const dryRun = args.dryRun !== false
       const pathFilter = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : undefined
       const workdir = canonicalWorkspace(workdirOf(exec))
       const store = storeFor(workdir)
+      const identity = dshAgentIdentity(exec?.agent)
+      if (!identity) return failure('an active DSH Agent session is required for session-scoped rollback')
+      let author: ReturnType<typeof resolveLedgerAuthor>
+      try { author = resolveLedgerAuthor(exec, args.teamTaskId) }
+      catch (cause) { return failure(causeMessage(cause)) }
       if (!existsSync(store.ledgerFile)) return failure(`no ledger for this workspace (${store.dir}) — nothing to roll back`)
 
       return withFileLock(store.dir, async () => {
@@ -1347,30 +1355,22 @@ function rollbackToolDefinition(pool: FinderPool) {
           const boundary = Number(args.throughBatch)
           if (!Number.isSafeInteger(boundary) || boundary < 0 || boundary > (batches.at(-1)?.id ?? 0)) return failure('throughBatch must be an existing ledger boundary or 0')
           if (args.node !== undefined) return failure('node cannot be combined with throughBatch')
-          const later = batches.filter(batch => batch.id > boundary && batch.kind !== 'project')
+          const later = batches.filter(batch => batch.id > boundary && batchInSession(batch, identity.rootSessionId))
           const selected = new Map<string, { node: LedgerNode; batch: (typeof batches)[number] }>()
-          const atBoundary = new Map<string, LedgerNode>()
-          for (const batch of batches) {
-            if (batch.id > boundary) break
-            for (const node of batch.nodes) atBoundary.set(node.file, node)
-          }
           for (const batch of later) {
             for (const node of batch.nodes) {
               if ((!pathFilter || node.file.includes(pathFilter)) && !selected.has(node.file)) {
-                const previous = atBoundary.get(node.file)
-                selected.set(node.file, { node: { ...node, op: 'update', before: previous ? previous.after : node.before }, batch })
+                selected.set(node.file, { node: { ...node, op: 'update', before: node.op === 'external' ? node.after : node.before }, batch })
               }
             }
           }
-          // Boundary history wins over a later edit's baseline, which may already
-          // contain an external modification. With no earlier node, use baseline.
           target = { t: 'b', id: boundary, ts: Date.now(), kind: 'rollback', reason, actor: actorOf(exec),
             nodes: [...selected.values()].map(item => item.node) }
         } else if (args.latest === true) {
-          target = batches.filter(batch => batch.kind !== 'project').at(-1) ?? null
+          target = batches.filter(batch => batchInSession(batch, identity.rootSessionId)).at(-1) ?? null
         } else {
           const id = Number(rawBatch)
-          if (Number.isInteger(id)) target = batches.find((b) => b.id === id) ?? null
+          if (Number.isInteger(id)) target = batches.find((b) => b.id === id && batchInSession(b, identity.rootSessionId)) ?? null
         }
         if (!target) return failure(`batch not found: ${String(rawBatch)} — use ff_history to list ledger batches`)
   
@@ -1460,7 +1460,7 @@ function rollbackToolDefinition(pool: FinderPool) {
                 file: item.rel, op: item.action === 'delete' ? 'delete' : 'update',
                 before: item.currentBlob, after: item.targetBlob, bytes: item.bytes, eol: item.eol, bom: item.bom,
               }))
-              const batch = commitFiles(store, { kind: 'rollback', reason, actor: actorOf(exec), reverted: target.id, nodes: ledgerNodes }, changes)
+              const batch = commitFiles(store, { kind: 'rollback', reason, actor: author.actor, reverted: target.id, nodes: ledgerNodes, ...(author.dsh ? { dsh: author.dsh } : {}) }, changes)
               return { status: 'applied', revertedBatch: target.id, newBatch: batch.id, dryRun: false,
                 items: plan.map(p => ({ file: p.rel, action: p.action, detail: p.detail })) }
             })

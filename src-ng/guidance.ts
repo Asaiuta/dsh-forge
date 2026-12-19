@@ -9,12 +9,18 @@
 export const NG_GUIDANCE_SECTION = 'plugin:dsh-forge-ng'
 export const NG_GUIDANCE_ORDER = 130
 
-export const NG_GUIDANCE = [
-  'dsh-forge-ng tools:',
-  '- Search: forge_search what=name (fuzzy filename), what=path (glob), what=content (plain/regex/fuzzy, patterns literal OR). multiline=true with plain/regex spans lines. scanComplete=false means lower-bound totals; displayTruncated marks omitted rows.',
-  '- Read: forge_read path=<file> streams text; path#Symbol selects a definition; format=hex inspects bytes, auto reads CSV/TSV/DOCX/PDF. Follow returned nextOffset/nextCharOffset. files batches text with per-item errors.',
-  '- Edit: forge_edit {path,steps:[{find,replaceWith},...]} or files=[{path,steps}] for batches; revision pins content. dryRun=true previews without writes. Directory literals use path/pattern/replacement/glob; scope limits reject the entire plan.',
-  '- Symbols: forge_symbols view=definitions locates; view=outline lists one file; references are candidates, not rename-proof.',
-  '- Files: forge_file action=stat|copy|create|remove|move; stat gives hash/metadata without content, copy/remove/move need revision.',
-  '- Governance: forge_govern action=discover (or any history/rollback/trace/project call) mounts the full schemas on the next step.',
-].join('\n')
+export function createNgGuidance(dynamic: boolean, hasBash: boolean): string {
+  const lines = [
+    'dsh-forge tools:',
+    '- Search: forge_search name/path/content; locate with count/summary/files_with_matches; use patterns OR for 2-16 literals in the same scope/mode; keep context narrow.',
+    '- Read: forge_read path/path#Symbol/hex; batch known files (≤20) with symbol/line ranges; shared 32 KiB.',
+    '- Edit: forge_edit/forge_edit_lines; batch related files (≤10, 50 steps/file) atomically; revisions are optional, useful for shared/delayed edits; commits need reason.',
+    '- Plan: batch independent searches/reads in one response; sequence dependent work. Summary by default; diff on request.',
+    '- Other: forge_replace, forge_edit_choice, forge_symbols.'
+  ]
+  lines.push(dynamic
+    ? '- Extensions: call forge_discover for documents/symbol_edit/file_ops/governance.'
+    : '- Extensions: forge_read_document, forge_edit_symbol, forge_file, forge_history, forge_rollback, forge_trace.')
+  if (hasBash) lines.push('- Bash: forge_bash; pipe related read-only commands, use set -o pipefail and bound output.')
+  return lines.join('\n')
+}
