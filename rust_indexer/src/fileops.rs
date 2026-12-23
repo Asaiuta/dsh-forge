@@ -116,7 +116,7 @@ fn cas_check(path: &Path, revision: &str) -> Result<Vec<u8>, V2Error> {
     if actual != revision.to_lowercase() {
         return Err(V2Error::erev(
             format!("revision mismatch: {} changed since the read; its actual revision is {actual}", path.display()),
-            format!("re-read {} with forge_read and redo the operation against the new content, or re-send with revision=\"{actual}\"", path.display()),
+            format!("re-read {} with forge_query read and redo the operation against the new content, or re-send with revision=\"{actual}\"", path.display()),
         ));
     }
     Ok(bytes)
@@ -130,8 +130,8 @@ fn external_tripwire(
     old_raw: &[u8],
 ) -> Result<Option<u64>, V2Error> {
     let current = sha256_hex(old_raw);
-    let known = ledger::read_known_state(store, rel);
-    if known.is_some_and(|state| state.hash != current) {
+    let known = ledger::read_known_hash(store, rel)?;
+    if known.is_some_and(|hash| hash != current) {
         let enc = String::from_utf8(old_raw.to_vec())
             .ok()
             .map(|t| ledger::detect_encoding(&t));
@@ -248,7 +248,7 @@ fn resolve_symbol<'a>(
             "use fromLines for an explicit source range or line anchors for the destination",
         )
     })?;
-    let (symbols, partial) = Collector::extract(text, language);
+    let (symbols, partial) = Collector::extract_file(Path::new(path), text, language);
     if partial {
         return Err(V2Error::eparam(
             format!("symbol transfer requires a syntax-valid file: {path}"),
@@ -256,7 +256,18 @@ fn resolve_symbol<'a>(
         ));
     }
     let symbol = resolve_symbol_exact(&symbols, name)?;
-    let span = symbol_span(text, symbol, true);
+    let span = if crate::sfc::is_sfc_path(Path::new(path)) {
+        let span = symbol.byte_span(text, true);
+        if !crate::sfc::contains_span(text, span.0, span.1) || !symbol.occupies_lines(text, true) {
+            return Err(V2Error::eparam(
+                "symbol is not an isolated whole-line declaration in one script block",
+                "select a complete declaration on its own line",
+            ));
+        }
+        span
+    } else {
+        symbol_span(text, symbol, true)
+    };
     Ok((symbols, language, span.0, span.1))
 }
 
@@ -289,10 +300,11 @@ fn reference_indent(lines: &[&str], after_line: usize, skip: Option<(usize, usiz
 }
 
 fn validate_syntax(text: &str, path: &Path) -> Result<(), V2Error> {
+    crate::diagnostics::require_valid(path, text)?;
     let Some(language) = detect_lang(&path.to_string_lossy()) else {
         return Ok(());
     };
-    if Collector::extract(text, language).1 {
+    if Collector::extract_file(path, text, language).1 {
         return Err(V2Error::eparam(
             format!(
                 "code transfer would produce invalid syntax in {}",
@@ -392,7 +404,7 @@ fn code_transfer(
             _ => {
                 return Err(V2Error::eparam(
                     "destinationRevision must be a sha256 value or absent",
-                    "use the revision returned by forge_read or forge_file action=stat",
+                    "use the revision returned by forge_query read or forge_file action=stat",
                 ))
             }
         }
@@ -452,6 +464,8 @@ fn code_transfer(
         }
         let (start, end) = if include_comment {
             (start, end)
+        } else if crate::sfc::is_sfc_path(source) {
+            symbol.byte_span(&source_text, false)
         } else {
             symbol_span(&source_text, symbol, false)
         };
@@ -507,7 +521,7 @@ fn code_transfer(
     {
         return Err(V2Error::eparam(
             "destinationRevision must be a sha256 value or absent",
-            "use the revision returned by forge_read or forge_file action=stat",
+            "use the revision returned by forge_query read or forge_file action=stat",
         ));
     }
     let after_line = if let Some(value) = req.get("after").filter(|value| !value.is_null()) {
@@ -549,7 +563,7 @@ fn code_transfer(
         let (symbols, _, _, _) =
             resolve_symbol(&destination_text, &destination.to_string_lossy(), name)?;
         let symbol = resolve_symbol_exact(&symbols, name)?;
-        let span = symbol_span(&destination_text, symbol, true);
+        let span = symbol.byte_span(&destination_text, true);
         let begin = destination_text[..span.0]
             .rfind('\n')
             .map(|offset| offset + 1)
@@ -697,12 +711,15 @@ fn code_transfer(
         source_language.filter(|_| moving && !destination_same),
         source_after_text.as_deref(),
     ) {
-        if Collector::extract(source_after, language).1 {
+        if Collector::extract_file(source, source_after, language).1 {
             return Err(V2Error::eparam(
                 "source removal would produce invalid syntax",
                 "select a complete declaration or use copy_code",
             ));
         }
+    }
+    if let Some(source_after) = &source_after_text {
+        crate::diagnostics::require_valid(source, source_after)?;
     }
     validate_syntax(&destination_after, destination)?;
 
@@ -736,13 +753,10 @@ fn code_transfer(
             let enc = String::from_utf8(before.clone())
                 .ok()
                 .map(|raw| ledger::detect_encoding(&raw));
-            external_tripwire(store, &rel, before)?;
-            let before_id = ledger::put_blob(store, before)?;
-            let after_id = change
-                .after
-                .as_ref()
-                .map(|bytes| ledger::put_blob(store, bytes))
-                .transpose()?;
+            // The transaction journal persists both blobs under the writer
+            // lock. Planning only needs their content addresses.
+            let before_id = sha256_hex(before);
+            let after_id = change.after.as_deref().map(sha256_hex);
             let after_text = change
                 .after
                 .as_ref()
@@ -763,7 +777,7 @@ fn code_transfer(
                     "choose a nonempty transfer block",
                 )
             })?;
-            let after_id = ledger::put_blob(store, after)?;
+            let after_id = sha256_hex(after);
             let text = String::from_utf8(after.clone()).ok();
             nodes.push(node(
                 &rel,
@@ -784,7 +798,10 @@ fn code_transfer(
         None,
         dsh,
         |transaction| {
-            for index in 0..changes.len() {
+            for (index, change) in changes.iter().enumerate() {
+                if let Some(before) = &change.before {
+                    external_tripwire(store, &nodes[index].file, before)?;
+                }
                 transaction.apply(index)?;
             }
             Ok(((), nodes))
@@ -1013,7 +1030,7 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
     if req.get("revision").is_some() && revision.is_none() {
         return Err(V2Error::eparam(
             "revision must be a sha256 hex string (or null)",
-            "copy the revision from the forge_read receipt, or omit it",
+            "copy the revision from the forge_query read receipt, or omit it",
         ));
     }
     let path = resolve_target(
@@ -1080,7 +1097,7 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
                 revision.as_deref().ok_or_else(|| {
                     V2Error::eparam(
                         "copy requires the source revision",
-                        "use forge_file action=stat or forge_read to obtain the source SHA-256",
+                        "use forge_file action=stat or forge_query read to obtain the source SHA-256",
                     )
                 })?,
                 &reason,
@@ -1094,8 +1111,8 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
             &path,
             revision.as_deref().ok_or_else(|| {
                 V2Error::eparam(
-                    "remove requires revision (the sha256 from the forge_read receipt)",
-                    "read the file with forge_read first, then re-send with its revision",
+                    "remove requires revision (the sha256 from the forge_query read receipt)",
+                    "read the file with forge_query read first, then re-send with its revision",
                 )
             })?,
             &reason,
@@ -1109,8 +1126,8 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
             destination.as_ref().unwrap(),
             revision.as_deref().ok_or_else(|| {
                 V2Error::eparam(
-                    "move requires revision (the sha256 from the forge_read receipt)",
-                    "read the file with forge_read first, then re-send with its revision",
+                    "move requires revision (the sha256 from the forge_query read receipt)",
+                    "read the file with forge_query read first, then re-send with its revision",
                 )
             })?,
             &reason,
@@ -1274,7 +1291,6 @@ fn create(
         ));
     }
     let mut notes: Vec<String> = Vec::new();
-    let mut external: Option<u64> = None;
     if let Some(old) = &old_raw {
         if !overwrite {
             return Err(V2Error::eambig(
@@ -1287,25 +1303,22 @@ fn create(
                 let actual = sha256_hex(old);
                 return Err(V2Error::erev(
                     format!("revision mismatch: {} changed since the read; its actual revision is {actual}", path.display()),
-                    format!("re-read {} with forge_read and redo the create against the new content, or re-send with revision=\"{actual}\"", path.display()),
+                    format!("re-read {} with forge_query read and redo the create against the new content, or re-send with revision=\"{actual}\"", path.display()),
                 ));
             }
             notes.push(format!("overwrote existing file ({} bytes)", old.len()));
         } else {
-            notes.push("overwrote existing file without a revision CAS — pass the forge_read revision to pin the overwrite".to_string());
+            notes.push("overwrote existing file without a revision CAS — pass the forge_query read revision to pin the overwrite".to_string());
         }
-        external = external_tripwire(store, &rel, old)?;
     } else if revision.is_some() {
         return Err(V2Error::erev(
             format!("revision mismatch: {} does not exist", path.display()),
             "drop revision to create a new file, or re-read if you expected existing content",
         ));
     }
-    let after = ledger::put_blob(store, new_raw)?;
-    let before = old_raw
-        .as_ref()
-        .map(|b| ledger::put_blob(store, b))
-        .transpose()?;
+    crate::diagnostics::require_valid(path,content)?;
+    let after = sha256_hex(new_raw);
+    let before = old_raw.as_deref().map(sha256_hex);
     let enc = ledger::detect_encoding(content);
     // Legacy semantics: create makes missing parents; every other write
     // requires an existing parent (checked in remove/move).
@@ -1322,7 +1335,7 @@ fn create(
         new_raw.len(),
         Some(enc),
     )];
-    let (batch, ()) = ledger::with_file_transaction(
+    let (batch, external) = ledger::with_file_transaction(
         store,
         &changes,
         "edit",
@@ -1331,8 +1344,12 @@ fn create(
         None,
         dsh,
         |transaction| {
+            let external = match &changes[0].before {
+                Some(old) => external_tripwire(store, &rel, old)?,
+                None => None,
+            };
             transaction.apply(0)?;
-            Ok(((), nodes))
+            Ok((external, nodes))
         },
     )?;
     if let Some(external_batch) = external {
@@ -1385,7 +1402,7 @@ fn remove(
     if !path.exists() {
         return Err(V2Error::eparam(
             format!("file not found: {}", path.display()),
-            "read the workspace with forge_search what=path to locate the file",
+            "read the workspace with forge_query files to locate the file",
         ));
     }
     if path.is_dir() {
@@ -1397,8 +1414,7 @@ fn remove(
     require_parent(&path.to_string_lossy())?;
     let old_raw = cas_check(path, revision)?;
     let rel = rel_forward(workspace_root, &path.to_string_lossy());
-    let external = external_tripwire(store, &rel, &old_raw)?;
-    let before = ledger::put_blob(store, &old_raw)?;
+    let before = sha256_hex(&old_raw);
     let enc = String::from_utf8(old_raw.clone())
         .ok()
         .map(|t| ledger::detect_encoding(&t));
@@ -1408,7 +1424,7 @@ fn remove(
         after: None,
     }];
     let nodes = vec![node(&rel, "delete", Some(before), None, 0, enc)];
-    let (batch, ()) = ledger::with_file_transaction(
+    let (batch, external) = ledger::with_file_transaction(
         store,
         &changes,
         "edit",
@@ -1417,8 +1433,9 @@ fn remove(
         None,
         dsh,
         |transaction| {
+            let external = external_tripwire(store, &rel, &old_raw)?;
             transaction.apply(0)?;
-            Ok(((), nodes))
+            Ok((external, nodes))
         },
     )?;
     let mut notes: Vec<String> = Vec::new();
@@ -1463,7 +1480,7 @@ fn move_file(
     if !source.exists() {
         return Err(V2Error::eparam(
             format!("file not found: {}", source.display()),
-            "read the workspace with forge_search what=path to locate the file",
+            "read the workspace with forge_query files to locate the file",
         ));
     }
     if source.is_dir() {
@@ -1483,9 +1500,7 @@ fn move_file(
     let old_raw = cas_check(source, revision)?;
     let source_rel = rel_forward(workspace_root, &source.to_string_lossy());
     let dest_rel = rel_forward(workspace_root, &destination.to_string_lossy());
-    let external = external_tripwire(store, &source_rel, &old_raw)?;
-    let before = ledger::put_blob(store, &old_raw)?;
-    let after = ledger::put_blob(store, &old_raw)?;
+    let before = sha256_hex(&old_raw);
     let enc = String::from_utf8(old_raw.clone())
         .ok()
         .map(|t| ledger::detect_encoding(&t));
@@ -1504,10 +1519,10 @@ fn move_file(
     // Two nodes, in the legacy order: the source disappears, the destination
     // appears holding exactly the source bytes.
     let nodes = vec![
-        node(&source_rel, "delete", Some(before), None, 0, enc),
-        node(&dest_rel, "create", None, Some(after), old_raw.len(), enc),
+        node(&source_rel, "delete", Some(before.clone()), None, 0, enc),
+        node(&dest_rel, "create", None, Some(before), old_raw.len(), enc),
     ];
-    let (batch, ()) = ledger::with_file_transaction(
+    let (batch, external) = ledger::with_file_transaction(
         store,
         &changes,
         "edit",
@@ -1516,8 +1531,9 @@ fn move_file(
         None,
         dsh,
         |transaction| {
+            let external = external_tripwire(store, &source_rel, &old_raw)?;
             transaction.rename(0, 1)?;
-            Ok(((), nodes))
+            Ok((external, nodes))
         },
     )?;
     let mut notes: Vec<String> = Vec::new();
@@ -1699,7 +1715,18 @@ mod tests {
             let root = temp_ws(&format!("ledger-failure-{action}"));
             ledger::use_test_data_dir(&root.join("data"));
             let store = ledger::store_for(root.to_str().unwrap());
-            std::fs::create_dir_all(&store.ledger_file).unwrap();
+            // A readable ledger can still reject the late append. A directory is
+        // rejected before publication and is tested separately in ledger.rs.
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&store.dir).unwrap();
+            std::fs::write(&store.ledger_file, b"").unwrap();
+            let mut permissions = store.ledger_file.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&store.ledger_file,permissions).unwrap();
+        }
+        #[cfg(not(windows))]
+        std::fs::create_dir_all(&store.ledger_file).unwrap();
             let file = root.join("a.txt");
             let destination = root.join("b.txt");
             if action != "create" {
@@ -1722,14 +1749,18 @@ mod tests {
                 _ => {}
             }
             let error = run(&root, request).unwrap_err();
-            assert!(error.message.contains("restored"), "{action}: {error}");
+            #[cfg(not(windows))]
+        assert!(error.message.contains("ledger unavailable before publication"));
+        #[cfg(windows)]
+        assert!(error.message.contains("restored"), "{action}: {error}");
             if action == "create" {
                 assert!(!file.exists());
             } else {
                 assert_eq!(std::fs::read(&file).unwrap(), b"before");
             }
             assert!(!destination.exists());
-            let _ = std::fs::remove_dir_all(root);
+            assert!(!store.transaction_file.exists());
+        let _ = std::fs::remove_dir_all(root);
         }
     }
 
@@ -2028,6 +2059,35 @@ mod tests {
             std::fs::read_to_string(destination).unwrap(),
             destination_before
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sfc_symbol_copy_uses_original_unicode_spans_and_keeps_markup() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("code-copy-sfc-unicode");
+        ledger::use_test_data_dir(&root.join("data"));
+        let source = root.join("Page.vue");
+        let destination = root.join("destination.ts");
+        let source_text = "<template>中文🧭</template>\n<script lang=\"ts\">\nconst title = \"雪🧭\";\nexport function render() { return title; }\n</script>\n";
+        let destination_text = "export function anchor() {}\n";
+        std::fs::write(&source, source_text).unwrap();
+        std::fs::write(&destination, destination_text).unwrap();
+        let (value, _) = run(
+            &root,
+            json!({
+                "action": "copy_code", "path": source, "destination": destination,
+                "revision": sha256_hex(source_text.as_bytes()),
+                "destinationRevision": sha256_hex(destination_text.as_bytes()),
+                "sourceSymbol": "render", "afterSymbol": "anchor", "reason": "copy component helper"
+            }),
+        )
+        .unwrap();
+        assert_eq!(value["copied"], true);
+        assert!(std::fs::read_to_string(&destination)
+            .unwrap()
+            .contains("export function anchor() {}\nexport function render() { return title; }"));
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), source_text);
         let _ = std::fs::remove_dir_all(root);
     }
 

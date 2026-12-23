@@ -1,16 +1,6 @@
-//! Construction ledger (protocol v2), field-compatible with src/ledger.ts so
-//! the old client UI keeps reading histories written here.
-//!
-//! Layout per workspace, unchanged from the legacy store:
-//!   <dataDir>/snapshots/<workspaceKey>/workspace.json — { root }
-//!   <dataDir>/snapshots/<workspaceKey>/ledger.jsonl   — one batch per line
-//!   <dataDir>/snapshots/<workspaceKey>/blobs/<sha>.gz — gzip(raw bytes)
-//!   <dataDir>/snapshots/<workspaceKey>/state.json     — last-known disk hashes
-//!
-//! Note: the spec sketch writes `${dataDir}/ledger/<workspaceHash>.jsonl`; the
-//! legacy layout above is what the old client reads, so it wins (see the
-//! delivery report). File writes use a synced write-ahead journal and a
-//! cross-process workspace lock so interrupted commits can be recovered.
+//! Workspace snapshots live under <dataDir>/snapshots/<workspaceKey>.
+//! Rust owns ledger.jsonl, the gzip blob store, and the synced transaction
+//! journal. The HTTP client can read the ledger but never publishes writes.
 
 use crate::budget::V2Error;
 use crate::guard::sha256_hex;
@@ -18,13 +8,13 @@ use crate::metadata::{self, PreservedAttributes};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Store locations
@@ -59,6 +49,9 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) fn has_test_data_dir() -> bool { test_data_dir().is_some() }
+
+#[cfg(test)]
 fn test_data_dir() -> Option<PathBuf> {
     TEST_DATA_DIR
         .lock()
@@ -73,7 +66,7 @@ pub fn use_test_data_dir(path: &Path) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.to_path_buf());
 }
 
-/// sha256(resolved lowercase root).hex[..16] — the legacy workspace key.
+/// Same path spelling and case folding as workspaceKey in src/ledger.ts.
 pub fn workspace_key(root: &str) -> String {
     sha256_hex(root.replace('/', "\\").to_lowercase().as_bytes())[..16].to_string()
 }
@@ -84,13 +77,9 @@ pub struct StorePaths {
     pub root: String,
     pub dir: PathBuf,
     pub ledger_file: PathBuf,
-    /// Legacy layout keeps a state.json cache beside the ledger; the ledger is
-    /// the only truth this sidecar reads, so the path stays for compatibility.
-    #[allow(dead_code)]
-    pub state_file: PathBuf,
     pub blobs_dir: PathBuf,
     pub transaction_file: PathBuf,
-    pub transaction_lock_file: PathBuf,
+    transaction_lock: PathBuf,
 }
 
 pub fn store_for(workspace_root: &str) -> StorePaths {
@@ -105,10 +94,9 @@ pub fn store_for_in(base: &Path, workspace_root: &str) -> StorePaths {
         root: workspace_root.to_string(),
         dir: dir.clone(),
         ledger_file: dir.join("ledger.jsonl"),
-        state_file: dir.join("state.json"),
         blobs_dir: dir.join("blobs"),
         transaction_file: dir.join("transaction.json"),
-        transaction_lock_file: dir.join("transaction.lock"),
+        transaction_lock: dir.join("transaction.lock"),
     }
 }
 
@@ -210,6 +198,7 @@ fn atomic_write_preserved(
     }
     if absent {
         let result = metadata::publish_no_replace(&temp, file).and_then(|()| {
+            crate::source_index::invalidate(file);
             sync_parent(file).map_err(|error| {
                 V2Error::eio(
                     format!("flush parent directory for {}: {error}", file.display()),
@@ -227,12 +216,13 @@ fn atomic_write_preserved(
     for attempt in 0..4u32 {
         match std::fs::rename(&temp, file) {
             Ok(()) => {
+                crate::source_index::invalidate(file);
                 return sync_parent(file).map_err(|error| {
                     V2Error::eio(
                         format!("flush parent directory for {}: {error}", file.display()),
                         "inspect the replaced file before retrying",
                     )
-                })
+                });
             }
             Err(e) => {
                 if !retryable_replace(&e) || attempt == 3 {
@@ -325,16 +315,22 @@ fn set_file_state(path: &Path, bytes: &Option<Vec<u8>>) -> Result<(), V2Error> {
     match bytes {
         Some(bytes) => atomic_write(path, bytes),
         None => match std::fs::remove_file(path) {
-            Ok(()) => sync_parent(path).map_err(|error| {
-                V2Error::eio(
-                    format!(
-                        "flush parent directory after removing {}: {error}",
-                        path.display()
-                    ),
-                    "inspect the target before retrying",
-                )
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => {
+                crate::source_index::invalidate(path);
+                sync_parent(path).map_err(|error| {
+                    V2Error::eio(
+                        format!(
+                            "flush parent directory after removing {}: {error}",
+                            path.display()
+                        ),
+                        "inspect the target before retrying",
+                    )
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::source_index::invalidate(path);
+                Ok(())
+            }
             Err(error) => Err(V2Error::eio(
                 format!("remove {}: {error}", path.display()),
                 "inspect the file before retrying",
@@ -379,6 +375,8 @@ impl FileTransaction<'_> {
                 "check both paths and volumes before retrying",
             )
         })?;
+        crate::source_index::invalidate(&src.path);
+        crate::source_index::invalidate(&dst.path);
         if dst.before.is_none() && dst.after.is_some() {
             self.owned_created
                 .push((dst.path.clone(), metadata::file_identity(&dst.path)?));
@@ -407,8 +405,44 @@ impl FileTransaction<'_> {
     }
 }
 
+/// Only writers and recovery take this lock. Close releases it even on crash.
+/// Never wait indefinitely in the single-threaded RPC loop.
+pub(crate) fn lock_writer(store: &StorePaths) -> Result<File, V2Error> {
+    let unavailable = |error: std::io::Error| {
+        V2Error::eio(
+            format!("open workspace transaction {}: {error}", store.transaction_lock.display()),
+            "check that the Forge data directory is writable",
+        )
+    };
+    std::fs::create_dir_all(&store.dir).map_err(unavailable)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&store.transaction_lock)
+        .map_err(unavailable)?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(error)) => return Err(unavailable(error)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if started.elapsed() >= Duration::from_secs(10) {
+                    return Err(V2Error::eio(
+                        "workspace transaction is still busy",
+                        "retry after the current write finishes",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn write_transaction_journal(
     store: &StorePaths,
+    writer: &File,
     transaction: &str,
     nodes: Vec<TransactionJournalNode>,
 ) -> Result<(), V2Error> {
@@ -430,7 +464,12 @@ fn write_transaction_journal(
             "inspect the workspace store",
         )
     })?;
-    atomic_write(&store.transaction_file, &encoded)
+    atomic_write(&store.transaction_file, &encoded)?;
+    // One byte per publication attempt gives lock-free readers a monotonic
+    // generation even if all writes are rolled back and the ledger is unchanged.
+    // Advance it with the journal visible, before touching the first target.
+    writer.set_len(writer.metadata()?.len() + 1)?;
+    Ok(())
 }
 
 fn transaction_nodes(
@@ -473,9 +512,9 @@ fn clear_transaction_journal(store: &StorePaths) -> Result<(), V2Error> {
     }
 }
 
-/// Write-ahead transaction for file bytes and one ledger batch. The store lock
-/// serializes Forge writers across sidecar processes. A transaction is committed
-/// when its ID appears in the synced ledger, otherwise startup restores `before`.
+/// Write-ahead transaction for file bytes and one ledger batch. A transaction
+/// is committed when its ID appears in the synced ledger, otherwise the next
+/// Forge operation restores `before`.
 pub fn with_file_transaction<T>(
     store: &StorePaths,
     changes: &[FileChange],
@@ -486,14 +525,49 @@ pub fn with_file_transaction<T>(
     dsh: Option<&DshLedgerOrigin>,
     operation: impl FnOnce(&mut FileTransaction<'_>) -> Result<(T, Vec<LedgerNode>), V2Error>,
 ) -> Result<(LedgerBatch, T), V2Error> {
-    let _store_lock = lock_store(store)?;
-    recover_store_locked(store)?;
+    let writer = lock_writer(store)?;
+    recover_store_pending(store)?;
+    commit_locked(store, &writer, changes, kind, reason, actor, reverted, dsh, operation)
+}
+
+/// Rollback must reselect the batch and verify the preview while holding the
+/// same writer lock as publication. It cannot recover unrelated paths here.
+pub(crate) fn rollback_writer(store: &StorePaths) -> Result<File, V2Error> {
+    let writer = lock_writer(store)?;
+    if store.transaction_file.try_exists()? {
+        return Err(V2Error::eio("a Forge transaction is pending", "run guarded recovery before rollback"));
+    }
+    Ok(writer)
+}
+
+pub(crate) fn commit_locked<T>(
+    store: &StorePaths,
+    writer: &File,
+    changes: &[FileChange],
+    kind: &str,
+    reason: &str,
+    actor: &str,
+    reverted: Option<u64>,
+    dsh: Option<&DshLedgerOrigin>,
+    operation: impl FnOnce(&mut FileTransaction<'_>) -> Result<(T, Vec<LedgerNode>), V2Error>,
+) -> Result<(LedgerBatch, T), V2Error> {
+    if let Err(error) = read_ledger(store) {
+        return Err(V2Error::eio(
+            format!("ledger unavailable before publication: {}", error.message),
+            error.recover,
+        ));
+    }
     reject_duplicate_paths(changes.iter().map(|change| change.path.as_path()))?;
     for change in changes {
         check_file_state(&change.path, &change.before)?;
     }
     let transaction_id = format!("{}-{}", std::process::id(), ticket_counter());
-    write_transaction_journal(store, &transaction_id, transaction_nodes(store, changes)?)?;
+    write_transaction_journal(
+        store,
+        writer,
+        &transaction_id,
+        transaction_nodes(store, changes)?,
+    )?;
     let mut transaction = FileTransaction {
         changes,
         owned_created: Vec::new(),
@@ -503,7 +577,7 @@ pub fn with_file_transaction<T>(
             let batch = match append_transaction_batch(store, kind, reason, actor, reverted, dsh, nodes, &transaction_id) {
                 Ok(batch) => batch,
                 Err(error) => {
-                    match recover_store_locked_with_owned(store, &transaction.owned_created) {
+                    match recover_store_with_owned(store, &transaction.owned_created) {
                         Ok(restored) => {
                             let effect = if restored.is_empty() {
                                 "no target changes committed".to_string()
@@ -522,10 +596,12 @@ pub fn with_file_transaction<T>(
             // Once the ledger contains the transaction ID, a retained journal
             // means committed recovery. Cleanup can safely happen on next access.
             let _ = clear_transaction_journal(store);
+            let written: Vec<PathBuf> = changes.iter().map(|c| c.path.clone()).collect();
+            crate::workspace_index::mark_dirty(&store.root, &written);
             Ok((batch, value))
         }
         Err(error) => {
-            match recover_store_locked_with_owned(store, &transaction.owned_created) {
+            match recover_store_with_owned(store, &transaction.owned_created) {
                 Ok(restored) => {
                     let effect = if restored.is_empty() { "no target changes committed".to_string() }
                         else { format!("restored {} target(s)", restored.len()) };
@@ -606,8 +682,8 @@ pub fn copy_file_recorded<T>(
     expected: &str,
     commit: impl FnOnce(&str, u64, &str) -> Result<T, V2Error>,
 ) -> Result<T, V2Error> {
-    let _store_lock = lock_store(store)?;
-    recover_store_locked(store)?;
+    let writer = lock_writer(store)?;
+    recover_store_pending(store)?;
     let preserved = PreservedAttributes::capture(source)?;
     let mut input = std::fs::File::open(source)?;
     let before = input.metadata()?;
@@ -659,6 +735,7 @@ pub fn copy_file_recorded<T>(
     let transaction_id = format!("{}-{}", std::process::id(), ticket_counter());
     write_transaction_journal(
         store,
+        &writer,
         &transaction_id,
         vec![TransactionJournalNode {
             file: destination.to_path_buf(),
@@ -670,6 +747,8 @@ pub fn copy_file_recorded<T>(
         let _ = clear_transaction_journal(store);
         return Err(error);
     }
+    crate::source_index::invalidate(destination);
+    crate::workspace_index::mark_dirty(&store.root, &[destination.to_path_buf()]);
     let published = metadata::file_identity(destination)?;
     match commit(&revision, bytes, &transaction_id) {
         Ok(value) => {
@@ -680,10 +759,12 @@ pub fn copy_file_recorded<T>(
             let still_ours = metadata::file_identity(destination)
                 .is_ok_and(|current| published == current)
                 && file_digest(destination).is_ok_and(|(current, _, _)| current == revision);
-            if still_ours
-                && metadata::remove_owned(destination).is_ok()
-                && sync_parent(destination).is_ok()
-            {
+            let removed = still_ours && metadata::remove_owned(destination).is_ok();
+            if removed {
+                crate::source_index::invalidate(destination);
+    crate::workspace_index::mark_dirty(&store.root, &[destination.to_path_buf()]);
+            }
+            if removed && sync_parent(destination).is_ok() {
                 let _ = clear_transaction_journal(store);
                 return Err(V2Error::new(
                     error.code,
@@ -694,7 +775,7 @@ pub fn copy_file_recorded<T>(
                     error.recover,
                 ));
             }
-            match recover_store_locked(store) {
+            match recover_store_pending(store) {
                 Ok(restored) => {
                     let effect = if restored.is_empty() {
                         "no destination change committed"
@@ -750,7 +831,7 @@ pub fn put_file_blob(store: &StorePaths, source: &Path, expected: &str) -> Resul
 }
 
 // ---------------------------------------------------------------------------
-// Blobs (gzip content-addressed, legacy format)
+// Content-addressed gzip snapshots
 // ---------------------------------------------------------------------------
 
 pub fn put_blob(store: &StorePaths, raw: &[u8]) -> Result<String, V2Error> {
@@ -774,16 +855,24 @@ pub fn put_blob(store: &StorePaths, raw: &[u8]) -> Result<String, V2Error> {
 }
 
 pub fn get_blob(store: &StorePaths, id: &str) -> Option<Vec<u8>> {
+    get_blob_limited(store,id,u64::MAX).ok()
+}
+
+pub fn get_blob_limited(store: &StorePaths, id: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalidBlobId"); }
     let target = store.blobs_dir.join(format!("{id}.gz"));
     let mut bytes = Vec::new();
-    GzDecoder::new(std::fs::File::open(&target).ok()?)
+    GzDecoder::new(std::fs::File::open(&target).map_err(|_|"missingBlob")?)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
-        .ok()?;
-    (sha256_hex(&bytes) == id).then_some(bytes)
+        .map_err(|_|"corruptBlob")?;
+    if bytes.len() as u64 > limit { return Err("oversizedBlob"); }
+    if sha256_hex(&bytes) != id { return Err("corruptBlob"); }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------------------
-// Ledger records (legacy field names, camelCase on the wire)
+// Ledger records (camelCase on the wire)
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -812,42 +901,6 @@ struct TransactionJournalNode {
     file: PathBuf,
     before: Option<String>,
     after: Option<String>,
-}
-
-/// Cross-process lock for the workspace ledger and its file-commit journal.
-pub struct StoreLock(File);
-
-pub fn lock_store(store: &StorePaths) -> Result<StoreLock, V2Error> {
-    std::fs::create_dir_all(&store.dir).map_err(|error| {
-        V2Error::eio(
-            format!("create store directory: {error}"),
-            "check DSH_FORGE_DATA_DIR points at a writable directory",
-        )
-    })?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(&store.transaction_lock_file)
-        .map_err(|error| {
-            V2Error::eio(
-                format!("open transaction lock: {error}"),
-                "inspect the workspace ledger directory",
-            )
-        })?;
-    file.lock_exclusive().map_err(|error| {
-        V2Error::eio(
-            format!("lock workspace transaction: {error}"),
-            "retry after the other Forge operation finishes",
-        )
-    })?;
-    Ok(StoreLock(file))
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 fn valid_blob_id(id: &str) -> bool {
@@ -908,17 +961,22 @@ fn read_transaction_journal(store: &StorePaths) -> Result<Option<TransactionJour
 
 /// Return pending target paths without performing recovery or file writes.
 pub fn recovery_targets(store: &StorePaths) -> Result<Vec<PathBuf>, V2Error> {
-    let _lock = lock_store(store)?;
+    if !store.transaction_file.try_exists()? {
+        return Ok(Vec::new());
+    }
+    // A live writer removes its journal before releasing the handle. Recheck
+    // under the lock so the host only authorizes genuinely pending targets.
+    let _writer = lock_writer(store)?;
     Ok(read_transaction_journal(store)?
         .map(|journal| journal.nodes.into_iter().map(|node| node.file).collect())
         .unwrap_or_default())
 }
 
-fn recover_store_locked(store: &StorePaths) -> Result<Vec<PathBuf>, V2Error> {
-    recover_store_locked_with_owned(store, &[])
+fn recover_store_pending(store: &StorePaths) -> Result<Vec<PathBuf>, V2Error> {
+    recover_store_with_owned(store, &[])
 }
 
-fn recover_store_locked_with_owned(
+fn recover_store_with_owned(
     store: &StorePaths,
     owned_created: &[(PathBuf, metadata::FileIdentity)],
 ) -> Result<Vec<PathBuf>, V2Error> {
@@ -1005,13 +1063,18 @@ fn recover_store_locked_with_owned(
             } else {
                 std::fs::remove_file(&node.file)
             } {
-                Ok(()) => sync_parent(&node.file).map_err(|error| {
-                    V2Error::eio(
-                        format!("flush recovered deletion: {error}"),
-                        "inspect the target and retry recovery",
-                    )
-                })?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Ok(()) => {
+                    crate::source_index::invalidate(&node.file);
+                    sync_parent(&node.file).map_err(|error| {
+                        V2Error::eio(
+                            format!("flush recovered deletion: {error}"),
+                            "inspect the target and retry recovery",
+                        )
+                    })?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    crate::source_index::invalidate(&node.file);
+                }
                 Err(error) => {
                     return Err(V2Error::eio(
                         format!("remove recovery target {}: {error}", node.file.display()),
@@ -1021,6 +1084,9 @@ fn recover_store_locked_with_owned(
             },
         }
         restored.push(node.file.clone());
+    }
+    if !restored.is_empty() {
+        crate::workspace_index::mark_dirty(&store.root, &restored);
     }
     std::fs::remove_file(&store.transaction_file).map_err(|error| {
         V2Error::eio(
@@ -1037,16 +1103,15 @@ fn recover_store_locked_with_owned(
     Ok(restored)
 }
 
-/// Resolve a prior interrupted commit while holding the cross-process store lock.
+/// Resolve a prior interrupted commit before the next local operation.
 #[cfg(test)]
 pub fn recover_store(store: &StorePaths) -> Result<Vec<PathBuf>, V2Error> {
-    let _lock = lock_store(store)?;
-    recover_store_locked(store)
+    let _writer = lock_writer(store)?;
+    recover_store_pending(store)
 }
 
 pub fn recover_store_report(store: &StorePaths) -> Result<(Vec<PathBuf>, Vec<PathBuf>), V2Error> {
-    let _lock = lock_store(store)?;
-    recover_store_report_locked(store, None)
+    recover_store_report_inner(store, None)
 }
 
 /// Recover only the journal whose targets were returned to the host for DSH
@@ -1056,14 +1121,14 @@ pub fn recover_store_report_checked(
     store: &StorePaths,
     expected: &[PathBuf],
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), V2Error> {
-    let _lock = lock_store(store)?;
-    recover_store_report_locked(store, Some(expected))
+    recover_store_report_inner(store, Some(expected))
 }
 
-fn recover_store_report_locked(
+fn recover_store_report_inner(
     store: &StorePaths,
     expected: Option<&[PathBuf]>,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), V2Error> {
+    let _writer = lock_writer(store)?;
     let targets = read_transaction_journal(store)?
         .map(|journal| {
             journal
@@ -1089,7 +1154,7 @@ fn recover_store_report_locked(
             ));
         }
     }
-    let restored = recover_store_locked(store)?;
+    let restored = recover_store_pending(store)?;
     Ok((targets, restored))
 }
 
@@ -1113,20 +1178,35 @@ fn recovery_path_key(path: &Path) -> String {
     }
 }
 
-/// Hold the workspace transaction lock through a consistent read. An
-/// interrupted transaction is reported with the user-facing recovery action.
+fn publication_generation(store: &StorePaths) -> Result<u64, V2Error> {
+    match std::fs::metadata(&store.transaction_lock) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Check the generation outside both journal checks to detect a complete
+/// publish/cleanup cycle during the read. Normal reads never acquire a lock.
 pub fn with_consistent_read<T>(
     store: &StorePaths,
     operation: impl FnOnce() -> Result<T, V2Error>,
 ) -> Result<T, V2Error> {
-    let _lock = lock_store(store)?;
-    if let Some(journal) = read_transaction_journal(store)? {
+    let generation = publication_generation(store)?;
+    if store.transaction_file.try_exists()? {
         return Err(V2Error::eio(
-            format!("interrupted Forge transaction is pending across {} target(s)", journal.nodes.len()),
-            "run forge_file with action=\"recover\" after authorizing the reported targets, then retry this read",
+            "a Forge transaction is pending",
+            "retry after the write finishes or run forge_file with action=\"recover\" for an interrupted write",
         ));
     }
-    operation()
+    let result = operation()?;
+    if store.transaction_file.try_exists()? || publication_generation(store)? != generation {
+        return Err(V2Error::erev(
+            "workspace changed during the read",
+            "retry the read against the new file versions",
+        ));
+    }
+    Ok(result)
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1187,7 +1267,10 @@ pub fn parse_dsh_origin(value: Option<&Value>) -> Result<Option<DshLedgerOrigin>
     if origin.session_id.trim().is_empty()
         || origin.agent_id.trim().is_empty()
         || origin.agent_name.trim().is_empty()
-        || origin.root_session_id.as_ref().is_some_and(|id| id.trim().is_empty())
+        || origin
+            .root_session_id
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty())
     {
         return Err(V2Error::eparam(
             "DSH ledger attribution has an empty identity",
@@ -1221,25 +1304,27 @@ pub fn parse_dsh_origin(value: Option<&Value>) -> Result<Option<DshLedgerOrigin>
     Ok(Some(origin))
 }
 
-/// Last-known disk hash per file, replayed from the ledger (state.json is a
-/// cache the legacy writer refreshed every 128 batches; the ledger is truth).
-#[allow(dead_code)] // blob/batch document the state.json cache shape
-pub struct FileStateEntry {
-    pub hash: String,
-    pub blob: String,
-    pub batch: u64,
+pub fn read_ledger(store: &StorePaths) -> Result<Vec<LedgerBatch>, V2Error> {
+    let mut out = Vec::new();
+    visit_batches(store,|batch|out.push(batch))?;
+    Ok(out)
 }
 
-pub fn read_ledger(store: &StorePaths) -> Result<Vec<LedgerBatch>, V2Error> {
-    let Ok(raw) = std::fs::read_to_string(&store.ledger_file) else {
-        return Ok(Vec::new());
+/// Read sequentially so bounded consumers can discard unrelated sessions
+/// without retaining the ledger or its raw JSON in memory.
+pub fn visit_batches(store: &StorePaths, mut visit:impl FnMut(LedgerBatch))->Result<(),V2Error>{
+    use std::io::{BufRead,BufReader};
+    let file = match File::open(&store.ledger_file) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(V2Error::eio(format!("cannot read ledger: {error}"), "restore readable ledger access before retrying")),
     };
-    let mut out = Vec::new();
-    for (index, line) in raw.lines().enumerate() {
+    for (index,line) in BufReader::new(file).lines().enumerate() {
+        let line=line?;
         if line.trim().is_empty() {
             continue;
         }
-        let batch: LedgerBatch = serde_json::from_str(line).map_err(|e| {
+        let batch: LedgerBatch = serde_json::from_str(&line).map_err(|e| {
             V2Error::eio(
                 format!(
                     "corrupt ledger line {}: {e}; history preserved, writing refused",
@@ -1257,32 +1342,22 @@ pub fn read_ledger(store: &StorePaths) -> Result<Vec<LedgerBatch>, V2Error> {
                 "repair or move the ledger file away",
             ));
         }
-        out.push(batch);
+        visit(batch);
     }
-    Ok(out)
+    Ok(())
 }
 
-pub fn read_known_state(store: &StorePaths, rel_file: &str) -> Option<FileStateEntry> {
-    let batches = read_ledger(store).ok()?;
-    let mut files: std::collections::HashMap<String, FileStateEntry> =
-        std::collections::HashMap::new();
-    for batch in &batches {
-        for node in &batch.nodes {
-            if let Some(after) = &node.after {
-                files.insert(
-                    node.file.clone(),
-                    FileStateEntry {
-                        hash: after.clone(),
-                        blob: after.clone(),
-                        batch: batch.id,
-                    },
-                );
-            } else if node.op == "delete" {
-                files.remove(&node.file);
+/// The last recorded hash of this file. An absent snapshot means deletion.
+pub fn read_known_hash(store: &StorePaths, rel_file: &str) -> Result<Option<String>, V2Error> {
+    let mut hash = None;
+    visit_batches(store, |batch| {
+        for node in batch.nodes {
+            if node.file == rel_file {
+                hash = node.after;
             }
         }
-    }
-    files.remove(rel_file)
+    })?;
+    Ok(hash)
 }
 
 /// Append one batch; ids are sequential and the file line is flushed.
@@ -1448,34 +1523,34 @@ pub struct HistoryFilter<'a> {
     pub limit: usize,
 }
 
+pub(crate) fn visible(batch:&LedgerBatch, session:&str) -> bool {
+    batch.dsh.as_ref().is_some_and(|origin|origin.root_session_id.as_deref().unwrap_or(&origin.session_id)==session)
+}
+
 /// Newest-first filtered history over paths + reasons (blobs stay compressed).
-pub fn search_history(
+pub fn matching_history(
     store: &StorePaths,
     filter: &HistoryFilter,
+    eligible: impl Fn(&LedgerBatch) -> bool,
 ) -> Result<Vec<LedgerBatch>, V2Error> {
-    let mut batches = read_ledger(store)?;
-    batches.reverse();
-    let mut out = Vec::new();
-    for batch in batches {
+    let mut out = std::collections::VecDeque::new();
+    visit_batches(store,|batch|{
         if let Some(root_session_id) = filter.root_session_id {
-            let visible = batch.dsh.as_ref().is_some_and(|origin| {
-                origin.root_session_id.as_deref().unwrap_or(&origin.session_id) == root_session_id
-            });
-            if !visible { continue; }
+            if !visible(&batch, root_session_id) { return; }
         }
         if let Some(kind) = filter.kind {
             if batch.kind != kind {
-                continue;
+                return;
             }
         }
         if let Some(actor) = filter.actor {
             if batch.actor != actor {
-                continue;
+                return;
             }
         }
         if let Some(team_id) = filter.team_id {
             if batch.dsh.as_ref().and_then(|dsh| dsh.team_id.as_deref()) != Some(team_id) {
-                continue;
+                return;
             }
         }
         if let Some(task_id) = filter.team_task_id {
@@ -1486,12 +1561,12 @@ pub fn search_history(
                 .map(|task| task.id.as_str())
                 != Some(task_id)
             {
-                continue;
+                return;
             }
         }
         if let Some(name) = filter.agent_name {
             if batch.dsh.as_ref().map(|dsh| dsh.agent_name.as_str()) != Some(name) {
-                continue;
+                return;
             }
         }
         if let Some(name) = filter.parent_agent_name {
@@ -1501,12 +1576,12 @@ pub fn search_history(
                 .and_then(|dsh| dsh.parent_agent_name.as_deref())
                 != Some(name)
             {
-                continue;
+                return;
             }
         }
         if let Some(path) = filter.path {
             if !batch.nodes.iter().any(|n| n.file.contains(path)) {
-                continue;
+                return;
             }
         }
         if let Some(keyword) = filter.keyword {
@@ -1515,15 +1590,15 @@ pub fn search_history(
                 .to_lowercase()
                 .contains(&keyword.to_lowercase())
             {
-                continue;
+                return;
             }
         }
-        out.push(batch);
-        if out.len() >= filter.limit {
-            break;
+        if eligible(&batch) {
+            out.push_back(batch);
+            if out.len() > filter.limit {out.pop_front();}
         }
-    }
-    Ok(out)
+    })?;
+    Ok(out.into_iter().rev().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1650,7 @@ pub fn looks_binary(raw: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 pub const TICKET_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+pub const EDIT_CAPSULE_TTL_MS: u64 = 15 * 60 * 1000;
 
 fn tickets_dir() -> PathBuf {
     data_dir().join("tickets")
@@ -1601,10 +1677,21 @@ pub fn ticket_counter() -> String {
 }
 
 pub fn create_ticket(payload: &Value) -> Result<String, V2Error> {
-    create_ticket_in(&tickets_dir(), payload)
+    create_ticket_with_ttl_in(&tickets_dir(), payload, TICKET_TTL_MS)
 }
 
-pub fn create_ticket_in(dir: &Path, payload: &Value) -> Result<String, V2Error> {
+#[cfg(test)]
+fn create_ticket_in(dir: &Path, payload: &Value) -> Result<String, V2Error> {
+    create_ticket_with_ttl_in(dir, payload, TICKET_TTL_MS)
+}
+
+/// Persist a thin, short-lived edit capsule through the same atomic store as
+/// ambiguity tickets while keeping its lifetime separate from user choices.
+pub fn create_edit_capsule(payload: &Value) -> Result<String, V2Error> {
+    create_ticket_with_ttl_in(&tickets_dir(), payload, EDIT_CAPSULE_TTL_MS)
+}
+
+fn create_ticket_with_ttl_in(dir: &Path, payload: &Value, ttl_ms: u64) -> Result<String, V2Error> {
     std::fs::create_dir_all(dir).map_err(|e| {
         V2Error::eio(
             format!("create tickets dir: {e}"),
@@ -1616,7 +1703,7 @@ pub fn create_ticket_in(dir: &Path, payload: &Value) -> Result<String, V2Error> 
     let ticket = json!({
         "id": id,
         "createdAt": now,
-        "expiresAt": now + TICKET_TTL_MS,
+        "expiresAt": now.saturating_add(ttl_ms),
         "payload": payload,
     });
     atomic_write(
@@ -1653,7 +1740,7 @@ fn read_ticket_in(dir: &Path, id: &str, prune_expired: bool) -> Result<Value, V2
     let raw = std::fs::read_to_string(&file).map_err(|_| {
         V2Error::eambig(
             format!(
-                "ticket {id} not found (expired after 24h or already resolved) — re-send the edit"
+                "ticket or capsule {id} not found, expired, or already resolved — re-send the edit"
             ),
             "re-send the original edit call",
         )
@@ -1673,7 +1760,7 @@ fn read_ticket_in(dir: &Path, id: &str, prune_expired: bool) -> Result<Value, V2
             let _ = std::fs::remove_file(&file);
         }
         return Err(V2Error::eambig(
-            format!("ticket {id} expired — re-send the edit"),
+            format!("ticket or capsule {id} expired — re-send the edit"),
             "re-send the original edit call",
         ));
     }
@@ -1707,6 +1794,35 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let store = store_for_in(&base, &root.to_string_lossy());
         (store, root)
+    }
+
+    #[test]
+    fn ordinary_reads_never_lock_and_reject_a_concurrent_publication() {
+        let (store, root) = temp_store("optimistic-read");
+        assert!(recovery_targets(&store).unwrap().is_empty());
+        with_consistent_read(&store, || Ok(())).unwrap();
+        assert!(!store.dir.exists());
+
+        let writer = lock_writer(&store).unwrap();
+        assert!(recovery_targets(&store).unwrap().is_empty());
+        with_consistent_read(&store, || with_consistent_read(&store, || Ok(()))).unwrap();
+        let error = with_consistent_read(&store, || {
+            write_transaction_journal(
+                &store,
+                &writer,
+                "during-read",
+                vec![TransactionJournalNode {
+                    file: root.join("target.txt"),
+                    before: None,
+                    after: Some(put_blob(&store, b"after")?),
+                }],
+            )?;
+            clear_transaction_journal(&store)
+        }).unwrap_err();
+        assert_eq!(error.code, "EREV");
+        drop(writer);
+        with_consistent_read(&store, || Ok(())).unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1812,6 +1928,7 @@ mod tests {
         let transaction = "interrupted-multi-file";
         write_transaction_journal(
             &store,
+            &lock_writer(&store).unwrap(),
             transaction,
             vec![
                 TransactionJournalNode {
@@ -1849,6 +1966,7 @@ mod tests {
         let transaction = "committed-but-not-cleaned";
         write_transaction_journal(
             &store,
+            &lock_writer(&store).unwrap(),
             transaction,
             vec![TransactionJournalNode {
                 file: file.clone(),
@@ -1892,6 +2010,7 @@ mod tests {
         std::fs::write(&file, b"before").unwrap();
         write_transaction_journal(
             &store,
+            &lock_writer(&store).unwrap(),
             "guarded-recovery",
             vec![TransactionJournalNode {
                 file: file.clone(),
@@ -1998,6 +2117,18 @@ mod tests {
     }
 
     #[test]
+    fn inaccessible_ledger_stops_before_journal_and_operation() {
+        let (store, root) = temp_store("ledger-unavailable");
+        std::fs::create_dir_all(&store.ledger_file).unwrap();
+        assert_eq!(read_ledger(&store).unwrap_err().code, "EIO");
+        let result = with_file_transaction::<()>(&store, &[], "edit", "no mutation", "test", None, None,
+            |_|panic!("must not enter file operation without a readable ledger"));
+        assert!(result.unwrap_err().message.contains("ledger unavailable before publication"));
+        assert!(!store.transaction_file.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn workspace_key_matches_the_legacy_shape() {
         let key = workspace_key(r"D:\AI\dsh-plugins\dsh-forge-ng");
         assert_eq!(key.len(), 16);
@@ -2065,7 +2196,7 @@ mod tests {
         .unwrap();
         assert_eq!(b2.id, 2);
         // State replay: after batch 1 the file is known; batch 2 deletes it.
-        let known = read_known_state(&store, "src/a.rs");
+        let known = read_known_hash(&store, "src/a.rs").unwrap();
         assert!(known.is_none(), "batch 2 deleted the file");
         let store2 = store.clone();
         let ledger = read_ledger(&store2).unwrap();
@@ -2100,7 +2231,7 @@ mod tests {
             )
             .unwrap();
         }
-        let out = search_history(
+        let out = matching_history(
             &store,
             &HistoryFilter {
                 path: None,
@@ -2114,11 +2245,12 @@ mod tests {
                 kind: None,
                 limit: 10,
             },
+            |_| true,
         )
         .unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].reason, "chore: alpha", "newest first");
-        let out = search_history(
+        let out = matching_history(
             &store,
             &HistoryFilter {
                 path: Some("b.rs"),
@@ -2132,6 +2264,7 @@ mod tests {
                 kind: None,
                 limit: 10,
             },
+            |_| true,
         )
         .unwrap();
         assert_eq!(out.len(), 1);
@@ -2174,7 +2307,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(batch.dsh, Some(origin.clone()));
-        let found = search_history(
+        let found = matching_history(
             &store,
             &HistoryFilter {
                 path: None,
@@ -2188,11 +2321,12 @@ mod tests {
                 kind: None,
                 limit: 10,
             },
+            |_| true,
         )
         .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].dsh, Some(origin));
-        assert!(search_history(
+        assert!(matching_history(
             &store,
             &HistoryFilter {
                 path: None,
@@ -2205,7 +2339,8 @@ mod tests {
                 root_session_id: Some("other-root"),
                 kind: None,
                 limit: 10,
-            }
+            },
+            |_| true,
         )
         .unwrap()
         .is_empty());

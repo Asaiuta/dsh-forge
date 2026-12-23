@@ -3,9 +3,12 @@
 //! lives in edit_v2.rs; persistence in ledger.rs.
 
 use crate::budget::V2Error;
+#[cfg(test)]
+use crate::collect::Collector;
+use crate::collect::FileSyntax;
 use crate::edit_v2::{
     apply_edit_steps, apply_literal_edits, apply_literal_replace_all, diff_hunks, enclosing_symbol,
-    infer_op, render_hunks, DiffHunk, EditOptions, EditOutcome, EditStep, StepCandidate,
+    infer_op, EditOptions, EditOutcome, EditStep, StepCandidate,
     StepReport,
 };
 use crate::guard::sha256_hex;
@@ -16,10 +19,12 @@ use crate::symbol::Symbol;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MAX_STEPS: usize = 50;
-const MAX_FILES: usize = 10;
+const MAX_STEPS: usize = 100;
+const MAX_FILES: usize = 64;
 /// Single-file edit cap (legacy literal path's readBoundedFile budget).
 const EDIT_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+/// Total planned payload cap across all files in one atomic batch.
+const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 fn filename_of(path: &str) -> String {
     Path::new(path)
@@ -52,22 +57,6 @@ fn rel_forward(workspace: &str, abs: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Diff rendering
-// ---------------------------------------------------------------------------
-
-fn hunk_lines_value(hunks: &[DiffHunk]) -> Vec<Value> {
-    hunks
-        .iter()
-        .map(|hunk| {
-            json!({
-                "header": hunk.header,
-                "lines": hunk.lines,
-            })
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
 // One file: read, plan, check
 // ---------------------------------------------------------------------------
 
@@ -89,19 +78,105 @@ struct PlannedFile {
     enc: TextEncoding,
     created: bool,
     original_partial: bool,
+    original_syntax_errors: Option<crate::collect::SyntaxErrorSet>,
     /// Literal mode keeps the raw bytes verbatim (BOM/CRLF untouched);
     /// recorded for the ticket payload and future receipt hints.
     #[allow(dead_code)]
     literal: bool,
 }
 
+struct SyntaxDelta {
+    partial: bool,
+    added: Option<Vec<crate::collect::SyntaxErrorSite>>,
+}
+
+fn syntax_delta(planned: &PlannedFile, path: &str, language: &'static str) -> Option<SyntaxDelta> {
+    let syntax = FileSyntax::parse(Path::new(path), &planned.planned_text, language)?;
+    let partial = syntax.incomplete || syntax.tree.root_node().has_error();
+    let after = syntax.errors(&planned.planned_text);
+    let before = planned.original_syntax_errors.as_ref()?;
+    Some(SyntaxDelta {
+        partial,
+        added: crate::collect::diff_syntax_errors(before, &after),
+    })
+}
+
+fn syntax_site_summary(path: &str, source: &str, site: &crate::collect::SyntaxErrorSite) -> String {
+    let line = source.lines().nth(site.row as usize).unwrap_or("");
+    let mut chars = line.chars();
+    let mut preview = chars.by_ref().take(160).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    format!(
+        "{path}:{}:{} {}{}: {}",
+        site.row + 1,
+        site.column + 1,
+        site.kind,
+        if site.signature.missing {
+            " (missing)"
+        } else {
+            ""
+        },
+        preview.trim()
+    )
+}
+
+fn syntax_refusal(path: &str, source: &str, delta: &SyntaxDelta) -> Option<String> {
+    if !delta.partial {
+        return None;
+    }
+    match &delta.added {
+        Some(added) if added.is_empty() => None,
+        Some(added) => {
+            let shown = added
+                .iter()
+                .take(5)
+                .map(|site| syntax_site_summary(path, source, site))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let rest = added.len().saturating_sub(5);
+            let details = if rest > 0 {
+                format!("{shown}; {rest} additional site(s) omitted")
+            } else {
+                shown
+            };
+            Some(format!(
+                "edit introduces {} syntax error(s): {details} — nothing written",
+                added.len()
+            ))
+        }
+        None => Some(
+            "syntax error comparison exceeded its bounded scan or has no baseline — nothing written"
+                .to_string(),
+        ),
+    }
+}
+
+fn syntax_warning(planned: &PlannedFile, delta: &SyntaxDelta) -> Option<String> {
+    if !delta.partial {
+        return None;
+    }
+    Some(match &delta.added {
+        Some(added) if added.is_empty() && planned.original_partial => {
+            "pre-existing tree-sitter syntax errors remain; no new error signatures were found"
+                .to_string()
+        }
+        Some(added) if !added.is_empty() => {
+            "edit introduced tree-sitter syntax errors; content was written because revertOnSyntaxError is false".to_string()
+        }
+        None => {
+            "syntax error comparison exceeded its bounded scan; content was written because revertOnSyntaxError is false".to_string()
+        }
+        _ => "post-edit tree-sitter parse reports syntax errors; verify the file".to_string(),
+    })
+}
+
 enum PlanOutcome {
     Planned(PlannedFile),
     Ticket {
-        step_index: usize,
-        candidates: Vec<StepCandidate>,
-        reason: String,
-        reports: Vec<StepReport>,
+        revision: String,
+        groups: Vec<Value>,
     },
     Failed {
         reason: String,
@@ -133,7 +208,7 @@ fn plan_file(
     } else {
         Vec::new()
     };
-    let decoded = String::from_utf8(old_raw.clone()).map_err(|_| {
+    let decoded = std::str::from_utf8(&old_raw).map_err(|_| {
         V2Error::eparam(
             format!("{path} is not valid UTF-8 — text editing refused"),
             "convert the file to UTF-8 or use a binary-capable tool",
@@ -163,6 +238,106 @@ fn plan_file(
         ));
     }
 
+    if plan.steps.iter().any(|s| s.node_range.is_some())
+        && (literal
+            || plan
+                .revision
+                .as_deref()
+                .is_none_or(|rev| sha256_hex(&old_raw) != rev))
+    {
+        return Err(V2Error::erev(
+            "syntax node edit needs the original source revision",
+            "rerun the query",
+        ));
+    }
+    // One original parse supplies scope, candidate annotations and the syntax baseline.
+    let language = detect_lang(path).filter(|language| lang::supported(language));
+    let syntax =
+        language.and_then(|language| FileSyntax::parse(Path::new(path), &body_text, language));
+    let (symbols, original_partial, original_syntax_errors) = match (&syntax, language) {
+        (Some(syntax), Some(lang)) => {
+            let (symbols, partial) = syntax.symbols(&body_text, lang);
+            (symbols, partial, Some(syntax.errors(&body_text)))
+        }
+        _ => (Vec::new(), language.is_some(), None),
+    };
+    let mut steps = std::borrow::Cow::Borrowed(plan.steps.as_slice());
+    if steps
+        .iter()
+        .any(|step| step.symbol.is_some() || step.anchor.is_some())
+    {
+        let errors = original_syntax_errors.as_ref().ok_or_else(|| {
+            V2Error::eparam(
+                "symbol targeting requires a supported source file",
+                "use plain text or line coordinates",
+            )
+        })?;
+        for step in steps.to_mut() {
+            let Some(name) = step.symbol.as_ref().or(step.anchor.as_ref()) else {
+                continue;
+            };
+            let symbol = resolve_symbol_near(&symbols, name, step.near_line)?;
+            check_symbol_window(symbol, errors)?;
+            if let Some(operation) = step.operation.as_deref() {
+                let (start, end, replacement) = compile_symbol_step(
+                    &body_text,
+                    &syntax.as_ref().unwrap().tree,
+                    symbol,
+                    Path::new(path),
+                    operation,
+                    step.text.as_deref(),
+                    step.body_only,
+                    true,
+                )?;
+                step.node_range = Some((start, end));
+                step.symbol = Some(symbol.qualified_name.clone());
+                step.text = Some(replacement);
+                continue;
+            }
+            if crate::sfc::is_sfc_path(Path::new(path)) {
+                let span = symbol.byte_span(&body_text, true);
+                if !crate::sfc::contains_span(&body_text, span.0, span.1)
+                    || !symbol.occupies_lines(&body_text, true)
+                {
+                    return Err(V2Error::eparam(
+                        "inline component symbol cannot anchor a whole-line step",
+                        "use forge_edit with a symbol operation or an exact syntax node",
+                    ));
+                }
+            }
+            let start = symbol.comment_start_line.unwrap_or(symbol.start_line);
+            if step.anchor.is_some() {
+                if step.symbol.is_some()
+                    || step.after.is_some()
+                    || step.append
+                    || step.expect.is_some()
+                    || step.start.is_some()
+                    || step.end.is_some()
+                    || step.find.is_some()
+                    || step.inline
+                    || step.replace_with.is_some()
+                    || step.op.is_some()
+                    || step.text.as_deref().is_none_or(str::is_empty)
+                {
+                    return Err(V2Error::eparam(
+                        "symbol insertion requires only one fixed anchor and nonempty text",
+                        "remove conflicting step fields",
+                    ));
+                }
+                step.after = Some(if step.before_anchor {
+                    i64::from(start) - 1
+                } else {
+                    i64::from(symbol.end_line)
+                });
+                step.near_line = None;
+            } else {
+                step.target_scope = Some((start as usize, symbol.end_line as usize));
+                step.symbol = Some(symbol.qualified_name.clone());
+            }
+        }
+    }
+
+    drop(syntax);
     // Plan against the original snapshot.
     let outcome = if literal {
         let result = if plan.replace_all {
@@ -192,12 +367,15 @@ fn plan_file(
         };
         match result {
             Ok((text, reports)) => EditOutcome::Applied { text, reports },
-            Err(reason) => EditOutcome::Failed { reason, reports: Vec::new() },
+            Err(reason) => EditOutcome::Failed {
+                reason,
+                reports: Vec::new(),
+            },
         }
     } else {
         apply_edit_steps(
             &body_text,
-            &plan.steps,
+            &steps,
             &EditOptions {
                 expect_window,
                 pinned_targets: pinned,
@@ -209,8 +387,70 @@ fn plan_file(
         EditOutcome::Failed { reason, reports } => {
             return Ok(PlanOutcome::Failed { reason, reports });
         }
-        EditOutcome::Ambiguous { step_index, candidates, reason, reports } => {
-            return Ok(PlanOutcome::Ticket { step_index, candidates, reason, reports });
+        EditOutcome::Ambiguous {
+            step_index,
+            candidates,
+            reports,
+            ..
+        } => {
+            if !pinned.is_empty() {
+                return Err(V2Error::eambig(
+                    "ticket did not resolve every step",
+                    "redo the original edit",
+                ));
+            }
+            let mut groups = Vec::new();
+            let lines: Vec<_> = body_text.split('\n').collect();
+            let mut record = |index: usize,
+                              candidates: Vec<StepCandidate>,
+                              reports: Vec<StepReport>| {
+                let tier = reports.last().and_then(|r| r.tier).unwrap_or("exact");
+                let mut entries = candidates_value(&candidates);
+                for (row, c) in entries.iter_mut().zip(candidates) {
+                    row["tier"] = json!(tier);
+                    if let Some(sym) = enclosing_symbol(&symbols, c.start) {
+                        row["scope"] = json!(sym.qualified_name);
+                    }
+                    if let Some(line) = lines.get(c.start.saturating_sub(1) as usize) {
+                        row["preview"] = json!(line.trim().chars().take(100).collect::<String>());
+                    }
+                }
+                groups.push(json!({"stepIndex":index,"tier":tier,"candidates":entries}));
+            };
+            record(step_index, candidates, reports);
+            // Gather the other decisions against the same decoded snapshot. Only
+            // ambiguous plans take this path. Final overlap checks run on replay.
+            for (i, step) in steps.iter().enumerate() {
+                if i == step_index || infer_op(step) != Some("target") {
+                    continue;
+                }
+                match apply_edit_steps(
+                    &body_text,
+                    std::slice::from_ref(step),
+                    &EditOptions {
+                        expect_window,
+                        pinned_targets: &[],
+                    },
+                ) {
+                    EditOutcome::Ambiguous {
+                        candidates,
+                        reports,
+                        ..
+                    } => record(i, candidates, reports),
+                    EditOutcome::Failed { reason, reports } => {
+                        return Ok(PlanOutcome::Failed {
+                            reason: format!("step {i}: {reason}"),
+                            reports,
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            groups.sort_by_key(|g| g["stepIndex"].as_u64());
+            return Ok(PlanOutcome::Ticket {
+                revision: sha256_hex(&old_raw),
+                groups,
+            });
         }
     };
 
@@ -219,22 +459,14 @@ fn plan_file(
     } else {
         ledger::encode_text(&planned_text, &enc).into_bytes()
     };
-    // Parse the original once: the syntax baseline for revertOnSyntaxError and
-    // the enclosing-symbol annotation for every applied range.
-    let original_partial = match detect_lang(path) {
-        Some(l) if lang::supported(l) => {
-            let (symbols, partial) = crate::collect::Collector::extract(&body_text, l);
-            for report in reports.iter_mut() {
-                if let Some(range) = &report.original_range {
-                    if let Some(sym) = enclosing_symbol(&symbols, range.start) {
-                        report.symbol = Some(sym.qualified_name.clone());
-                    }
-                }
+    for report in &mut reports {
+        if let Some(range) = &report.original_range {
+            if report.symbol.is_none() {
+                report.symbol =
+                    enclosing_symbol(&symbols, range.start).map(|sym| sym.qualified_name.clone());
             }
-            partial
         }
-        _ => false,
-    };
+    }
     Ok(PlanOutcome::Planned(PlannedFile {
         old_raw,
         new_raw,
@@ -244,12 +476,13 @@ fn plan_file(
         enc,
         created: !exists,
         original_partial,
+        original_syntax_errors,
         literal,
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Symbol spans (sourceSymbol edits)
+// Symbol spans
 // ---------------------------------------------------------------------------
 
 /// Byte span of one symbol in the normalized source, leading comment included
@@ -284,7 +517,213 @@ fn symbol_span(text: &str, symbol: &Symbol, include_leading_comment: bool) -> (u
     (start.min(text.len()), end.max(start).min(text.len()))
 }
 
-/// sourceSymbol edit: replace / delete / insert_before / insert_after.
+fn check_symbol_window(
+    symbol: &Symbol,
+    errors: &crate::collect::SyntaxErrorSet,
+) -> Result<(), V2Error> {
+    let first = symbol.comment_start_line.unwrap_or(symbol.start_line);
+    if errors.truncated
+        || errors
+            .sites
+            .iter()
+            .any(|site| site.row < symbol.end_line && site.end_row + 1 >= first)
+    {
+        return Err(V2Error::eparam(
+            "symbol overlaps a syntax error or syntax scan is incomplete",
+            "repair the affected lines before using a symbol selector",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_symbol_near<'a>(
+    symbols: &'a [Symbol],
+    name: &str,
+    near_line: Option<u32>,
+) -> Result<&'a Symbol, V2Error> {
+    let Some(near_line) = near_line else {
+        return resolve_symbol_exact(symbols, name);
+    };
+    let wanted = name.trim().replace("::", ".");
+    let mut qualified = Vec::new();
+    let mut all = Vec::new();
+    let mut stack: Vec<&Symbol> = symbols.iter().collect();
+    while let Some(symbol) = stack.pop() {
+        stack.extend(symbol.children.iter());
+        let qname = symbol.qualified_name.replace("::", ".");
+        if qname == wanted || symbol.name == wanted {
+            all.push(symbol);
+            if qname == wanted {
+                qualified.push(symbol);
+            }
+        }
+    }
+    let candidates = if qualified.is_empty() { all } else { qualified };
+    if candidates.is_empty() {
+        return resolve_symbol_exact(symbols, name);
+    }
+    let distance = |symbol: &&Symbol| {
+        if near_line < symbol.start_line {
+            symbol.start_line - near_line
+        } else if near_line > symbol.end_line {
+            near_line - symbol.end_line
+        } else {
+            0
+        }
+    };
+    let nearest = candidates.iter().map(distance).min().unwrap_or(u32::MAX);
+    let mut closest = candidates
+        .iter()
+        .filter(|symbol| distance(symbol) == nearest);
+    let selected = closest.next().copied().unwrap();
+    if closest.next().is_some() {
+        return Err(V2Error::eparam(
+            format!("nearLine {near_line} is equally close to multiple matches for {name}"),
+            "use a more specific qualified name or a nearer definition line",
+        ));
+    }
+    Ok(selected)
+}
+
+fn function_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "generator_function_declaration"
+            | "function"
+            | "generator_function"
+            | "function_expression"
+            | "arrow_function"
+            | "method_definition"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "function_definition"
+            | "function_item"
+    )
+}
+
+/// Locate the body node contained in one already-resolved callable symbol.
+/// The target is pinned by the symbol collector's byte span, so nested
+/// functions inside the body cannot steal the selection.
+fn symbol_body_span(
+    text: &str,
+    tree: &tree_sitter::Tree,
+    symbol: &Symbol,
+) -> Result<(usize, usize), V2Error> {
+    let (start, end) = symbol.byte_span(text, false);
+    let mut stack = vec![tree.root_node()];
+    let mut visited = 0usize;
+    let mut selected: Option<(usize, usize, usize, usize)> = None;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 200_000 {
+            return Err(V2Error::epage(
+                "syntax-node budget reached while locating a function body",
+                "narrow the edit to a smaller source file",
+            ));
+        }
+        if function_kind(node.kind()) && node.start_byte() >= start && node.end_byte() <= end {
+            if let Some(body) = node.child_by_field_name("body") {
+                let candidate = (
+                    node.start_byte(),
+                    node.end_byte(),
+                    body.start_byte(),
+                    body.end_byte(),
+                );
+                if selected.is_none_or(|current| {
+                    candidate.0 < current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+                }) {
+                    selected = Some(candidate);
+                }
+            }
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(index) {
+                stack.push(child);
+            }
+        }
+    }
+    let Some((_, _, body_start, body_end)) = selected else {
+        return Err(V2Error::eparam(
+            "selected symbol has no statically located function body",
+            "use scope=full or edit the body with text steps",
+        ));
+    };
+    Ok((body_start, body_end))
+}
+
+/// Resolve against the same original parse as the other selectors. Replacements
+/// own the selected span, inserts own an empty interval at its boundary.
+#[allow(clippy::too_many_arguments)]
+fn compile_symbol_step(
+    text: &str,
+    tree: &tree_sitter::Tree,
+    symbol: &Symbol,
+    path: &Path,
+    operation: &str,
+    content: Option<&str>,
+    body_only: bool,
+    include_comment: bool,
+) -> Result<(usize, usize, String), V2Error> {
+    if body_only && operation != "replace" {
+        return Err(V2Error::eparam(
+            "scope=body supports replace only",
+            "use operation=replace or scope=full",
+        ));
+    }
+    let (start, end) = if body_only {
+        symbol_body_span(text, tree, symbol)?
+    } else {
+        let span = symbol.byte_span(text, include_comment);
+        let component = crate::sfc::is_sfc_path(path);
+        if symbol.shared_declaration == Some(true)
+            || (component && !crate::sfc::contains_span(text, span.0, span.1))
+        {
+            return Err(V2Error::eparam(
+                "symbol is not an isolated declaration",
+                "select an exact syntax node or edit text",
+            ));
+        }
+        if component || !symbol.occupies_lines(text, include_comment) {
+            span
+        } else {
+            symbol_span(text, symbol, include_comment)
+        }
+    };
+    if start >= end || text.get(start..end).is_none() {
+        return Err(V2Error::eparam(
+            "symbol boundaries are invalid",
+            "inspect the original definition",
+        ));
+    }
+    if operation == "delete" && content.is_none() {
+        return Ok((start, end, String::new()));
+    }
+    let content = normalize(content.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        V2Error::eparam(
+            "symbol operation requires nonempty text",
+            "use delete without text to remove a symbol",
+        )
+    })?);
+    match operation {
+        "replace" => Ok((start, end, content)),
+        "insert_before" => {
+            let separator = if content.ends_with('\n') { "" } else { "\n" };
+            Ok((start, start, format!("{content}{separator}")))
+        }
+        "insert_after" => {
+            let separator = if content.starts_with('\n') { "" } else { "\n" };
+            Ok((end, end, format!("{separator}{content}")))
+        }
+        _ => Err(V2Error::eparam(
+            "invalid symbol operation or text on delete",
+            "use replace, delete, insert_before or insert_after",
+        )),
+    }
+}
+
+#[cfg(test)]
 fn plan_symbol_edit(
     text: &str,
     language: &'static str,
@@ -292,65 +731,67 @@ fn plan_symbol_edit(
     edit: &str,
     content: Option<&str>,
     include_leading_comment: bool,
-) -> Result<(String, StepReport), V2Error> {
-    let (symbols, partial) = crate::collect::Collector::extract(text, language);
-    if partial {
+) -> Result<(String, StepReport, crate::collect::SyntaxErrorSet), V2Error> {
+    plan_symbol_edit_scoped(
+        text,
+        language,
+        source_symbol,
+        edit,
+        content,
+        include_leading_comment,
+        "full",
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+fn plan_symbol_edit_scoped(
+    text: &str,
+    language: &'static str,
+    source_symbol: &str,
+    edit: &str,
+    content: Option<&str>,
+    include_leading_comment: bool,
+    scope: &str,
+    near_line: Option<u32>,
+    path: Option<&str>,
+) -> Result<(String, StepReport, crate::collect::SyntaxErrorSet), V2Error> {
+    if !["full", "body"].contains(&scope) {
         return Err(V2Error::eparam(
-            "symbol edit requires a syntax-valid original parse",
-            "fix the file first or edit with text steps",
+            "symbol edit scope must be full or body",
+            "use scope=full or scope=body",
         ));
     }
-    let symbol = resolve_symbol_exact(&symbols, source_symbol)?;
-    let (start, end) = symbol_span(text, symbol, include_leading_comment);
-    let (result, report_op) = match edit {
-        "replace" => {
-            let content = content.ok_or_else(|| {
-                V2Error::eparam(
-                    "symbol replace requires content",
-                    "pass content with the new body",
-                )
-            })?;
-            (
-                format!("{}{}{}", &text[..start], normalize(content), &text[end..]),
-                "replace",
-            )
-        }
-        "delete" => (format!("{}{}", &text[..start], &text[end..]), "delete"),
-        "insert_before" => {
-            let content = content.ok_or_else(|| {
-                V2Error::eparam(
-                    "symbol insert_before requires content",
-                    "pass content with the new text",
-                )
-            })?;
-            let content = normalize(content);
-            let separator = if content.ends_with('\n') { "" } else { "\n" };
-            (
-                format!("{}{}{}{}", &text[..start], content, separator, &text[start..]),
-                "insert",
-            )
-        }
-        "insert_after" => {
-            let content = content.ok_or_else(|| {
-                V2Error::eparam(
-                    "symbol insert_after requires content",
-                    "pass content with the new text",
-                )
-            })?;
-            let content = normalize(content);
-            let separator = if content.starts_with('\n') { "" } else { "\n" };
-            (
-                format!("{}{}{}{}", &text[..end], separator, content, &text[end..]),
-                "insert",
-            )
-        }
-        other => {
-            return Err(V2Error::eparam(
-                format!("symbol edit must be replace, delete, insert_before or insert_after — got {other}"),
-                "pick one of the four edits",
-            ));
-        }
-    };
+    if scope == "body" && edit != "replace" {
+        return Err(V2Error::eparam(
+            "scope=body supports replace only",
+            "use operation=replace or scope=full",
+        ));
+    }
+    let path = Path::new(path.unwrap_or(""));
+    let syntax = FileSyntax::parse(path, text, language).ok_or_else(|| {
+        V2Error::eparam(
+            "syntax parser is unavailable for symbol editing",
+            "use text steps or literal match instead",
+        )
+    })?;
+    let (symbols, _) = syntax.symbols(text, language);
+    let syntax_errors = syntax.errors(text);
+    let symbol = resolve_symbol_near(&symbols, source_symbol, near_line)?;
+    check_symbol_window(symbol, &syntax_errors)?;
+    let (start, end, replacement) = compile_symbol_step(
+        text,
+        &syntax.tree,
+        symbol,
+        path,
+        edit,
+        content,
+        scope == "body",
+        include_leading_comment,
+    )?;
+    let result = format!("{}{}{}", &text[..start], replacement, &text[end..]);
+    let report_op = edit;
     let line = |at: usize| text[..at].split('\n').count() as u32;
     let report = StepReport {
         index: 0,
@@ -365,7 +806,7 @@ fn plan_symbol_edit(
         }),
         ..Default::default()
     };
-    Ok((result, report))
+    Ok((result, report, syntax_errors))
 }
 
 // ---------------------------------------------------------------------------
@@ -419,8 +860,8 @@ fn commit_files(
             for file in &files {
                 let rel = rel_forward(&store.root, &file.path);
                 let current = sha256_hex(&file.old_raw);
-                let known = ledger::read_known_state(store, &rel);
-                if known.is_some_and(|state| state.hash != current) && !file.created {
+                let known = ledger::read_known_hash(store, &rel)?;
+                if known.is_some_and(|hash| hash != current) && !file.created {
                     external = Some(ledger::record_external_state(
                         store,
                         &rel,
@@ -540,12 +981,12 @@ fn parse_edit_request(
     if req.get("revision").is_some() && revision.is_none() {
         return Err(V2Error::eparam(
             "revision must be a sha256 hex string (or null)",
-            "copy the revision from the forge_read receipt, or omit it",
+            "copy the revision from the forge_query read receipt, or omit it",
         ));
     }
     let steps_from = |value: &Value| -> Result<Vec<EditStep>, V2Error> {
         let arr = value.as_array().ok_or_else(|| {
-            V2Error::eparam("steps must be an array", "steps:[{...}], 1-50 entries")
+            V2Error::eparam("steps must be an array", "steps:[{...}], 1-100 entries")
         })?;
         if arr.is_empty() || arr.len() > MAX_STEPS {
             return Err(V2Error::eparam(
@@ -555,6 +996,86 @@ fn parse_edit_request(
         }
         let mut out = Vec::new();
         for step in arr {
+            if step.get("operation").is_some() || step.get("scope").is_some() {
+                if literal
+                    || !matches!(
+                        step["operation"].as_str(),
+                        Some("replace" | "delete" | "insert_before" | "insert_after")
+                    )
+                    || step
+                        .get("scope")
+                        .is_some_and(|scope| !matches!(scope.as_str(), Some("full" | "body")))
+                    || step.get("symbol").is_none()
+                    || step.get("text").is_some_and(|text| !text.is_string())
+                    || step.as_object().is_none_or(|s| {
+                        s.keys().any(|k| {
+                            !matches!(
+                                k.as_str(),
+                                "operation" | "symbol" | "scope" | "nearLine" | "text"
+                            )
+                        })
+                    })
+                {
+                    return Err(V2Error::eparam(
+                        "invalid symbol operation or mixed selectors",
+                        "use symbol, operation and optional scope, nearLine, text",
+                    ));
+                }
+            }
+            if step.get("nodeStart").is_some() || step.get("nodeEnd").is_some() {
+                if step.as_object().is_none_or(|o| o.len() != 3)
+                    || !step["nodeStart"].is_u64()
+                    || !step["nodeEnd"].is_u64()
+                    || !step["text"].is_string()
+                    || literal
+                {
+                    return Err(V2Error::eparam(
+                        "invalid syntax-node step",
+                        "use forge_query stageEdit",
+                    ));
+                }
+            }
+            if step.get("beforeSymbol").is_some() && step.get("afterSymbol").is_some() {
+                return Err(V2Error::eparam(
+                    "conflicting symbol anchors",
+                    "choose one symbol boundary",
+                ));
+            }
+            if let Some(value) = step.get("drift") {
+                if !value.as_u64().is_some_and(|d| d <= 200)
+                    || step
+                        .get("expect")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(V2Error::eparam(
+                        "drift requires expect and an integer from 0 to 200",
+                        "omit drift for the default window",
+                    ));
+                }
+            }
+            for value in ["symbol", "beforeSymbol", "afterSymbol"]
+                .iter()
+                .filter_map(|key| step.get(key))
+            {
+                if value.as_str().is_none_or(|name| name.trim().is_empty()) {
+                    return Err(V2Error::eparam(
+                        "step symbol must be a nonempty exact qualified name",
+                        "copy the name from forge_query symbols",
+                    ));
+                }
+            }
+            if let Some(value) = step.get("nearLine").filter(|value| !value.is_null()) {
+                if !value
+                    .as_u64()
+                    .is_some_and(|line| line > 0 && line <= u32::MAX as u64)
+                {
+                    return Err(V2Error::eparam(
+                        "step nearLine must be a positive 32-bit line number",
+                        "pass the 1-based line of the intended definition or match",
+                    ));
+                }
+            }
             let parsed = EditStep::from_value(step).ok_or_else(|| {
                 V2Error::eparam(
                     "every step must be an object",
@@ -637,13 +1158,13 @@ fn parse_edit_request(
             let steps = steps_from(obj.get("steps").unwrap_or(&Value::Null))?;
             let file_revision = match obj.get("revision") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(value)) if !value.trim().is_empty() => {
+                Some(Value::String(value)) if value == "absent" || !value.trim().is_empty() => {
                     Some(value.trim().to_string())
                 }
                 _ => {
                     return Err(V2Error::eparam(
                         "files entry revision must be a sha256 string",
-                        "copy that file's revision from forge_read",
+                        "copy that file's revision from forge_query read",
                     ))
                 }
             };
@@ -660,26 +1181,7 @@ fn parse_edit_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if req.get("sourceSymbol").is_some() {
-            if req.get("steps").is_some() || req.get("find").is_some() {
-                return Err(V2Error::eparam(
-                    "sourceSymbol is exclusive with steps and find/replaceWith",
-                    "drop one of them",
-                ));
-            }
-            if req.get("edit").is_none() {
-                return Err(V2Error::eparam(
-                    "symbol edit requires edit=replace|delete|insert_before|insert_after",
-                    "pick one of the four",
-                ));
-            }
-            plans.push(FilePlan {
-                path: path.to_string(),
-                steps: Vec::new(),
-                replace_all: false,
-                revision: None,
-            });
-        } else if let Some(find) = req.get("find").and_then(Value::as_str).map(str::to_string) {
+        if let Some(find) = req.get("find").and_then(Value::as_str).map(str::to_string) {
             if req.get("steps").is_some() {
                 return Err(V2Error::eparam(
                     "provide either steps or the find/replaceWith single-step shorthand, not both",
@@ -727,7 +1229,7 @@ fn parse_edit_request(
     } else {
         return Err(V2Error::eparam(
             "path is required",
-            "edit takes path (+steps), files:[{path, steps}], or path+sourceSymbol",
+            "use files:[{path, steps}] for text, line or symbol operations",
         ));
     }
     Ok((
@@ -763,6 +1265,37 @@ pub fn replacement_targets(req: &Value, workspace_root: &str) -> Result<(Value, 
 /// Protocol v2 `edit` entry point. Preview uses exactly the same planning and
 /// syntax checks, but never enters ticket persistence or file publication.
 pub fn edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    // The SDK can deliver a valid diagnostic as a successful invocation. State
+    // the business outcome once, after ticket/capsule handling has finished.
+    let (mut value, body) = run_edit(req, workspace_root)?;
+    let written = value["status"] == "ok" && value["batch"].as_u64().is_some_and(|n| n > 0);
+    value["written"] = json!(written);
+    if !written {
+        value["applied"] = json!(0);
+        if let Some(reports) = value.get_mut("reports").and_then(Value::as_array_mut) {
+            for report in reports {
+                if matches!(report["status"].as_str(), Some("applied" | "drifted")) {
+                    report["status"] = json!("not_applied");
+                }
+            }
+        }
+    }
+    let status = value["status"].as_str().unwrap_or("unknown");
+    let header = format!("[status={status} written={written}]");
+    let rendered = match status {
+        "staged" => format!(
+            "{header} Staged {} step(s) across {} file(s). Capsule {} expires in 15 minutes. Commit once with forge_edit using capsuleId and reason.{body}",
+            value["wouldApply"], value["staged"]["files"], value["capsuleId"],
+        ),
+        "preview" => format!(
+            "{header} Would apply {} step(s). No capsule issued.{body}", value["wouldApply"],
+        ),
+        _ => format!("{header} {body}"),
+    };
+    Ok((value, rendered))
+}
+
+fn run_edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
     let dry_run = match req.get("dryRun") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -773,12 +1306,47 @@ pub fn edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Erro
             ))
         }
     };
+    if let Some(capsule_id) = req
+        .get("capsuleId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if dry_run {
+            return Err(V2Error::eparam(
+                "capsuleId cannot be combined with dryRun",
+                "commit a reviewed capsule with reason, or preview the original edit again",
+            ));
+        }
+        return commit_edit_capsule(req, capsule_id, workspace_root);
+    }
+    if !dry_run
+        && req.get("reason").is_some_and(|value| !value.is_null())
+        && !req
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !reason.trim().is_empty())
+        && req.get("ticket").is_none()
+    {
+        return Err(V2Error::eparam(
+            "reason must be a nonempty string when supplied",
+            "omit reason to preview and stage a capsule, or pass a nonempty reason to commit directly",
+        ));
+    }
+    let reason = req
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if !dry_run && !reason && req.get("ticket").is_none() {
+        return stage_edit_capsule(req, workspace_root);
+    }
     let replacement = if req.get("pattern").is_some() {
         Some(crate::replace_v2::resolve(req, workspace_root)?)
     } else {
         None
     };
-    let (mut value, mut rendered) = edit_inner(req, workspace_root, dry_run, replacement.as_ref())?;
+    let (mut value, mut rendered) =
+        edit_inner(req, workspace_root, dry_run, replacement.as_ref(), &[])?;
     if dry_run {
         value["dryRun"] = json!(true);
     }
@@ -807,11 +1375,370 @@ pub fn edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Erro
     Ok((value, rendered))
 }
 
+fn resolved_edit_path(root: &Path, raw: &str) -> Result<std::path::PathBuf, V2Error> {
+    let given = Path::new(raw);
+    let candidate = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        root.join(given)
+    };
+    if let Ok(file) = candidate.canonicalize() {
+        return Ok(file);
+    }
+    let parent = candidate.parent().ok_or_else(|| {
+        V2Error::eparam(
+            "edit path has no parent directory",
+            "use a workspace file path",
+        )
+    })?;
+    let name = candidate.file_name().ok_or_else(|| {
+        V2Error::eparam("edit path has no file name", "use a workspace file path")
+    })?;
+    let parent = parent.canonicalize().map_err(|error| {
+        V2Error::eio(
+            format!("cannot resolve edit parent directory: {error}"),
+            "check the path and retry",
+        )
+    })?;
+    Ok(parent.join(name))
+}
+
+/// Pin the reviewed source revisions into the persisted request. The capsule
+/// stores only the original edit request and these hashes, so commit replans
+/// through the same transactional edit kernel and refuses source drift.
+fn pin_capsule_revisions(
+    request: &mut Value,
+    preview: &Value,
+    workspace_root: &str,
+) -> Result<(), V2Error> {
+    let root = Path::new(workspace_root).canonicalize().map_err(|error| {
+        V2Error::eio(
+            format!("cannot resolve edit capsule workspace: {error}"),
+            "pass an existing workspace root",
+        )
+    })?;
+    let files = preview
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            V2Error::eparam(
+                "edit preview did not include file revisions",
+                "redo the preview",
+            )
+        })?;
+    let mut revisions = std::collections::HashMap::new();
+    for item in files {
+        let raw = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let revision = item.get("revision").and_then(Value::as_str).unwrap_or("");
+        if raw.is_empty() || revision.is_empty() {
+            return Err(V2Error::eparam(
+                "edit preview is missing a path revision",
+                "narrow the edit and preview it again",
+            ));
+        }
+        let path = resolved_edit_path(&root, raw)?;
+        revisions.insert(path.to_string_lossy().into_owned(), revision.to_string());
+    }
+    let object = request.as_object_mut().ok_or_else(|| {
+        V2Error::eparam(
+            "edit capsule request must be an object",
+            "redo the edit request",
+        )
+    })?;
+    if let Some(entries) = object.get_mut("files").and_then(Value::as_array_mut) {
+        for entry in entries {
+            let raw = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            let path = resolved_edit_path(&root, raw)?;
+            let revision = revisions
+                .get(&path.to_string_lossy().into_owned())
+                .ok_or_else(|| {
+                    V2Error::erev(
+                        format!("edit preview did not pin {raw}"),
+                        "redo the edit preview against the current files",
+                    )
+                })?;
+            entry["revision"] = json!(revision);
+        }
+    } else if let Some(raw) = object.get("path").and_then(Value::as_str) {
+        let path = resolved_edit_path(&root, raw)?;
+        let revision = revisions
+            .get(&path.to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                V2Error::erev(
+                    format!("edit preview did not pin {raw}"),
+                    "redo the edit preview against the current files",
+                )
+            })?;
+        object.insert("revision".into(), json!(revision));
+    } else {
+        return Err(V2Error::eparam(
+            "edit capsule request is missing file targets",
+            "redo the edit with path or files",
+        ));
+    }
+    Ok(())
+}
+
+fn stage_edit_capsule(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    let mut preview_req = req.clone();
+    let preview_object = preview_req
+        .as_object_mut()
+        .ok_or_else(|| V2Error::eparam("edit request must be an object", "pass an edit request"))?;
+    preview_object.insert("reason".into(), json!("preview"));
+    preview_object.insert("dryRun".into(), json!(true));
+    preview_object.remove("capsuleId");
+    let (mut preview, rendered) = run_edit(&preview_req, workspace_root)?;
+    if preview.get("status").and_then(Value::as_str) != Some("preview")
+        || preview
+            .get("wouldApply")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0
+        || preview.pointer("/diff/complete").and_then(Value::as_bool) != Some(true)
+    {
+        return Ok((preview, rendered));
+    }
+    let mut saved_request = req.clone();
+    let saved = saved_request
+        .as_object_mut()
+        .ok_or_else(|| V2Error::eparam("edit request must be an object", "pass an edit request"))?;
+    saved.remove("reason");
+    saved.remove("dryRun");
+    saved.remove("capsuleId");
+    saved.remove("teamTaskId");
+    if saved.get("pattern").is_some() {
+        let expected_plan = preview
+            .get("planRevision")
+            .and_then(Value::as_str)
+            .filter(|revision| !revision.is_empty())
+            .ok_or_else(|| {
+                V2Error::eparam(
+                    "replacement preview did not include its plan revision",
+                    "redo the preview with a narrower scope",
+                )
+            })?;
+        saved.insert("expectedPlan".into(), json!(expected_plan));
+    } else {
+        pin_capsule_revisions(&mut saved_request, &preview, workspace_root)?;
+    }
+    let root = Path::new(workspace_root).canonicalize().map_err(|error| {
+        V2Error::eio(
+            format!("cannot resolve edit capsule workspace: {error}"),
+            "pass an existing workspace root",
+        )
+    })?;
+    let capsule_id = ledger::create_edit_capsule(&json!({
+        "kind":"edit_capsule",
+        "workspace":root.to_string_lossy(),
+        "actor":req.get("actor").and_then(Value::as_str).unwrap_or("unknown"),
+        "dsh":req.get("dsh").cloned().unwrap_or(Value::Null),
+        "request":saved_request,
+    }))?;
+    let file_count = preview["files"].as_array().map_or(0, Vec::len);
+    let step_count = preview["wouldApply"].as_u64().unwrap_or(0);
+    preview["status"] = json!("staged");
+    preview["dryRun"] = json!(false);
+    preview["capsuleId"] = json!(capsule_id);
+    preview["staged"] = json!({"count":step_count,"files":file_count});
+    if let Some(notes) = preview.get_mut("notes").and_then(Value::as_array_mut) {
+        notes.push(json!("A one-time 15-minute capsule was issued. No project files written. Commit with forge_edit using capsuleId and reason. Source drift invalidates the capsule."));
+    }
+    Ok((preview, rendered))
+}
+
+fn commit_edit_capsule(
+    req: &Value,
+    capsule_id: &str,
+    workspace_root: &str,
+) -> Result<(Value, String), V2Error> {
+    const ALLOWED: &[&str] = &[
+        "capsuleId",
+        "reason",
+        "receipt",
+        "actor",
+        "dsh",
+        "root",
+        "id",
+        "method",
+        "v",
+        "teamTaskId",
+    ];
+    if let Some(key) = req
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.keys())
+        .find(|key| !ALLOWED.contains(&key.as_str()))
+    {
+        return Err(V2Error::eparam(
+            format!(
+                "an edit capsule commit takes capsuleId, reason and optional receipt; drop {key:?}"
+            ),
+            "re-send with capsuleId and a nonempty reason",
+        ));
+    }
+    let reason = req
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .ok_or_else(|| {
+            V2Error::eparam(
+                "reason is required to commit an edit capsule",
+                "pass capsuleId and a nonempty reason",
+            )
+        })?;
+    let capsule = ledger::load_ticket(capsule_id)?;
+    let payload = capsule.get("payload").ok_or_else(|| {
+        V2Error::eambig("edit capsule payload is missing", "redo the edit preview")
+    })?;
+    if payload.get("kind").and_then(Value::as_str) != Some("edit_capsule") {
+        return Err(V2Error::eparam(
+            "the supplied id is not an edit capsule",
+            "pass capsuleId returned by a staged edit preview",
+        ));
+    }
+    let requested_root = Path::new(workspace_root).canonicalize().map_err(|error| {
+        V2Error::eio(
+            format!("cannot resolve workspace root: {error}"),
+            "retry from the active workspace",
+        )
+    })?;
+    if payload.get("workspace").and_then(Value::as_str)
+        != Some(requested_root.to_string_lossy().as_ref())
+    {
+        return Err(V2Error::eambig(
+            "edit capsule belongs to a different workspace",
+            "return to the original workspace or redo the preview",
+        ));
+    }
+    let actor = req
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if payload.get("actor").and_then(Value::as_str) != Some(actor)
+        || payload.get("dsh").unwrap_or(&Value::Null) != req.get("dsh").unwrap_or(&Value::Null)
+    {
+        return Err(V2Error::eambig(
+            "edit capsule belongs to a different DSH Agent or Team task",
+            "commit it from the originating Agent or redo the preview",
+        ));
+    }
+    let mut saved = payload.get("request").cloned().ok_or_else(|| {
+        V2Error::eambig("edit capsule request is missing", "redo the edit preview")
+    })?;
+    let saved_object = saved.as_object_mut().ok_or_else(|| {
+        V2Error::eambig("edit capsule request is invalid", "redo the edit preview")
+    })?;
+    saved_object.insert("reason".into(), json!(reason));
+    saved_object.insert("actor".into(), json!(actor));
+    saved_object.insert("dsh".into(), req.get("dsh").cloned().unwrap_or(Value::Null));
+    if let Some(receipt) = req.get("receipt") {
+        saved_object.insert("receipt".into(), receipt.clone());
+    }
+    // Consume before entering the writer so even an error cannot replay a
+    // previously authorized capsule against a later workspace state.
+    ledger::delete_ticket(capsule_id);
+    run_edit(&saved, workspace_root)
+}
+
+/// Resolve capsule targets for the host's write-intent and lock boundary.
+/// Identity and workspace checks happen here and again immediately before the
+/// Rust transaction consumes the capsule.
+pub fn edit_capsule_targets(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    const ALLOWED: &[&str] = &["capsuleId", "actor", "dsh", "root", "id", "method", "v"];
+    if let Some(key) = req
+        .as_object()
+        .into_iter()
+        .flat_map(|object| object.keys())
+        .find(|key| !ALLOWED.contains(&key.as_str()))
+    {
+        return Err(V2Error::eparam(
+            format!("edit capsule target lookup does not accept {key:?}"),
+            "pass only capsuleId and active Agent identity",
+        ));
+    }
+    let capsule_id = req
+        .get("capsuleId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            V2Error::eparam("capsuleId is required", "pass the staged edit capsule id")
+        })?;
+    let capsule = ledger::load_ticket(capsule_id)?;
+    let payload = capsule.get("payload").ok_or_else(|| {
+        V2Error::eambig("edit capsule payload is missing", "redo the edit preview")
+    })?;
+    let root = Path::new(workspace_root).canonicalize().map_err(|error| {
+        V2Error::eio(
+            format!("cannot resolve workspace root: {error}"),
+            "retry from the active workspace",
+        )
+    })?;
+    if payload.get("kind").and_then(Value::as_str) != Some("edit_capsule")
+        || payload.get("workspace").and_then(Value::as_str) != Some(root.to_string_lossy().as_ref())
+    {
+        return Err(V2Error::eambig(
+            "edit capsule belongs to a different workspace or has the wrong type",
+            "return to the originating workspace or redo the preview",
+        ));
+    }
+    let actor = req
+        .get("actor")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if payload.get("actor").and_then(Value::as_str) != Some(actor)
+        || payload.get("dsh").unwrap_or(&Value::Null) != req.get("dsh").unwrap_or(&Value::Null)
+    {
+        return Err(V2Error::eambig(
+            "edit capsule belongs to a different DSH Agent or Team task",
+            "resolve it from the originating Agent or redo the preview",
+        ));
+    }
+    let saved = payload.get("request").ok_or_else(|| {
+        V2Error::eambig("edit capsule request is missing", "redo the edit preview")
+    })?;
+    let mut paths = Vec::new();
+    if saved.get("pattern").is_some() {
+        let plan = crate::replace_v2::resolve(saved, workspace_root)?;
+        paths.extend(plan.files.into_iter().map(|file| file.path));
+    } else if let Some(entries) = saved.get("files").and_then(Value::as_array) {
+        for entry in entries {
+            if let Some(path) = entry.get("path").and_then(Value::as_str) {
+                paths.push(
+                    resolved_edit_path(&root, path)?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    } else if let Some(path) = saved.get("path").and_then(Value::as_str) {
+        paths.push(
+            resolved_edit_path(&root, path)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if paths.is_empty() {
+        return Err(V2Error::eambig(
+            "edit capsule has no file targets",
+            "redo the edit preview",
+        ));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((
+        json!({"files":paths}),
+        format!("{} staged file target(s)", paths.len()),
+    ))
+}
+
 fn edit_inner(
     req: &Value,
     workspace_root: &str,
     dry_run: bool,
     replacement: Option<&crate::replace_v2::ReplacementPlan>,
+    selections: &[Vec<(usize, StepCandidate)>],
 ) -> Result<(Value, String), V2Error> {
     let actor = req
         .get("actor")
@@ -887,127 +1814,34 @@ fn edit_inner(
     ledger::reject_duplicate_paths(plans.iter().map(|plan| Path::new(&plan.path)))?;
     let store = ledger::store_for(workspace_root);
 
-    // Symbol edit: sourceSymbol + edit + content on one file.
-    if let Some(source_symbol) = req
-        .get("sourceSymbol")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let path = &plans[0].path;
-        cas_check(path, revision.as_deref())?;
-        let edit_kind = req.get("edit").and_then(Value::as_str).unwrap_or("replace");
-        if !["replace", "delete", "insert_before", "insert_after"].contains(&edit_kind) {
-            return Err(V2Error::eparam(
-                "symbol edit requires edit=replace|delete|insert_before|insert_after",
-                "pick one of the four",
-            ));
-        }
-        let content = req.get("content").and_then(Value::as_str);
-        if edit_kind == "delete" {
-            if content.is_some() {
-                return Err(V2Error::eparam(
-                    "symbol delete takes no content",
-                    "drop content",
-                ));
-            }
-        } else if content.is_none() {
-            return Err(V2Error::eparam(
-                "symbol edit requires content",
-                "pass content with the new text",
-            ));
-        }
-        let include_comment = req
-            .get("includeLeadingComment")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let raw = std::fs::read(path.as_str())
-            .map_err(|e| V2Error::eio(format!("read {path}: {e}"), "retry"))?;
-        if revision
-            .as_deref()
-            .is_some_and(|expected| sha256_hex(&raw) != expected.to_lowercase())
-        {
-            return Err(V2Error::erev(
-                format!("revision changed while reading {path}"),
-                "re-read the file and redo the edit",
-            ));
-        }
-        let decoded = String::from_utf8(raw.clone()).map_err(|_| {
-            V2Error::eparam(
-                format!("{path} is not valid UTF-8"),
-                "convert the file to UTF-8",
-            )
-        })?;
-        if looks_binary(&decoded) {
-            return Err(V2Error::eparam(
-                format!("{} looks binary — text editing refused", filename_of(path)),
-                "use a binary-capable tool",
-            ));
-        }
-        let enc = ledger::detect_encoding(&decoded);
-        let body = normalize(&decoded);
-        let language = detect_lang(path).ok_or_else(|| {
-            V2Error::eparam(
-                format!(
-                    "unsupported language for symbol editing: {}",
-                    filename_of(path)
-                ),
-                "use text steps or literal match instead",
-            )
-        })?;
-        if !lang::supported(language) {
-            return Err(V2Error::eparam(
-                format!("unsupported language for symbol editing: {language}"),
-                "use text steps or literal match instead",
-            ));
-        }
-        let (planned_text, mut report) = plan_symbol_edit(
-            &body,
-            language,
-            source_symbol,
-            edit_kind,
-            content,
-            include_comment,
-        )?;
-        report.index = 0;
-        if let Some(range) = &report.original_range {
-            let (symbols, _) = crate::collect::Collector::extract(&body, language);
-            if let Some(sym) = enclosing_symbol(&symbols, range.start) {
-                report.symbol = Some(sym.qualified_name.clone());
-            }
-        }
-        let planned = PlannedFile {
-            old_raw: raw,
-            new_raw: ledger::encode_text(&planned_text, &enc).into_bytes(),
-            planned_text,
-            old_text: body,
-            reports: vec![report],
-            enc,
-            created: false,
-            original_partial: false,
-            literal: false,
-        };
-        return finish(
-            plans.remove(0),
-            planned,
-            &store,
-            &reason,
-            &actor,
-            dsh.as_ref(),
-            revert_on_syntax,
-            receipt_diff,
-            true,
-            dry_run,
-        );
-    }
-
     // Single file or multi-file batch. Everything plans before anything writes;
     // the optional CAS revision is checked against disk before each plan.
     let mut planned_files: Vec<(FilePlan, PlannedFile)> = Vec::new();
-    for plan in &plans {
-        cas_check(&plan.path, plan.revision.as_deref().or(revision.as_deref()))?;
-        let pinned: Vec<(usize, StepCandidate)> = Vec::new();
-        match plan_file(plan, &pinned, expect_window, literal)? {
+    let mut decisions = Vec::<Value>::new();
+    let mut revisions = Vec::new();
+    let mut batch_bytes = 0usize;
+    for (file_index, plan) in plans.iter().enumerate() {
+        let expected = plan.revision.as_deref().or(revision.as_deref());
+        cas_check(&plan.path, expected)?;
+        let pinned = selections
+            .get(file_index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let outcome = plan_file(plan, pinned, expect_window, literal)?;
+        let actual = match &outcome {
+            PlanOutcome::Planned(file) if file.created => "absent".to_string(),
+            PlanOutcome::Planned(file) => sha256_hex(&file.old_raw),
+            PlanOutcome::Ticket { revision, .. } => revision.clone(),
+            PlanOutcome::Failed { .. } => String::new(),
+        };
+        if !actual.is_empty() && expected.is_some_and(|rev| !rev.eq_ignore_ascii_case(&actual)) {
+            return Err(V2Error::erev(
+                format!("revision changed while reading {}", plan.path),
+                "refresh the source",
+            ));
+        }
+        revisions.push(actual);
+        match outcome {
             PlanOutcome::Failed { reason, reports } => {
                 if plans.len() == 1 {
                     let rendered = failure_render(&reason, &reports);
@@ -1019,52 +1853,25 @@ fn edit_inner(
                     "fix the failing step; a batch lands whole or writes nothing",
                 ));
             }
-            PlanOutcome::Ticket {
-                step_index,
-                candidates,
-                reason,
-                reports,
-            } => {
-                if dry_run {
-                    return Ok(ambiguity_preview(
-                        &plan.path,
-                        &candidates,
-                        &reason,
-                        &reports,
-                    ));
+            PlanOutcome::Ticket { groups, .. } => {
+                for mut group in groups {
+                    group["fileIndex"] = json!(file_index);
+                    group["path"] = json!(rel_forward(workspace_root, &plan.path));
+                    decisions.push(group);
                 }
-                let file_sha = std::fs::read(&plan.path)
-                    .ok()
-                    .map(|b| sha256_hex(&b))
-                    .unwrap_or_default();
-                let ticket = ledger::create_ticket(&json!({
-                    "file": plan.path,
-                    "steps": plan.steps.iter().map(step_value).collect::<Vec<_>>(),
-                    "stepIndex": step_index,
-                    "candidates": candidates.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
-                    "reason": reason,
-                    "mode": "atomic",
-                    "revertOnSyntaxError": revert_on_syntax,
-                    "literal": literal,
-                    "sourceHash": file_sha,
-                    "workdir": workspace_root,
-                    "actor": actor,
-                    "dsh": dsh,
-                    "decisions": [],
-                }))?;
-                let _ = reports;
-                let rendered = ticket_render(&ticket, &candidates, &plan.path);
-                let value = json!({ "status": "ticket", "ticket": ticket, "file": plan.path, "candidates": candidates_value(&candidates) });
-                return Ok((value, rendered));
             }
             PlanOutcome::Planned(planned) => {
-                if let Some(expected) = plan.revision.as_deref().or(revision.as_deref()) {
-                    if planned.created || sha256_hex(&planned.old_raw) != expected.to_lowercase() {
-                        return Err(V2Error::erev(
-                            format!("revision changed while reading {}", plan.path),
-                            "re-read the file and redo the edit",
-                        ));
-                    }
+                batch_bytes = batch_bytes
+                    .saturating_add(planned.old_raw.len())
+                    .saturating_add(planned.new_raw.len());
+                if batch_bytes > MAX_BATCH_BYTES {
+                    return Err(V2Error::epage(
+                        format!(
+                            "batch exceeds the {}-byte total planned payload cap",
+                            MAX_BATCH_BYTES
+                        ),
+                        "split the edit into smaller batches; nothing written",
+                    ));
                 }
                 planned_files.push((
                     FilePlan {
@@ -1079,44 +1886,132 @@ fn edit_inner(
         }
     }
 
+    if !decisions.is_empty() {
+        if !selections.is_empty() {
+            return Err(V2Error::eambig(
+                "a new decision is required",
+                "repeat the original edit",
+            ));
+        }
+        let groups = Value::Array(decisions);
+        if crate::budget::json_bytes(&groups) > 24 * 1024 {
+            return Err(V2Error::epage(
+                "choice list exceeds the response budget",
+                "narrow the targets using symbol or nearLine",
+            ));
+        }
+        let single = groups.as_array().unwrap().len() == 1;
+        let mut result = json!({"status":"ambiguous","applied":0,"dryRun":dry_run});
+        if single {
+            result["file"] = groups[0]["path"].clone();
+            result["candidates"] = groups[0]["candidates"].clone();
+        } else {
+            result["ambiguities"] = groups.clone();
+        }
+        let mut rendered = if dry_run {
+            result["notes"]=json!(["No files or tickets changed. Refine the edit or request a choice ticket with reason."]);
+            "preview: ambiguous target; no ticket was created or consumed".to_owned()
+        } else {
+            let files:Vec<_>=plans.iter().zip(revisions).map(|(p,revision)|json!({"path":p.path,"revision":revision,"steps":p.steps.iter().map(step_value).collect::<Vec<_>>() })).collect();
+            let ticket = ledger::create_ticket(
+                &json!({"workdir":workspace_root,"actor":actor,"dsh":dsh,"files":files,"groups":groups,"reason":reason,"expectReanchor":expect_window!=0,"revertOnSyntaxError":revert_on_syntax}),
+            )?;
+            result["status"] = json!("ticket");
+            result["ticket"] = json!(ticket);
+            let hint = if single {
+                "<index>"
+            } else {
+                "<file.step:index;file.step:all>"
+            };
+            format!("ambiguous target or weak match — nothing written. Use forge_resolve {{ticket: \"{ticket}\", choice: \"{hint}\"}}")
+        };
+        for group in groups.as_array().unwrap() {
+            rendered.push_str(&format!(
+                "\n{}.{} {} ({})",
+                group["fileIndex"], group["stepIndex"], group["path"], group["tier"]
+            ));
+            for c in group["candidates"].as_array().unwrap() {
+                rendered.push_str(&format!(
+                    "\n  [{}] L{}-{} {} {}",
+                    c["index"],
+                    c["start"],
+                    c["end"],
+                    c["scope"].as_str().unwrap_or(""),
+                    c["preview"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        return Ok((result, rendered));
+    }
+
     // Syntax gate + no-change detection per file, then one ledger batch.
     let mut commits: Vec<CommitFile> = Vec::new();
     let mut applied = 0usize;
     let mut skipped = 0usize;
     let mut all_reports: Vec<StepReport> = Vec::new();
     let mut syntax_warnings: Vec<String> = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut diffs: Vec<(String, String, String)> = Vec::new(); // (rel, before, after)
+    let mut impact_changes: Vec<(String, String, String)> = Vec::new(); // (rel, before, after)
     let mut changed_any = false;
     let mut created_any = false;
     for (plan, planned) in planned_files.iter_mut() {
         all_reports.extend(planned.reports.iter().cloned());
+        let shown = rel_forward(workspace_root, &plan.path);
+        if let Some(issue) = crate::diagnostics::change(Path::new(&plan.path),
+            (!planned.created).then_some(planned.old_text.as_str()), &planned.planned_text, &shown)? {
+            let summary = crate::diagnostics::summary(&issue);
+            if revert_on_syntax && issue["introduced"]==true {
+                let reason=format!("{summary} — nothing written");
+                if plans.len()>1 {return Err(V2Error::esyntax(reason,"correct the proposed edit"));}
+                let value=json!({"status":"error","reason":reason,"notes":[reason],"diagnostics":[issue],
+                    "reports":planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>()});
+                return Ok((value,format!("error: ESYNTAX: {reason}\nrecover: correct the proposed edit")));
+            }
+            let label=if issue["introduced"]==true {"new error allowed by allowSyntaxErrors"}else{"pre-existing error remains"};
+            syntax_warnings.push(format!("{summary} ({label})"));
+            diagnostics.push(issue);
+        }
         // Syntax gate: refuse when the planned text introduces errors into a
-        // file that parsed cleanly (or is being created).
+        // file, even when the source already contained syntax errors.
         let language = detect_lang(&plan.path).filter(|l| lang::supported(l));
         if let Some(l) = language {
-            let planned_partial = crate::collect::Collector::extract(&planned.planned_text, l).1;
-            if planned_partial && !planned.original_partial && revert_on_syntax {
-                let reason = "the edit introduces syntax errors into a file that previously parsed cleanly — nothing written".to_string();
-                if plans.len() == 1 {
-                    let value = json!({
-                        "status": "error",
-                        "reason": reason,
-                        "notes": [reason.clone()],
-                        "reports": planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
-                    });
-                    return Ok((value, format!("error: ESYNTAX: {reason}\nrecover: correct the proposed edit")));
+            if let Some(delta) = syntax_delta(planned, &plan.path, l) {
+                if let Some(added)=&delta.added {
+                    for site in added.iter().take(5) {
+                        let mut issue=crate::diagnostics::site(l,site);
+                        issue["path"]=json!(shown);
+                        issue["introduced"]=json!(true);
+                        diagnostics.push(issue);
+                    }
                 }
-                return Err(V2Error::esyntax(
-                    format!("{}: {reason}", plan.path),
-                    "correct the proposed edit",
-                ));
-            }
-            if planned_partial {
-                syntax_warnings.push(if planned.created || !planned.original_partial {
-                    "edit introduced tree-sitter syntax errors — content was written, verify the file".to_string()
-                } else {
-                    "post-edit tree-sitter parse reports syntax errors (pre-existing ones may be included) — content was written, verify the file".to_string()
-                });
+                if revert_on_syntax {
+                    if let Some(reason) = syntax_refusal(&plan.path, &planned.planned_text, &delta)
+                    {
+                        if plans.len() == 1 {
+                            let value = json!({
+                                "status": "error",
+                                "reason": reason,
+                                "diagnostics": diagnostics,
+                                "notes": [reason.clone()],
+                                "reports": planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
+                            });
+                            return Ok((
+                                value,
+                                format!(
+                                    "error: ESYNTAX: {reason}\nrecover: correct the proposed edit"
+                                ),
+                            ));
+                        }
+                        return Err(V2Error::esyntax(
+                            format!("{}: {reason}", plan.path),
+                            "correct the proposed edit",
+                        ));
+                    }
+                }
+                if let Some(warning) = syntax_warning(planned, &delta) {
+                    syntax_warnings.push(warning);
+                }
             }
         }
         let no_change = sha256_hex(&planned.new_raw) == sha256_hex(&planned.old_raw);
@@ -1135,8 +2030,9 @@ fn edit_inner(
             .iter()
             .filter(|r| r.status == "skipped")
             .count();
+        let rel = rel_forward(workspace_root, &plan.path);
+        impact_changes.push((rel.clone(), planned.old_text.clone(), planned.planned_text.clone()));
         if receipt_diff {
-            let rel = rel_forward(workspace_root, &plan.path);
             diffs.push((rel, planned.old_text.clone(), planned.planned_text.clone()));
         }
         commits.push(CommitFile {
@@ -1158,7 +2054,9 @@ fn edit_inner(
                 )
             })
             .collect();
-        return Ok(preview_files(&planned_files, workspace_root, notes));
+        let (mut value, rendered)=preview_files(&planned_files, workspace_root, notes);
+        if !diagnostics.is_empty() {value["diagnostics"]=Value::Array(diagnostics);}
+        return Ok((value,rendered));
     }
     if !changed_any {
         let notes = vec!["content identical — nothing written, nothing recorded".to_string()];
@@ -1189,6 +2087,17 @@ fn edit_inner(
             0,
             format!("an external change was snapshotted first as batch #{external_batch}"),
         );
+    }
+    if !impact_changes.is_empty() && !workspace_root.trim().is_empty() {
+        let changed_refs: Vec<crate::write_impact::ChangedFile<'_>> = impact_changes
+            .iter()
+            .map(|(rel, before, after)| crate::write_impact::ChangedFile {
+                rel_path: rel.as_str(),
+                before: before.as_str(),
+                after: after.as_str(),
+            })
+            .collect();
+        notes.extend(crate::write_impact::analyze(workspace_root, &changed_refs));
     }
     // Receipt.
     let mut lines = vec![format!(
@@ -1265,6 +2174,7 @@ fn edit_inner(
         "notes": notes,
         "reports": all_reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
     });
+    if !diagnostics.is_empty() {value["diagnostics"]=Value::Array(diagnostics);}
     if receipt_diff {
         let mut hunks_value: Vec<Value> = Vec::new();
         let mut hunk_lines: Vec<String> = Vec::new();
@@ -1296,28 +2206,6 @@ fn edit_inner(
         lines.extend(hunk_lines);
     }
     Ok((value, lines.join("\n")))
-}
-
-fn ambiguity_preview(
-    path: &str,
-    candidates: &[StepCandidate],
-    reason: &str,
-    reports: &[StepReport],
-) -> (Value, String) {
-    let notes = vec!["Preview found ambiguous targets; no ticket was created or consumed. Refine the edit, or execute normally to obtain a choice ticket.".to_string()];
-    let value = json!({ "status": "ambiguous", "dryRun": true, "applied": 0, "file": path,
-        "reason": reason, "candidates": candidates_value(candidates), "notes": notes,
-        "reports": reports.iter().map(|report| report.to_value()).collect::<Vec<_>>() });
-    let mut rendered =
-        format!("preview: ambiguous target in {path}; no files or tickets changed\n{reason}");
-    for (index, candidate) in candidates.iter().enumerate() {
-        rendered.push_str(&format!(
-            "\n  [{index}] L{}-{}",
-            candidate.start, candidate.end
-        ));
-    }
-    rendered.push_str(&format!("\n{}", notes.join("\n")));
-    (value, rendered)
 }
 
 /// A preview never calls commit_files, creates blobs or updates known state.
@@ -1393,20 +2281,14 @@ fn preview_files(
             }
         }
     }
-    notes.insert(
-        0,
-        "Read-only preview; no files, tickets, snapshots, ledger or known state changed.".into(),
-    );
     if !complete {
         notes.push("Preview diff/report budget reached or a coarse diff was used; narrow the selection for full detail.".into());
     }
     let value = json!({ "status": "preview", "dryRun": true, "applied": 0, "wouldApply": would_apply,
         "skipped": skipped, "files": identities, "reports": reports, "notes": notes,
         "diff": { "hunks": diffs, "complete": complete, "total": total_hunks } });
-    let mut rendered = format!(
-        "preview: would apply {would_apply} step(s) in {} file(s); nothing written or recorded",
-        files.len()
-    );
+    // The caller adds the final header once it knows whether a capsule exists.
+    let mut rendered = String::new();
     for item in value["files"].as_array().unwrap() {
         rendered.push_str(&format!(
             "\n  {} revision={} proposed={}",
@@ -1430,17 +2312,36 @@ fn cas_check(path: &str, revision: Option<&str>) -> Result<(), V2Error> {
     let Some(expected) = revision else {
         return Ok(());
     };
+    if expected == "absent" {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(V2Error::erev(
+                    format!(
+                        "revision mismatch: {path} was absent in the edit preview but now exists"
+                    ),
+                    "re-read the current file and redo the edit",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(V2Error::eio(
+                    format!("cannot verify absent edit target {path}: {error}"),
+                    "check the target and redo the preview",
+                ));
+            }
+        }
+    }
     let Some(bytes) = std::fs::read(path).ok() else {
         return Err(V2Error::erev(
             format!("revision mismatch: {path} does not exist"),
-            "re-read the file with forge_read to get its current revision",
+            "re-read the file with forge_query read to get its current revision",
         ));
     };
     let actual = sha256_hex(&bytes);
     if actual != expected.to_lowercase() {
         return Err(V2Error::erev(
             format!("revision mismatch: {path} changed since the read; its actual revision is {actual}"),
-            format!("re-read {path} with forge_read and redo the edit against the new content, or re-send with revision=\"{actual}\""),
+            format!("re-read {path} with forge_query read and redo the edit against the new content, or re-send with revision=\"{actual}\""),
         ));
     }
     Ok(())
@@ -1472,6 +2373,35 @@ fn step_value(step: &EditStep) -> Value {
     if let Some(expect) = &step.expect {
         out.insert("expect".into(), json!(expect));
     }
+    if step.append {
+        out.insert("append".into(), json!(true));
+    }
+    if let Some(operation) = &step.operation {
+        out.insert("operation".into(), json!(operation));
+        if step.body_only {
+            out.insert("scope".into(), json!("body"));
+        }
+    }
+    if let Some(name) = &step.anchor {
+        out.insert(
+            if step.before_anchor {
+                "beforeSymbol"
+            } else {
+                "afterSymbol"
+            }
+            .into(),
+            json!(name),
+        );
+    }
+    if let Some(name) = &step.symbol {
+        out.insert("symbol".into(), json!(name));
+    }
+    if let Some(line) = step.near_line {
+        out.insert("nearLine".into(), json!(line));
+    }
+    if let Some(drift) = step.drift {
+        out.insert("drift".into(), json!(drift));
+    }
     if step.inline {
         out.insert("inline".into(), json!(true));
     }
@@ -1499,16 +2429,6 @@ fn candidates_value(candidates: &[StepCandidate]) -> Vec<Value> {
         .collect()
 }
 
-fn ticket_render(ticket: &str, candidates: &[StepCandidate], file: &str) -> String {
-    let mut lines = vec![format!(
-        "ambiguous target in {file} — nothing written; ticket {ticket} signed. Apply it with forge_edit_choice {{ticket: \"{ticket}\", choice: \"<index>\"}} (no path, no steps)"
-    )];
-    for (index, c) in candidates.iter().enumerate() {
-        lines.push(format!("  [{index}] L{}-{}", c.start, c.end));
-    }
-    lines.join("\n")
-}
-
 fn failure_render(reason: &str, reports: &[StepReport]) -> String {
     let mut lines = vec![format!("error: {reason}")];
     for report in reports
@@ -1525,162 +2445,6 @@ fn failure_render(reason: &str, reports: &[StepReport]) -> String {
     lines.join("\n")
 }
 
-/// Finish one planned file: syntax gate (already applied by the caller), then
-/// commit. `syntax_checked` marks that the gate ran in `edit`.
-#[allow(clippy::too_many_arguments)]
-fn finish(
-    plan: FilePlan,
-    mut planned: PlannedFile,
-    store: &StorePaths,
-    reason: &str,
-    actor: &str,
-    dsh: Option<&ledger::DshLedgerOrigin>,
-    revert_on_syntax: bool,
-    receipt_diff: bool,
-    syntax_checked: bool,
-    dry_run: bool,
-) -> Result<(Value, String), V2Error> {
-    let _ = syntax_checked;
-    let language = detect_lang(&plan.path).filter(|l| lang::supported(l));
-    if let Some(l) = language {
-        let planned_partial = crate::collect::Collector::extract(&planned.planned_text, l).1;
-        if planned_partial && !planned.original_partial && revert_on_syntax {
-            let reason = "the edit introduces syntax errors into a file that previously parsed cleanly — nothing written".to_string();
-            return Ok((
-                json!({ "status": "error", "reason": reason, "notes": [reason.clone()] }),
-                format!("error: ESYNTAX: {reason}\nrecover: correct the proposed edit"),
-            ));
-        }
-    }
-    if dry_run {
-        return Ok(preview_files(&[(plan, planned)], &store.root, Vec::new()));
-    }
-    let no_change = sha256_hex(&planned.new_raw) == sha256_hex(&planned.old_raw);
-    if no_change {
-        let applied = planned
-            .reports
-            .iter()
-            .filter(|r| r.status == "applied" || r.status == "drifted")
-            .count();
-        let rendered = format!("applied {applied} step(s) — content identical, nothing written");
-        return Ok((
-            json!({
-                "status": "ok",
-                "applied": applied,
-                "skipped": 0,
-                "files": [{ "path": rel_forward(store.root.as_str(), &plan.path), "changed": false }],
-                "notes": ["content identical — nothing written, nothing recorded"],
-            }),
-            rendered,
-        ));
-    }
-    let (batch, committed, _external) = commit_files(
-        store,
-        vec![CommitFile {
-            path: plan.path.clone(),
-            old_raw: planned.old_raw.clone(),
-            new_raw: planned.new_raw.clone(),
-            enc: planned.enc,
-            created: planned.created,
-        }],
-        reason,
-        actor,
-        dsh,
-    )?;
-    let applied = planned
-        .reports
-        .iter()
-        .filter(|r| r.status == "applied" || r.status == "drifted")
-        .count();
-    let skipped = planned
-        .reports
-        .iter()
-        .filter(|r| r.status == "skipped")
-        .count();
-    let mut lines = vec![format!(
-        "applied {applied} step(s){} — batch #{batch} in the ledger",
-        if skipped > 0 {
-            format!(", skipped {skipped}")
-        } else {
-            String::new()
-        },
-    )];
-    lines.extend(
-        committed
-            .iter()
-            .map(|file| format!("  {} revision={}", file.rel, file.revision)),
-    );
-    for report in planned.reports.iter_mut() {
-        let ordinary = receipt_diff
-            && report.status == "applied"
-            && report.reason.is_none()
-            && report.drift.is_none()
-            && !report.anchors_preserved
-            && !report.indent_shifted
-            && report.symbol.is_none();
-        if ordinary || (report.status == "skipped" && report.reason.is_none()) {
-            continue;
-        }
-        let mut bits = vec![report.op.clone(), report.status.clone()];
-        if let Some(drift) = report.drift {
-            bits.push(format!("drift {}{drift}", if drift > 0 { "+" } else { "" }));
-        }
-        if report.anchors_preserved {
-            bits.push("anchors kept".into());
-        }
-        if report.indent_shifted {
-            bits.push("re-indented".into());
-        }
-        if let Some(sym) = &report.symbol {
-            bits.push(format!("in {sym}"));
-        }
-        if let Some(range) = &report.original_range {
-            bits.push(format!("orig L{}-{}", range.start, range.end));
-        }
-        if let Some(range) = &report.new_range {
-            bits.push(format!("new L{}-{}", range.start, range.end));
-        }
-        let extra = report
-            .reason
-            .as_ref()
-            .map(|r| format!(" — {r}"))
-            .unwrap_or_default();
-        lines.push(format!(
-            "  step {}: {}{}",
-            report.index,
-            bits.join(", "),
-            extra
-        ));
-    }
-    let mut value = json!({
-        "status": "ok",
-        "batch": batch,
-        "applied": applied,
-        "skipped": skipped,
-        "files": committed.iter().map(|file| json!({ "path": file.rel, "revision": file.revision, "changed": true, "created": file.created })).collect::<Vec<_>>(),
-        "reports": planned.reports.iter().map(|r| r.to_value()).collect::<Vec<_>>(),
-        "notes": [],
-    });
-    if receipt_diff {
-        let rel = rel_forward(store.root.as_str(), &plan.path);
-        let (hunks, coarse) = diff_hunks(&planned.old_text, &planned.planned_text);
-        value.as_object_mut().unwrap().insert(
-            "diff".into(),
-            json!({
-                "hunks": hunk_lines_value(&hunks),
-                "complete": !coarse,
-                "total": hunks.len(),
-            }),
-        );
-        lines.extend(
-            render_hunks(&hunks)
-                .into_iter()
-                .map(|block| format!("{rel} {block}")),
-        );
-    }
-    Ok((value, lines.join("\n")))
-}
-
 fn ticket_payload(ticket_id: &str, workspace_root: &str) -> Result<Value, V2Error> {
     let ticket = ledger::load_ticket_readonly(ticket_id)?;
     let payload = ticket["payload"].clone();
@@ -1692,7 +2456,9 @@ fn ticket_payload(ticket_id: &str, workspace_root: &str) -> Result<Value, V2Erro
             ));
         }
     }
-    if payload["file"].as_str().is_none_or(str::is_empty) {
+    if payload["files"].as_array().is_none_or(Vec::is_empty)
+        || payload["groups"].as_array().is_none_or(Vec::is_empty)
+    {
         return Err(V2Error::eparam(
             "ticket has no file target",
             "issue a new edit",
@@ -1720,7 +2486,17 @@ fn same_ticket_origin(saved: Option<&Value>, current: Option<&ledger::DshLedgerO
 /// Resolve persisted targets for the host's write lock without consuming a ticket.
 pub fn ticket_paths(ticket_id: &str, workspace_root: &str) -> Result<Vec<String>, V2Error> {
     let payload = ticket_payload(ticket_id, workspace_root)?;
-    Ok(vec![payload["file"].as_str().unwrap().to_string()])
+    payload["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            file["path"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| V2Error::eparam("invalid ticket target", "redo the edit"))
+        })
+        .collect()
 }
 
 /// Apply the batch a ticket parked, measured against the snapshot its
@@ -1741,129 +2517,59 @@ fn ticket_reply(
             "retry the original edit from its active Agent and Team task",
         ));
     }
-    let file = payload["file"].as_str().unwrap().to_string();
-    let step_index = payload["stepIndex"].as_u64().unwrap_or(0) as usize;
-    let candidates: Vec<StepCandidate> = payload["candidates"]
-        .as_array()
-        .map(|rows| rows.iter().map(candidate_from).collect())
-        .unwrap_or_default();
-    let choices = parse_choice(choice, candidates.len())?;
-    let chosen: Vec<StepCandidate> = choices.iter().map(|i| candidates[*i].clone()).collect();
-    let steps: Vec<EditStep> = payload["steps"]
-        .as_array()
-        .map(|rows| rows.iter().filter_map(EditStep::from_value).collect())
-        .unwrap_or_default();
-    let reason = payload["reason"].as_str().unwrap_or("").to_string();
-    let revert_on_syntax = payload["revertOnSyntaxError"].as_bool().unwrap_or(true);
-    let literal = payload["literal"].as_bool().unwrap_or(false);
-    let source_hash = payload["sourceHash"].as_str().unwrap_or("").to_string();
-
-    // Same snapshot contract: any drift requires a new decision.
-    let current = std::fs::read(&file)
-        .ok()
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
-    if current != source_hash {
-        if !dry_run {
-            ledger::delete_ticket(ticket_id);
-        }
-        return Err(V2Error::eambig(
-            format!("ticket invalidated: {file} changed since the ticket was signed (source hash differs); nothing written"),
-            "re-send the original edit against current content",
-        ));
-    }
-    let plan = FilePlan {
-        path: file.clone(),
-        steps,
-        replace_all: literal,
-        revision: None,
+    let files = payload["files"].as_array().unwrap();
+    let groups = payload["groups"].as_array().unwrap();
+    let mut choices = std::collections::HashMap::new();
+    let invalid = || {
+        V2Error::eparam(
+            "supply one choice per ambiguous step",
+            "use file.step:index;file.step:all, or step:index for one file",
+        )
     };
-    let pinned: Vec<(usize, StepCandidate)> =
-        chosen.iter().map(|c| (step_index, c.clone())).collect();
-    let outcome = plan_file(&plan, &pinned, 20, literal)?;
-    match outcome {
-        PlanOutcome::Planned(planned) => {
-            if planned.created || sha256_hex(&planned.old_raw) != source_hash {
-                return Err(V2Error::erev(
-                    "ticket source changed while reading",
-                    "issue a new edit against the current content",
-                ));
+    if groups.len() > 1 {
+        for pair in choice
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?
+            .split(';')
+        {
+            let (key, selected) = pair.trim().split_once(':').ok_or_else(invalid)?;
+            let key = if files.len() == 1 && !key.contains('.') {
+                format!("0.{key}")
+            } else {
+                key.to_string()
+            };
+            if choices.insert(key, json!(selected)).is_some() {
+                return Err(invalid());
             }
-            let store = ledger::store_for(workspace_root);
-            let result = finish(
-                plan,
-                planned,
-                &store,
-                &reason,
-                actor,
-                dsh,
-                revert_on_syntax,
-                receipt_diff || dry_run,
-                true,
-                dry_run,
-            );
-            // Successful execution consumes the ticket; a preview leaves it reusable.
-            if !dry_run && result.is_ok() {
-                ledger::delete_ticket(ticket_id);
-            }
-            result
         }
-        PlanOutcome::Failed { reason, reports } => {
-            if !dry_run {
-                ledger::delete_ticket(ticket_id);
-            }
-            Ok((
-                json!({ "status": "error", "reason": reason, "notes": [reason.clone()], "reports": reports.iter().map(|r| r.to_value()).collect::<Vec<_>>() }),
-                failure_render(&reason, &reports),
-            ))
-        }
-        PlanOutcome::Ticket {
-            step_index,
-            candidates,
-            reason,
-            reports,
-        } => {
-            if dry_run {
-                return Ok(ambiguity_preview(
-                    &plan.path,
-                    &candidates,
-                    &reason,
-                    &reports,
-                ));
-            }
-            // A fresh ambiguity (another target step of the same batch)
-            // supersedes the consumed ticket with the full batch payload.
-            ledger::delete_ticket(ticket_id);
-            let ticket = ledger::create_ticket(&json!({
-                "file": plan.path,
-                "steps": plan.steps.iter().map(step_value).collect::<Vec<_>>(),
-                "stepIndex": step_index,
-                "candidates": candidates.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
-                "reason": reason,
-                "mode": "atomic",
-                "revertOnSyntaxError": revert_on_syntax,
-                "literal": literal,
-                "sourceHash": current,
-                "workdir": workspace_root,
-                "actor": actor,
-                "dsh": dsh,
-                "decisions": chosen.iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect::<Vec<_>>(),
-            }))?;
-            Ok((
-                json!({ "status": "ticket", "ticket": ticket, "candidates": candidates_value(&candidates) }),
-                ticket_render(&ticket, &candidates, &plan.path),
-            ))
+        if choices.len() != groups.len() {
+            return Err(invalid());
         }
     }
-}
-
-fn candidate_from(row: &Value) -> StepCandidate {
-    StepCandidate {
-        start: row["start"].as_u64().unwrap_or(0) as u32,
-        end: row["end"].as_u64().unwrap_or(0) as u32,
-        start_offset: row["startOffset"].as_u64().map(|v| v as usize),
-        end_offset: row["endOffset"].as_u64().map(|v| v as usize),
+    let mut pins = vec![vec![]; files.len()];
+    for group in groups {
+        let index = group["fileIndex"].as_u64().ok_or_else(invalid)? as usize;
+        let step = group["stepIndex"].as_u64().ok_or_else(invalid)? as usize;
+        let key = format!("{index}.{step}");
+        let selected = if groups.len() == 1 {
+            choice
+        } else {
+            Some(choices.get(&key).ok_or_else(invalid)?)
+        };
+        let candidates = group["candidates"].as_array().ok_or_else(invalid)?;
+        for i in parse_choice(selected, candidates.len())? {
+            let candidate = serde_json::from_value(candidates[i].clone()).map_err(|_| invalid())?;
+            pins.get_mut(index)
+                .ok_or_else(invalid)?
+                .push((step, candidate));
+        }
     }
+    let request = json!({"files":files,"actor":actor,"dsh":dsh,"reason":payload["reason"],"expectReanchor":payload["expectReanchor"],"revertOnSyntaxError":payload["revertOnSyntaxError"],"receipt":if receipt_diff {"diff"} else {"summary"}});
+    let result = edit_inner(&request, workspace_root, dry_run, None, &pins);
+    if !dry_run {
+        ledger::delete_ticket(ticket_id);
+    }
+    result
 }
 
 /// One index, a comma/space separated list, or `all` (src/tools-edit.ts).
@@ -1875,8 +2581,11 @@ fn parse_choice(raw: Option<&Value>, total: usize) -> Result<Vec<usize>, V2Error
         ))
     };
     let indexes: Vec<usize> = match raw {
-        Some(Value::Number(n)) => vec![n.as_u64().unwrap_or(0) as usize],
-        Some(Value::Array(rows)) => rows
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(n) => vec![n as usize],
+            None => return fail(),
+        },
+        Some(Value::Array(rows)) if rows.iter().all(Value::is_u64) => rows
             .iter()
             .filter_map(Value::as_u64)
             .map(|v| v as usize)
@@ -1902,7 +2611,14 @@ fn parse_choice(raw: Option<&Value>, total: usize) -> Result<Vec<usize>, V2Error
         }
         _ => return fail(),
     };
-    if indexes.is_empty() || indexes.iter().any(|i| *i >= total) {
+    if indexes.is_empty()
+        || indexes.iter().any(|i| *i >= total)
+        || indexes
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != indexes.len()
+    {
         return fail();
     }
     Ok(indexes)
@@ -1964,19 +2680,236 @@ mod tool_tests {
         let original = "export function alpha() {}\n";
         let before = "export const before = 1;";
         let after = "export const after = 2;";
-        let (inserted, _) = plan_symbol_edit(original, "typescript", "alpha", "insert_before", Some(before), true).unwrap();
+        let (inserted, _, _) = plan_symbol_edit(
+            original,
+            "typescript",
+            "alpha",
+            "insert_before",
+            Some(before),
+            true,
+        )
+        .unwrap();
         assert_eq!(inserted, format!("{before}\n{original}"));
-        let (inserted, _) = plan_symbol_edit(&inserted, "typescript", "alpha", "insert_after", Some(after), true).unwrap();
-        assert_eq!(inserted, format!("{before}\nexport function alpha() {{}}\n{after}\n"));
-        let (replaced, _) = plan_symbol_edit(&inserted, "typescript", "alpha", "replace", Some("export function alpha() { return 3; }"), true).unwrap();
+        let (inserted, _, _) = plan_symbol_edit(
+            &inserted,
+            "typescript",
+            "alpha",
+            "insert_after",
+            Some(after),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            inserted,
+            format!("{before}\nexport function alpha() {{}}\n{after}\n")
+        );
+        let (replaced, _, _) = plan_symbol_edit(
+            &inserted,
+            "typescript",
+            "alpha",
+            "replace",
+            Some("export function alpha() { return 3; }"),
+            true,
+        )
+        .unwrap();
         assert!(replaced.contains(before));
         assert!(replaced.contains(after));
-        let (deleted, _) = plan_symbol_edit(&replaced, "typescript", "alpha", "delete", None, true).unwrap();
+        let (deleted, _, _) =
+            plan_symbol_edit(&replaced, "typescript", "alpha", "delete", None, true).unwrap();
         assert_eq!(deleted, format!("{before}\n\n{after}\n"));
-        let (padded, _) = plan_symbol_edit(original, "typescript", "alpha", "insert_before", Some(&format!("{before}\n")), true).unwrap();
+        let (padded, _, _) = plan_symbol_edit(
+            original,
+            "typescript",
+            "alpha",
+            "insert_before",
+            Some(&format!("{before}\n")),
+            true,
+        )
+        .unwrap();
         assert_eq!(padded, format!("{before}\n{original}"));
-        let (padded, _) = plan_symbol_edit(original, "typescript", "alpha", "insert_after", Some(&format!("\n{after}")), true).unwrap();
+        let (padded, _, _) = plan_symbol_edit(
+            original,
+            "typescript",
+            "alpha",
+            "insert_after",
+            Some(&format!("\n{after}")),
+            true,
+        )
+        .unwrap();
         assert_eq!(padded, format!("export function alpha() {{}}\n{after}\n"));
+    }
+
+    #[test]
+    fn symbol_body_scope_replaces_only_the_function_body() {
+        let source = "const title = \"音\";\n/// keep this doc\nfunction render(value: number) { return value; }\n";
+        let (updated, report, _) = plan_symbol_edit_scoped(
+            source,
+            "typescript",
+            "render",
+            "replace",
+            Some("{ return value + 1; }"),
+            true,
+            "body",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            updated,
+            "const title = \"音\";\n/// keep this doc\nfunction render(value: number) { return value + 1; }\n"
+        );
+        assert_eq!(report.symbol.as_deref(), Some("render"));
+        assert!(plan_symbol_edit_scoped(
+            source,
+            "typescript",
+            "render",
+            "delete",
+            None,
+            true,
+            "body",
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sfc_symbol_edit_keeps_original_markup_and_script_offsets() {
+        let source = "<template>\n<div>render()</div>\n</template>\n<script setup lang=\"ts\">\nexport function render() { return 1; }\n</script>\n";
+        let (updated, report, _) = plan_symbol_edit_scoped(
+            source,
+            "tsx",
+            "render",
+            "replace",
+            Some("export function render() { return 2; }"),
+            true,
+            "full",
+            None,
+            Some("Page.vue"),
+        )
+        .unwrap();
+        assert!(updated.starts_with("<template>\n<div>render()</div>\n</template>\n"));
+        assert!(updated.contains("export function render() { return 2; }"));
+        assert_eq!(report.symbol.as_deref(), Some("render"));
+    }
+
+    #[test]
+    fn unicode_sfc_symbol_edits_keep_markup_and_find_body_in_original_coordinates() {
+        let source = "<template>中文🧭</template>\r\n<script lang=\"ts\">\r\nconst title = \"雪🧭\";\r\n/// keep this doc\r\nexport function render() { return title; }\r\n</script>";
+        let (full, _, _) = plan_symbol_edit_scoped(
+            source,
+            "tsx",
+            "render",
+            "replace",
+            Some("export function render() { return \"改好🧭\"; }"),
+            true,
+            "full",
+            None,
+            Some("Page.vue"),
+        )
+        .unwrap();
+        assert!(full.starts_with(
+            "<template>中文🧭</template>\r\n<script lang=\"ts\">\r\nconst title = \"雪🧭\";\r\n"
+        ));
+        assert!(full.contains("</script>"));
+        assert!(full.contains("export function render() { return \"改好🧭\"; }"));
+
+        let (body, _, _) = plan_symbol_edit_scoped(
+            source,
+            "tsx",
+            "render",
+            "replace",
+            Some("{ return \"身体🧭\"; }"),
+            true,
+            "body",
+            None,
+            Some("Page.vue"),
+        )
+        .unwrap();
+        assert!(body.contains(
+            "/// keep this doc\r\nexport function render() { return \"身体🧭\"; }\r\n</script>"
+        ));
+    }
+
+    #[test]
+    fn sfc_syntax_gate_compares_script_errors_without_parsing_markup() {
+        let original = "<template>\n<div>const invalid: = 1</div>\n</template>\n<script setup lang=\"ts\">\nexport function render() { return 1; }\n</script>\n";
+        let (_, original_partial, original_errors) =
+            Collector::extract_file_with_errors(Path::new("Page.vue"), original, "tsx");
+        assert!(!original_partial);
+        let planned_text = original.replace("return 1;", "const broken: = 2; return 1;");
+        let planned = PlannedFile {
+            old_raw: Vec::new(),
+            new_raw: Vec::new(),
+            planned_text,
+            old_text: original.into(),
+            reports: Vec::new(),
+            enc: ledger::detect_encoding(original),
+            created: false,
+            original_partial: false,
+            original_syntax_errors: original_errors,
+            literal: false,
+        };
+        let delta = syntax_delta(&planned, "Page.vue", "tsx").unwrap();
+        assert!(syntax_refusal("Page.vue", &planned.planned_text, &delta).is_some());
+    }
+
+    #[test]
+    fn symbols_are_editable_only_outside_error_ranges() {
+        let source = "function bad() { const x = ; }\nfunction good() { return 2; }\n";
+        let (updated, _, baseline) = plan_symbol_edit_scoped(
+            source,
+            "typescript",
+            "good",
+            "replace",
+            Some("{ return 3; }"),
+            true,
+            "body",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!baseline.sites.is_empty());
+        assert_eq!(updated, source.replace("return 2", "return 3"));
+        assert!(plan_symbol_edit_scoped(
+            source,
+            "typescript",
+            "bad",
+            "replace",
+            Some("{}"),
+            true,
+            "body",
+            None,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn near_line_selects_only_a_unique_nearest_exact_symbol() {
+        let symbol = |start_line, end_line| Symbol {
+            name: "render".into(),
+            qualified_name: "render".into(),
+            kind: "function".into(),
+            start_line,
+            end_line,
+            start_offset: 0,
+            end_offset: 0,
+            children: Vec::new(),
+            comment_start_line: None,
+            comment_start_offset: None,
+            shared_declaration: None,
+            list_member: None,
+        };
+        let symbols = vec![symbol(10, 12), symbol(30, 32)];
+        assert_eq!(
+            resolve_symbol_near(&symbols, "render", Some(29))
+                .unwrap()
+                .start_line,
+            30
+        );
+        assert!(resolve_symbol_near(&symbols, "render", Some(21)).is_err());
+        assert!(resolve_symbol_near(&symbols, "render", None).is_err());
     }
 
     #[test]
@@ -1988,15 +2921,31 @@ mod tool_tests {
         let original = b"same\r\nsame\r\nunique tail\r\n";
         std::fs::write(&file, original).unwrap();
         for (steps, expected) in [
-            (json!([{ "find": "unique tail\n", "replaceWith": "" }]), "line endings must match exactly"),
-            (json!([{ "find": "same", "replaceWith": "new" }]), "occurs more than once"),
-            (json!([{ "find": "unique", "replaceWith": "new" }, { "find": "unique tail", "replaceWith": "new" }]), "overlap"),
+            (
+                json!([{ "find": "unique tail\n", "replaceWith": "" }]),
+                "line endings must match exactly",
+            ),
+            (
+                json!([{ "find": "same", "replaceWith": "new" }]),
+                "occurs more than once",
+            ),
+            (
+                json!([{ "find": "unique", "replaceWith": "new" }, { "find": "unique tail", "replaceWith": "new" }]),
+                "overlap",
+            ),
         ] {
             for dry_run in [true, false] {
-                let (value, rendered) = edit(&json!({ "path": file, "steps": steps, "match": "literal",
-                    "reason": "diagnostic regression", "dryRun": dry_run }), root.to_str().unwrap()).unwrap();
+                let (value, rendered) = edit(
+                    &json!({ "path": file, "steps": steps, "match": "literal",
+                    "reason": "diagnostic regression", "dryRun": dry_run }),
+                    root.to_str().unwrap(),
+                )
+                .unwrap();
                 assert_eq!(value["status"], "error");
-                assert!(value["reason"].as_str().unwrap().contains(expected), "{value}");
+                assert!(
+                    value["reason"].as_str().unwrap().contains(expected),
+                    "{value}"
+                );
                 assert!(rendered.contains(expected), "{rendered}");
                 assert_eq!(std::fs::read(&file).unwrap(), original);
                 assert!(!root.join("data").exists());
@@ -2020,6 +2969,8 @@ mod tool_tests {
         assert_eq!(preview["status"], "preview");
         assert_eq!(preview["applied"], 0);
         assert_eq!(preview["wouldApply"], 1);
+        assert_eq!(preview["written"], false);
+        assert!(rendered.starts_with("[status=preview written=false]"));
         assert!(preview.get("batch").is_none());
         assert!(rendered.contains("alpha = 2"));
         assert_eq!(
@@ -2035,6 +2986,9 @@ mod tool_tests {
         )
         .unwrap();
         assert_eq!(bad["status"], "error");
+        assert_eq!(bad["written"], false);
+        assert_eq!(bad["applied"], 0);
+        assert!(bad["reports"].as_array().unwrap().iter().all(|r| r["status"] != "applied"));
         assert!(!root.join("data").exists());
         let mut apply = request.clone();
         apply["dryRun"] = json!(false);
@@ -2057,6 +3011,53 @@ mod tool_tests {
         assert_eq!(preview["files"][0]["revision"], "absent");
         assert!(!created.exists());
         assert_eq!(data_snapshot(&root.join("data")), before);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reasonless_edit_stages_short_capsule_and_reasoned_commit_consumes_it_once() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("edit-capsule");
+        setup_data_dir(&root);
+        let file = root.join("code.ts");
+        std::fs::write(&file, "export const alpha = 1;\n").unwrap();
+        let request = json!({
+            "path": file,
+            "steps": [{"find":"alpha = 1", "replaceWith":"alpha = 2"}],
+            "match":"literal",
+            "actor":"capsule-agent"
+        });
+        let (staged, rendered) = edit(&request, root.to_str().unwrap()).unwrap();
+        assert_eq!(staged["status"], "staged", "{rendered}");
+        assert_eq!(staged["written"], false);
+        assert_eq!(staged["dryRun"], false);
+        assert!(!rendered.contains("nothing written or recorded"));
+        assert!(!staged["notes"].to_string().contains("known state changed"));
+        assert_eq!(staged["staged"]["count"], 1);
+        assert_eq!(staged["staged"]["files"], 1);
+        assert!(rendered.contains("expires in 15 minutes"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"export const alpha = 1;\n");
+        let capsule_id = staged["capsuleId"].as_str().unwrap();
+        let targets = edit_capsule_targets(
+            &json!({"capsuleId":capsule_id,"actor":"capsule-agent"}),
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(targets["files"].as_array().unwrap().len(), 1);
+        let (committed, _) = edit(
+            &json!({"capsuleId":capsule_id,"reason":"update alpha","actor":"capsule-agent"}),
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(committed["status"], "ok");
+        assert_eq!(committed["written"], true);
+        assert_eq!(std::fs::read(&file).unwrap(), b"export const alpha = 2;\n");
+        assert!(edit(
+            &json!({"capsuleId":capsule_id,"reason":"replay","actor":"capsule-agent"}),
+            root.to_str().unwrap(),
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2157,11 +3158,15 @@ mod tool_tests {
             "EPAGE"
         );
         assert_eq!(data_snapshot(&root.join("data")), before);
-        for i in 0..11 {
+        for i in 0..21 {
             std::fs::write(root.join(format!("extra-{i}.txt")), "wide").unwrap();
         }
         assert_eq!(edit(&json!({ "path": root, "pattern": "wide", "replacement": "narrow", "glob": ["extra-*.txt"], "reason": "file limit" }), root.to_str().unwrap()).unwrap_err().code, "EPAGE");
         assert_eq!(std::fs::read(root.join("extra-0.txt")).unwrap(), b"wide");
+        // Raising maxFiles up to 64 allows the 21-file replacement atomically.
+        let expanded = edit(&json!({ "path": root, "pattern": "wide", "replacement": "narrow", "glob": ["extra-*.txt"], "maxFiles": 25, "reason": "expanded file limit" }), root.to_str().unwrap()).unwrap();
+        assert_eq!(expanded.0["filesMatched"], 21);
+        assert_eq!(std::fs::read(root.join("extra-0.txt")).unwrap(), b"narrow");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2220,6 +3225,17 @@ mod tool_tests {
         let root = temp_ws("ledger-failure");
         setup_data_dir(&root);
         let store = ledger::store_for(root.to_str().unwrap());
+        // A readable ledger can still reject the late append. A directory is
+        // rejected before publication and is tested separately in ledger.rs.
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(&store.dir).unwrap();
+            std::fs::write(&store.ledger_file, b"").unwrap();
+            let mut permissions = store.ledger_file.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&store.ledger_file,permissions).unwrap();
+        }
+        #[cfg(not(windows))]
         std::fs::create_dir_all(&store.ledger_file).unwrap();
         let a = root.join("a.txt");
         let b = root.join("b.txt");
@@ -2233,9 +3249,13 @@ mod tool_tests {
             root.to_str().unwrap(),
         )
         .unwrap_err();
+        #[cfg(not(windows))]
+        assert!(error.message.contains("ledger unavailable before publication"));
+        #[cfg(windows)]
         assert!(error.message.contains("restored 2"), "{error}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "beta");
+        assert!(!store.transaction_file.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2369,7 +3389,10 @@ mod tool_tests {
         )
         .unwrap();
         assert_eq!(value["status"], json!("error"), "{rendered}");
-        assert!(rendered.contains("syntax errors"), "{rendered}");
+        assert!(
+            rendered.contains("ESYNTAX") && rendered.contains("code.rs:2:"),
+            "{rendered}"
+        );
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "fn main() {\n    let x = 1;\n}",
@@ -2399,6 +3422,36 @@ mod tool_tests {
             "{}",
             rendered
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn syntax_error_gate_rejects_new_errors_when_source_is_already_partial() {
+        let _lock = ledger::test_lock();
+        let root = temp_ws("syntax-delta");
+        setup_data_dir(&root);
+        let file = root.join("code.rs");
+        let original = "fn main() {\n    let old = ;\n    let good = 1;\n}";
+        std::fs::write(&file, original).unwrap();
+        let (value, rendered) = edit(
+            &edit_req(
+                &root,
+                json!({
+                    "path": file.to_string_lossy(),
+                    "steps": [{ "start": 3, "end": 3, "text": "    let added = ;" }],
+                    "reason": "test: add a syntax error beside an existing one",
+                }),
+            ),
+            root.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["status"], json!("error"), "{rendered}");
+        assert!(value["reason"].as_str().unwrap().contains("syntax error"));
+        assert!(value["reason"]
+            .as_str()
+            .unwrap()
+            .contains("edit introduces"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2688,13 +3741,13 @@ gamma RETURN delta",
     }
 
     #[test]
-    fn reason_is_required_and_unknown_step_fields_refuse() {
+    fn omitted_reason_stages_and_invalid_steps_refuse() {
         let _lock = ledger::test_lock();
         let root = temp_ws("params");
         setup_data_dir(&root);
         let file = root.join("e.txt");
         std::fs::write(&file, "x").unwrap();
-        let err = edit(
+        let (preview, _) = edit(
             &edit_req(
                 &root,
                 json!({
@@ -2704,13 +3757,10 @@ gamma RETURN delta",
             ),
             root.to_str().unwrap(),
         )
-        .unwrap_err();
-        assert_eq!(err.code, "EPARAM");
-        assert!(
-            err.message.contains("reason is required"),
-            "{}",
-            err.message
-        );
+        .unwrap();
+        assert_eq!(preview["status"], "staged");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        ledger::delete_ticket(preview["capsuleId"].as_str().unwrap());
         // A step the engine cannot infer fails as a step-level error value.
         let (value, rendered) = edit(
             &edit_req(
@@ -2770,9 +3820,8 @@ gamma RETURN delta",
                 &root,
                 json!({
                     "path": file.to_string_lossy(),
-                    "sourceSymbol": "target",
-                    "edit": "replace",
-                    "content": "function target() {\n  return 9;\n}",
+                    "steps": [{"symbol": "target", "operation":"replace",
+                    "text": "function target() {\n  return 9;\n}"}],
                     "reason": "test",
                 }),
             ),

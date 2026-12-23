@@ -8,18 +8,17 @@
 //! budget because it really is in the output.
 
 use crate::budget::{
-    response_bytes, truncate_line, text_bytes, V2Error, READ_BATCH_BYTES,
-    READ_MAX_LINES, READ_SOURCE_BYTES, READ_WINDOW_BYTES,
+    truncate_line, BatchBudget, V2Error, READ_LINE_MAX_CHARS, READ_MAX_LINES,
+    READ_SOURCE_BYTES, READ_WINDOW_BYTES,
 };
 use crate::guard::sha256_hex;
 use crate::lang;
-use crate::collect::Collector;
 use crate::symbol::Symbol;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::path::Path;
-use sha2::{Digest, Sha256};
 
 /// `<file>#<Symbol>` splits only when the head names a real file and the whole
 /// string does not: `a#b.txt` is a legal filename.
@@ -29,32 +28,61 @@ pub fn split_target(raw: &str) -> (String, Option<String>) {
         _ => return (raw.to_string(), None),
     };
     let whole = Path::new(raw);
-    if whole.is_file() { return (raw.to_string(), None); }
+    if whole.is_file() {
+        return (raw.to_string(), None);
+    }
     let head = &raw[..hash];
-    if !Path::new(head).is_file() { return (raw.to_string(), None); }
+    if !Path::new(head).is_file() {
+        return (raw.to_string(), None);
+    }
     (head.to_string(), Some(raw[hash + 1..].to_string()))
 }
 
 /// BOM-stripped, LF-normalized text with a strict UTF-8 gate (`sourceRead`).
 pub fn read_source(file: &str) -> Result<(String, String), V2Error> {
-    let meta = std::fs::metadata(file).map_err(|e| V2Error::eio(format!("stat {file}: {e}"), "check the path exists; reads take absolute paths"))?;
+    let meta = std::fs::metadata(file).map_err(|e| {
+        V2Error::eio(
+            format!("stat {file}: {e}"),
+            r#"check the workspace-relative path with files("src/*.ts")"#,
+        )
+    })?;
     if !meta.is_file() {
-        return Err(V2Error::eio(format!("not a file: {file}"), "pass a file path; directories are searched with forge_search"));
+        return Err(V2Error::eio(
+            format!("not a file: {file}"),
+            "pass a file path; directories are searched with forge_query search",
+        ));
     }
     if meta.len() > READ_SOURCE_BYTES {
         return Err(V2Error::epage(
             format!("{file} exceeds the {}-byte AST source cap", READ_SOURCE_BYTES),
-            "only AST symbol reading has this whole-file cap; omit symbol and use path with offset/limit for streaming text, or format=hex for binary",
+            r#"only AST symbol reading has this whole-file cap. Use read("a.ts:1-20") for text or read("a.bin", format="hex") for bytes"#,
         ));
     }
-    let bytes = std::fs::read(file).map_err(|e| V2Error::eio(format!("read {file}: {e}"), "retry; if it persists the file may be locked"))?;
+    let bytes = std::fs::read(file).map_err(|e| {
+        V2Error::eio(
+            format!("read {file}: {e}"),
+            "retry; if it persists the file may be locked",
+        )
+    })?;
     if bytes.contains(&0) {
-        return Err(V2Error::eparam(format!("{file} looks binary (NUL byte) — binary text is unsupported"), "use forge_read format=hex to inspect raw bytes without symbol selection"));
+        return Err(V2Error::eparam(
+            format!("{file} looks binary (NUL byte) — binary text is unsupported"),
+            r#"inspect raw bytes with read("a.bin", format="hex")"#,
+        ));
     }
-    let text = String::from_utf8(bytes.clone())
-        .map_err(|_| V2Error::eparam(format!("{file} is not valid UTF-8"), "use forge_read format=hex to inspect raw bytes without symbol selection"))?;
-    let text = normalize(&text);
-    Ok((text, sha256_hex(&bytes)))
+    let revision = sha256_hex(&bytes);
+    let text = String::from_utf8(bytes).map_err(|_| {
+        V2Error::eparam(
+            format!("{file} is not valid UTF-8"),
+            r#"inspect raw bytes with read("a.bin", format="hex")"#,
+        )
+    })?;
+    let text = if text.starts_with('\u{feff}') || text.contains('\r') {
+        normalize(&text)
+    } else {
+        text
+    };
+    Ok((text, revision))
 }
 
 /// `normalizeText`: strip the BOM, normalize line endings to LF.
@@ -75,16 +103,22 @@ pub fn resolve_symbol_exact<'a>(symbols: &'a [Symbol], name: &str) -> Result<&'a
         let qn = sym.qualified_name.replace("::", ".");
         if qn == dotted || sym.name == dotted {
             all.push(sym);
-            if qn == dotted { qualified.push(sym); }
+            if qn == dotted {
+                qualified.push(sym);
+            }
         }
     }
-    let found = if !qualified.is_empty() { qualified } else { all };
+    let found = if !qualified.is_empty() {
+        qualified
+    } else {
+        all
+    };
     match found.len() {
-        0 => Err(V2Error::eparam(format!("symbol not found: {name}"), "read the whole file and copy the exact qualified name, or use forge_symbols")),
+        0 => Err(V2Error::eparam(format!("symbol not found: {name}"), "read the whole file and copy the exact qualified name, or use forge_query symbols")),
         1 => Ok(found[0]),
         n => Err(V2Error::eparam(
             format!("ambiguous symbol ({n} matches)"),
-            "use forge_symbols view=outline and copy a unique qualified name; if names repeat, use line ranges for reads or start/end steps for edits",
+            "use forge_query outline and copy a unique qualified name; if names repeat, use line ranges for reads or start/end steps for edits",
         )),
     }
 }
@@ -92,43 +126,105 @@ pub fn resolve_symbol_exact<'a>(symbols: &'a [Symbol], name: &str) -> Result<&'a
 #[derive(Debug)]
 pub struct Window {
     pub text: String,
+    rendered: String,
+    first_clipped: Option<u64>,
     pub end_line: u64,
     /// The window ended on bytes, not on the requested line count.
     pub capped: bool,
 }
 
+/// Keep line numbers and truncation markers out of the source text exposed
+/// to filters, projections and edit clients.
+struct ReadLine {
+    number: u64,
+    text: String,
+    rendered: String,
+    clipped: bool,
+}
+
+impl ReadLine {
+    fn new(number: u64, raw: &str) -> Self {
+        let boundary = raw.char_indices().nth(READ_LINE_MAX_CHARS).map(|(i, _)| i);
+        Self {
+            number,
+            text: raw[..boundary.unwrap_or(raw.len())].to_owned(),
+            rendered: format!("{number}: {}", truncate_line(raw)),
+            clipped: boundary.is_some(),
+        }
+    }
+}
+
+impl Window {
+    fn from_lines(lines: impl IntoIterator<Item = ReadLine>, end_line: u64, capped: bool) -> Self {
+        let mut text = String::new();
+        let mut rendered = String::new();
+        let mut first_clipped = None;
+        for line in lines {
+            if !rendered.is_empty() {
+                text.push('\n');
+                rendered.push('\n');
+            }
+            if line.clipped {
+                first_clipped.get_or_insert(line.number);
+            }
+            text.push_str(&line.text);
+            rendered.push_str(&line.rendered);
+        }
+        Self { text, rendered, first_clipped, end_line, capped }
+    }
+}
+
 /// One window of numbered lines. Budget counts UTF-8 rendered bytes including
 /// the `N: ` prefix. The first line alone over budget is an EPAGE.
-pub fn read_window(text: &str, range_start: u64, range_end: u64, from: u64, limit: u64) -> Result<Window, V2Error> {
+#[cfg(test)]
+fn read_window(
+    text: &str,
+    range_start: u64,
+    range_end: u64,
+    from: u64,
+    limit: u64,
+) -> Result<Window, V2Error> {
     read_window_budget(text, range_start, range_end, from, limit, READ_WINDOW_BYTES)
 }
 
-fn read_window_budget(text: &str, range_start: u64, range_end: u64, from: u64, limit: u64, budget: usize) -> Result<Window, V2Error> {
+fn read_window_budget(
+    text: &str,
+    range_start: u64,
+    range_end: u64,
+    from: u64,
+    limit: u64,
+    budget: usize,
+) -> Result<Window, V2Error> {
     if range_end < range_start {
-        return Err(V2Error::eparam("selection range is empty", "check startLine <= endLine"));
+        return Err(V2Error::eparam(
+            "selection range is empty",
+            "check startLine <= endLine",
+        ));
     }
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut body: Vec<String> = Vec::new();
+    let mut body = Vec::new();
     let mut used = 0usize;
     let mut last_line = from.saturating_sub(1);
     let stop = range_end.min(from.saturating_add(limit.saturating_sub(1)));
     for line in from..=stop {
         let raw = lines.get((line - 1) as usize).copied().unwrap_or("");
-        let rendered = format!("{}: {}", line, truncate_line(raw));
+        let row = ReadLine::new(line, raw);
         let gap = usize::from(!body.is_empty());
-        let size = text_bytes(&rendered) + gap;
-        if used + size > budget { break; }
+        let size = row.rendered.len() + gap;
+        if used + size > budget {
+            break;
+        }
         used += size;
-        body.push(rendered);
+        body.push(row);
         last_line = line;
     }
     if body.is_empty() {
         return Err(V2Error::epage(
             format!("line {from} alone exceeds the {budget}-byte read body budget"),
-            "read it with forge_search content mode or a narrower line range",
+            "read it with forge_query search content mode or a narrower line range",
         ));
     }
-    Ok(Window { text: body.join("\n"), end_line: last_line, capped: last_line < stop })
+    Ok(Window::from_lines(body, last_line, last_line < stop))
 }
 
 // A read always hashes the complete raw stream, even when only its first line
@@ -142,10 +238,13 @@ fn same_identity(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        left.creation_time() == right.creation_time() && left.file_attributes() == right.file_attributes()
+        left.creation_time() == right.creation_time()
+            && left.file_attributes() == right.file_attributes()
     }
     #[cfg(not(any(unix, windows)))]
-    { left.created().ok() == right.created().ok() }
+    {
+        left.created().ok() == right.created().ok()
+    }
 }
 
 pub(crate) fn opened_identity(file: &std::fs::File) -> Result<(u64, u64), V2Error> {
@@ -160,52 +259,96 @@ pub(crate) fn opened_identity(file: &std::fs::File) -> Result<(u64, u64), V2Erro
         use std::os::windows::io::AsRawHandle;
         #[repr(C)]
         struct FileInformation {
-            attributes: u32, created: [u32; 2], accessed: [u32; 2], written: [u32; 2],
-            volume: u32, size_high: u32, size_low: u32, links: u32, index_high: u32, index_low: u32,
+            attributes: u32,
+            created: [u32; 2],
+            accessed: [u32; 2],
+            written: [u32; 2],
+            volume: u32,
+            size_high: u32,
+            size_low: u32,
+            links: u32,
+            index_high: u32,
+            index_low: u32,
         }
         #[link(name = "kernel32")]
         extern "system" {
-            fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut FileInformation) -> i32;
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut FileInformation,
+            ) -> i32;
         }
         let mut info: FileInformation = unsafe { std::mem::zeroed() };
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(V2Error::eio(format!("read file identity: {}", std::io::Error::last_os_error()), "retry the read"));
+            return Err(V2Error::eio(
+                format!("read file identity: {}", std::io::Error::last_os_error()),
+                "retry the read",
+            ));
         }
-        Ok((info.volume as u64, (info.index_high as u64) << 32 | info.index_low as u64))
+        Ok((
+            info.volume as u64,
+            (info.index_high as u64) << 32 | info.index_low as u64,
+        ))
     }
     #[cfg(not(any(unix, windows)))]
-    { let _ = file; Ok((0, 0)) }
+    {
+        let _ = file;
+        Ok((0, 0))
+    }
 }
 
-fn scan_bytes(file: &str, mut visit: impl FnMut(&[u8]) -> Result<(), V2Error>) -> Result<(String, u64), V2Error> {
-    let mut input = std::fs::File::open(file)
-        .map_err(|e| V2Error::eio(format!("open {file}: {e}"), "check the file exists and is readable"))?;
+fn scan_bytes(
+    file: &str,
+    mut visit: impl FnMut(&[u8]) -> Result<(), V2Error>,
+) -> Result<(String, u64), V2Error> {
+    let mut input = std::fs::File::open(file).map_err(|e| {
+        V2Error::eio(
+            format!("open {file}: {e}"),
+            "check the file exists and is readable",
+        )
+    })?;
     let before = input.metadata()?;
     let identity = opened_identity(&input)?;
     if !before.is_file() {
-        return Err(V2Error::eio(format!("not a file: {file}"), "pass a regular file path"));
+        return Err(V2Error::eio(
+            format!("not a file: {file}"),
+            "pass a regular file path",
+        ));
     }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0u64;
     loop {
-        let count = input.read(&mut buffer)
+        let count = input
+            .read(&mut buffer)
             .map_err(|e| V2Error::eio(format!("read {file}: {e}"), "retry the read"))?;
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         hasher.update(&buffer[..count]);
         bytes += count as u64;
         visit(&buffer[..count])?;
     }
     let after = input.metadata()?;
-    let current_file = std::fs::File::open(file)
-        .map_err(|e| V2Error::erev(format!("file disappeared or became unreadable during the read: {e}"), "retry the read"))?;
+    let current_file = std::fs::File::open(file).map_err(|e| {
+        V2Error::erev(
+            format!("file disappeared or became unreadable during the read: {e}"),
+            "retry the read",
+        )
+    })?;
     let current = current_file.metadata()?;
     if identity != opened_identity(&current_file)?
-        || bytes != before.len() || after.len() != before.len() || current.len() != before.len()
-        || !same_identity(&before, &after) || !same_identity(&before, &current)
+        || bytes != before.len()
+        || after.len() != before.len()
+        || current.len() != before.len()
+        || !same_identity(&before, &after)
+        || !same_identity(&before, &current)
         || after.modified().ok() != before.modified().ok()
-        || current.modified().ok() != before.modified().ok() {
-        return Err(V2Error::erev("file changed while streaming the read", "retry before combining this output with another page"));
+        || current.modified().ok() != before.modified().ok()
+    {
+        return Err(V2Error::erev(
+            "file changed while streaming the read",
+            "retry before combining this output with another page",
+        ));
     }
     Ok((format!("{:x}", hasher.finalize()), bytes))
 }
@@ -221,17 +364,43 @@ fn scan_text(file: &str, mut visit: impl FnMut(char)) -> Result<String, V2Error>
         let valid = match std::str::from_utf8(&pending) {
             Ok(_) => pending.len(),
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => return Err(V2Error::eparam(format!("{file} is not valid UTF-8"), "use forge_read format=hex to inspect the raw bytes")),
+            Err(_) => {
+                return Err(V2Error::eparam(
+                    format!("{file} is not valid UTF-8"),
+                    r#"inspect raw bytes with read("a.bin", format="hex")"#,
+                ))
+            }
         };
-        for ch in std::str::from_utf8(&pending[..valid]).expect("validated prefix").chars() {
+        for ch in std::str::from_utf8(&pending[..valid])
+            .expect("validated prefix")
+            .chars()
+        {
             if first {
                 first = false;
-                if ch == '\u{feff}' { continue; }
+                if ch == '\u{feff}' {
+                    continue;
+                }
             }
             if ch == '\0' {
-                return Err(V2Error::eparam(format!("{file} looks binary (NUL byte) — text view is unsupported"), "use forge_read format=hex to inspect the raw bytes"));
+                let mut magic = [0u8; 4];
+                let hint = if std::fs::File::open(file)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_ok()
+                    && crate::binary::detect_magic(&magic).is_some()
+                {
+                    r#"use read("a.exe", format="binary") to inspect sections/exports/imports or read("a.exe", format="hex") for raw bytes"#
+                } else {
+                    r#"inspect raw bytes with read("a.bin", format="hex")"#
+                };
+                return Err(V2Error::eparam(
+                    format!("{file} looks binary (NUL byte) — text view is unsupported"),
+                    hint,
+                ));
             }
-            if ch == '\n' && after_cr { after_cr = false; continue; }
+            if ch == '\n' && after_cr {
+                after_cr = false;
+                continue;
+            }
             after_cr = ch == '\r';
             visit(if after_cr { '\n' } else { ch });
         }
@@ -239,7 +408,10 @@ fn scan_text(file: &str, mut visit: impl FnMut(char)) -> Result<String, V2Error>
         Ok(())
     })?;
     if !pending.is_empty() {
-        return Err(V2Error::eparam(format!("{file} ends with incomplete UTF-8"), "use forge_read format=hex to inspect the raw bytes"));
+        return Err(V2Error::eparam(
+            format!("{file} ends with incomplete UTF-8"),
+            r#"inspect raw bytes with read("a.bin", format="hex")"#,
+        ));
     }
     Ok(revision)
 }
@@ -250,7 +422,7 @@ struct LineWindow {
     line: u64,
     prefix: String,
     prefix_chars: usize,
-    body: Vec<String>,
+    body: Vec<ReadLine>,
     used: usize,
     budget: usize,
     end: u64,
@@ -259,87 +431,256 @@ struct LineWindow {
 
 impl LineWindow {
     fn new(from: u64, limit: u64, budget: usize) -> Self {
-        Self { from, stop: from.saturating_add(limit - 1), line: 1, prefix: String::new(), prefix_chars: 0,
-            body: Vec::new(), used: 0, budget, end: from - 1, blocked: false }
+        Self {
+            from,
+            stop: from.saturating_add(limit - 1),
+            line: 1,
+            prefix: String::new(),
+            prefix_chars: 0,
+            body: Vec::new(),
+            used: 0,
+            budget,
+            end: from - 1,
+            blocked: false,
+        }
     }
     fn push(&mut self, ch: char) {
-        if ch == '\n' { self.finish_line(); self.line += 1; return; }
-        if !self.blocked && self.line >= self.from && self.line <= self.stop
-            && self.prefix_chars <= crate::budget::READ_LINE_MAX_CHARS {
+        if ch == '\n' {
+            self.finish_line();
+            self.line += 1;
+            return;
+        }
+        if !self.blocked
+            && self.line >= self.from
+            && self.line <= self.stop
+            && self.prefix_chars <= crate::budget::READ_LINE_MAX_CHARS
+        {
             self.prefix.push(ch);
             self.prefix_chars += 1;
         }
     }
     fn finish_line(&mut self) {
         if !self.blocked && self.line >= self.from && self.line <= self.stop {
-            let row = format!("{}: {}", self.line, truncate_line(&self.prefix));
-            let size = row.len() + usize::from(!self.body.is_empty());
+            let row = ReadLine::new(self.line, &self.prefix);
+            let size = row.rendered.len() + usize::from(!self.body.is_empty());
             if self.used + size <= self.budget {
                 self.used += size;
                 self.body.push(row);
                 self.end = self.line;
-            } else { self.blocked = true; }
+            } else {
+                self.blocked = true;
+            }
         }
         self.prefix.clear();
         self.prefix_chars = 0;
     }
 }
 
-fn stream_window(file: &str, from: u64, limit: u64, budget: usize) -> Result<(String, u64, Window), V2Error> {
+/// A bounded ring containing the requested trailing lines. The number of
+/// retained rows is bounded by both the requested count and the response byte
+/// budget, including the separators used when rendering the result.
+struct TailWindow {
+    limit: u64,
+    line: u64,
+    prefix: String,
+    prefix_chars: usize,
+    rows: VecDeque<ReadLine>,
+    used: usize,
+    budget: usize,
+}
+
+impl TailWindow {
+    fn new(limit: u64, budget: usize) -> Self {
+        Self {
+            limit,
+            line: 1,
+            prefix: String::new(),
+            prefix_chars: 0,
+            rows: VecDeque::new(),
+            used: 0,
+            budget,
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        if ch == '\n' {
+            self.finish_line();
+            self.line += 1;
+            return;
+        }
+        if self.prefix_chars <= crate::budget::READ_LINE_MAX_CHARS {
+            self.prefix.push(ch);
+            self.prefix_chars += 1;
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let row = ReadLine::new(self.line, &self.prefix);
+        self.used += row.rendered.len() + usize::from(!self.rows.is_empty());
+        self.rows.push_back(row);
+        self.prefix.clear();
+        self.prefix_chars = 0;
+
+        while self.rows.len() as u64 > self.limit || self.used > self.budget {
+            let Some(removed) = self.rows.pop_front() else {
+                break;
+            };
+            self.used = self.used.saturating_sub(removed.rendered.len());
+            if !self.rows.is_empty() {
+                self.used = self.used.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn stream_tail(
+    file: &str,
+    limit: u64,
+    budget: usize,
+) -> Result<(String, u64, u64, Window), V2Error> {
+    let mut rows = TailWindow::new(limit, budget);
+    let revision = scan_text(file, |ch| rows.push(ch))?;
+    rows.finish_line(); // Empty files and trailing newlines each retain an empty line.
+    if rows.rows.is_empty() {
+        return Err(V2Error::epage(
+            "one displayed line exceeds the read output budget",
+            "shorten the path or request fewer trailing lines",
+        ));
+    }
+
+    let total = rows.line;
+    let expected_start = total.saturating_sub(limit).saturating_add(1).max(1);
+    let start = rows.rows.front().map(|row| row.number).unwrap_or(total);
+    let window = Window::from_lines(rows.rows, total, start > expected_start);
+    Ok((revision, total, start, window))
+}
+
+fn stream_window(
+    file: &str,
+    from: u64,
+    limit: u64,
+    budget: usize,
+) -> Result<(String, u64, Window), V2Error> {
     let mut rows = LineWindow::new(from, limit, budget);
     let revision = scan_text(file, |ch| rows.push(ch))?;
     rows.finish_line(); // Empty files and a trailing newline each retain an empty line.
     if rows.body.is_empty() && from <= rows.line {
-        return Err(V2Error::epage("one displayed line exceeds the read output budget", "shorten the path or selected range"));
+        return Err(V2Error::epage(
+            "one displayed line exceeds the read output budget",
+            "shorten the path or selected range",
+        ));
     }
-    let window = Window { text: rows.body.join("\n"), end_line: rows.end, capped: rows.end < rows.stop.min(rows.line) };
+    let window = Window::from_lines(rows.body, rows.end, rows.end < rows.stop.min(rows.line));
     Ok((revision, rows.line, window))
 }
 
-fn symbol_range(file: &str, text: &str, name: &str) -> Result<(u64, u64, String), V2Error> {
-    let language = lang::detect_lang(file).filter(|l| lang::supported(l)).ok_or_else(|| {
-        V2Error::eparam(format!("unsupported language for symbol reading: {}", filename_of(file)), "use a line range instead")
-    })?;
-    let (symbols, partial) = Collector::extract(text, language);
-    if partial {
-        return Err(V2Error::eparam("source has syntax errors; exact symbol selection refused", "fix or read the file with a line range"));
+fn symbol_range(
+    file: &str,
+    name: &str,
+    batch: Option<&mut crate::semantic_index::Batch>,
+) -> Result<
+    (
+        std::sync::Arc<crate::source_index::Summary>,
+        u64,
+        u64,
+        String,
+    ),
+    V2Error,
+> {
+    let language = lang::detect_lang(file)
+        .filter(|l| lang::supported(l))
+        .ok_or_else(|| {
+            V2Error::eparam(
+                format!(
+                    "unsupported language for symbol reading: {}",
+                    filename_of(file)
+                ),
+                "use a line range instead",
+            )
+        })?;
+    let parsed = match batch {
+        Some(cache) => cache.load(&Path::new(file).canonicalize()?, language, false)?.0,
+        None => crate::source_index::load(Path::new(file), language)?.summary.clone(),
+    };
+    if parsed.partial {
+        return Err(V2Error::eparam(
+            "source has syntax errors; exact symbol selection refused",
+            "fix or read the file with a line range",
+        ));
     }
-    let resolved = resolve_symbol_exact(&symbols, name)?;
-    Ok((resolved.comment_start_line.unwrap_or(resolved.start_line) as u64,
-        (resolved.end_line as u64).min(text.split('\n').count() as u64), resolved.qualified_name.clone()))
+    let resolved = resolve_symbol_exact(&parsed.symbols, name)?;
+    let start = resolved.comment_start_line.unwrap_or(resolved.start_line) as u64;
+    let end = (resolved.end_line as u64).min(parsed.source.split('\n').count() as u64);
+    let qualified = resolved.qualified_name.clone();
+    Ok((parsed, start, end, qualified))
 }
 
 fn rel_path(root: Option<&str>, path: &str) -> String {
-    let Some(root) = root else { return path.to_string() };
-    let norm = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-    let root_norm = root.replace('/', std::path::MAIN_SEPARATOR_STR);
-    let root_norm = root_norm.trim_end_matches(['/', '\\']);
-    match norm.strip_prefix(&format!("{root_norm}")) {
-        Some(rest) if rest.starts_with(['/', '\\']) || rest.is_empty() => {
-            let rel = rest.trim_start_matches(['/', '\\']);
-            if rel.is_empty() { path.to_string() } else { rel.to_string() }
-        }
-        _ => path.to_string(),
-    }
+    let Some(root) = root else {
+        return path.to_string();
+    };
+    let file = Path::new(path);
+    file.strip_prefix(root).unwrap_or(file).to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 /// Mode tag the caller's request resolves to.
 #[derive(Debug)]
 pub enum ReadMode {
     /// path (+offset/limit, optional symbol).
-    Single { path: String, symbol: Option<String>, offset: Option<u64>, limit: Option<u64>, view: String },
+    Single {
+        path: String,
+        symbol: Option<String>,
+        offset: Option<u64>,
+        limit: Option<u64>,
+        tail: Option<u64>,
+        view: String,
+    },
     /// files:[{path, symbol?, startLine?, endLine?}] with an optional cursor.
-    Many { files: Value, cursor: Option<String> },
+    Many {
+        files: Value,
+        cursor: Option<String>,
+    },
 }
 
-/// Parse a read request into a mode (src/tools-read-file.ts hygiene: `files`
-/// and `cursor` decide their own mode).
+/// Validate before looking up a cursor or reading any file. Batch selections
+/// already carry their own coordinates, including on continuation pages.
+pub(crate) fn validate_batch_args(args: &Map<String, Value>) -> Result<(), V2Error> {
+    if !args.contains_key("files") && !args.contains_key("cursor") {
+        return Ok(());
+    }
+    if args.contains_key("files") && args.contains_key("cursor") {
+        return Err(V2Error::eparam(
+            "continuation requires cursor alone",
+            r#"resume with read(cursor="...")"#,
+        ));
+    }
+    for key in ["offset", "limit", "path", "target", "symbol", "#", "tail", "view",
+                "revision", "charOffset", "encoding", "headerMode", "header", "sheet"] {
+        if args.contains_key(key) {
+            return Err(V2Error::eparam(
+                format!("{key} applies to a single path only, not a batch or cursor"),
+                r#"use read(["a.ts:50","b.ts:1-20"]) for per-file ranges or read(cursor="...") alone to continue"#,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a read request into a mode.
 pub fn parse_request(req: &Value) -> Result<ReadMode, V2Error> {
     // `#` is the spec §2 alias field for the symbol selection (`"#":"Symbol"?`),
     // equivalent to an inline `path#Symbol`.
-    let allowed = ["path", "symbol", "#", "offset", "limit", "view", "files", "cursor", "root", "id", "method"];
+    let allowed = [
+        "path", "symbol", "#", "offset", "limit", "tail", "view", "files", "cursor", "root", "id",
+        "method",
+    ];
     if let Some(object) = req.as_object() {
-        let foreign: Vec<&String> = object.keys().filter(|k| !allowed.contains(&k.as_str())).collect();
+        validate_batch_args(object)?;
+        let foreign: Vec<&String> = object
+            .keys()
+            .filter(|k| !allowed.contains(&k.as_str()))
+            .collect();
         if let Some(key) = foreign.first() {
             return Err(V2Error::eparam(
                 format!("parameter \"{key}\" is not used by read; pass path (+offset/limit), files, or cursor alone"),
@@ -347,43 +688,102 @@ pub fn parse_request(req: &Value) -> Result<ReadMode, V2Error> {
             ));
         }
     }
-    let cursor = req.get("cursor").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let files = req.get("files").filter(|f| f.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    let cursor = req
+        .get("cursor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let files = req
+        .get("files")
+        .filter(|f| f.as_array().map(|a| !a.is_empty()).unwrap_or(false));
     let view = match req.get("view") {
         None => "text",
         Some(Value::String(view)) if view == "text" || view == "hex" => view,
-        _ => return Err(V2Error::eparam("view must be text or hex", "omit view for UTF-8 text")),
-    };
-    if (cursor.is_some() || files.is_some()) && req.get("view").is_some() {
-        return Err(V2Error::eparam("view applies to a single path only", "batch reads use UTF-8 text or symbol selections"));
-    }
-    if let Some(cursor) = cursor {
-        if files.is_some() {
-            return Err(V2Error::eparam("continuation requires cursor alone", "drop files when resuming with cursor"));
+        _ => {
+            return Err(V2Error::eparam(
+                "view must be text or hex",
+                "omit view for UTF-8 text",
+            ))
         }
-        return Ok(ReadMode::Many { files: Value::Null, cursor: Some(cursor.to_string()) });
+    };
+    if let Some(cursor) = cursor {
+        return Ok(ReadMode::Many {
+            files: Value::Null,
+            cursor: Some(cursor.to_string()),
+        });
     }
     if let Some(files) = files {
-        return Ok(ReadMode::Many { files: files.clone(), cursor: None });
+        return Ok(ReadMode::Many {
+            files: files.clone(),
+            cursor: None,
+        });
     }
-    let raw = req.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let raw = req
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     if raw.is_empty() {
-        return Err(V2Error::eparam("path or files is required", "pass path (+offset/limit), path#Symbol, or files:[{path,...}]"));
+        return Err(V2Error::eparam(
+            "path or files is required",
+            r#"use read("a.ts:1-20") or read(["a.ts:1-20","b.ts#render"])"#,
+        ));
     }
     let (file, hash_symbol) = split_target(raw);
-    let explicit = req.get("symbol").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let hash_field = req.get("#").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let symbol = explicit.or(hash_field).or(hash_symbol.as_deref()).map(String::from);
+    let explicit = req
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hash_field = req
+        .get("#")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let symbol = explicit
+        .or(hash_field)
+        .or(hash_symbol.as_deref())
+        .map(String::from);
     let integer = |key: &str| -> Result<Option<u64>, V2Error> {
-        req.get(key).map(|value| value.as_u64().filter(|n| *n >= 1).ok_or_else(||
-            V2Error::eparam(format!("{key} must be a positive integer"), format!("use {key}>=1")))).transpose()
+        req.get(key)
+            .map(|value| {
+                value.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                    V2Error::eparam(
+                        format!("{key} must be a positive integer"),
+                        format!("use {key}>=1"),
+                    )
+                })
+            })
+            .transpose()
     };
     let offset = integer("offset")?;
     let limit = integer("limit")?;
-    if view == "hex" && symbol.is_some() {
-        return Err(V2Error::eparam("hex view cannot select a symbol", "drop symbol or use view=text"));
+    let tail = integer("tail")?;
+    if tail.is_some() && (offset.is_some() || limit.is_some() || symbol.is_some()) {
+        return Err(V2Error::eparam(
+            "tail cannot be combined with offset, limit, or symbol",
+            "use tail alone for the last lines, or use offset/limit for a line range",
+        ));
     }
-    Ok(ReadMode::Single { path: file, symbol, offset, limit, view: view.to_string() })
+    if view == "hex" && symbol.is_some() {
+        return Err(V2Error::eparam(
+            "hex view cannot select a symbol",
+            r#"omit symbol or use read("a.ts#render", format="text")"#,
+        ));
+    }
+    if view == "hex" && tail.is_some() {
+        return Err(V2Error::eparam(
+            "hex view cannot select trailing text lines",
+            r#"omit tail or use read("a.ts", tail=10, format="text")"#,
+        ));
+    }
+    Ok(ReadMode::Single {
+        path: file,
+        symbol,
+        offset,
+        limit,
+        tail,
+        view: view.to_string(),
+    })
 }
 
 fn read_item_value(base: Map<String, Value>) -> Value {
@@ -391,29 +791,82 @@ fn read_item_value(base: Map<String, Value>) -> Value {
 }
 
 /// One window of a single file, plus the symbol range when one was selected.
-pub fn read_one_file(file: &str, symbol: Option<&str>, offset: Option<u64>, limit: Option<u64>, root: Option<&str>) -> Result<(Value, String), V2Error> {
+pub fn read_one_file(
+    file: &str,
+    symbol: Option<&str>,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    root: Option<&str>,
+) -> Result<(Value, String), V2Error> {
+    read_one_file_mode(file, symbol, offset, limit, None, root)
+}
+
+pub fn read_one_file_tail(
+    file: &str,
+    tail: u64,
+    root: Option<&str>,
+) -> Result<(Value, String), V2Error> {
+    read_one_file_mode(file, None, None, None, Some(tail), root)
+}
+
+fn read_one_file_mode(
+    file: &str,
+    symbol: Option<&str>,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    tail: Option<u64>,
+    root: Option<&str>,
+) -> Result<(Value, String), V2Error> {
     let requested_limit = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
-    if requested_limit == 0 || offset == Some(0) {
-        return Err(V2Error::eparam("offset and limit must be positive integers", "use offset>=1 and limit>=1"));
+    if requested_limit == 0 || offset == Some(0) || tail == Some(0) {
+        return Err(V2Error::eparam(
+            "offset, limit, and tail must be positive integers",
+            "use offset>=1, limit>=1, or tail>=1",
+        ));
     }
     let shown_path = rel_path(root, file);
-    let (revision, range_start, range_end, symbol_name, window) = if let Some(name) = symbol {
-        if offset.is_some() || limit.is_some() {
-            return Err(V2Error::eparam("symbol selects its own range; drop offset and limit", "re-send with symbol alone"));
-        }
-        let (text, revision) = read_source(file)?;
-        let (start, end, qualified) = symbol_range(file, &text, name)?;
-        let overhead = shown_path.len() + qualified.len() + 512;
-        let window = read_window_budget(&text, start, end, start, requested_limit, READ_WINDOW_BYTES.saturating_sub(overhead))?;
-        (revision, start, end, Some(qualified), window)
-    } else {
-        let from = offset.unwrap_or(1);
-        let (revision, total, window) = stream_window(file, from, requested_limit,
-            READ_WINDOW_BYTES.saturating_sub(shown_path.len() + 512))?;
-        (revision, 1, total, None, window)
-    };
+    let (revision, range_start, range_end, file_lines, symbol_name, window, tail_start) =
+        if let Some(name) = symbol {
+            if offset.is_some() || limit.is_some() || tail.is_some() {
+                return Err(V2Error::eparam(
+                    "symbol selects its own range; drop offset, limit, and tail",
+                    "re-send with symbol alone",
+                ));
+            }
+            let mut batch = root.and_then(|r| Path::new(r).canonicalize().ok())
+                .map(|r|crate::semantic_index::Batch::new(&r));
+            let (parsed, start, end, qualified) = symbol_range(file, name, batch.as_mut())?;
+            let text = parsed.source.as_str();
+            let revision = parsed.revision.clone();
+            let overhead = shown_path.len() + qualified.len() + 512;
+            let window = read_window_budget(
+                &text,
+                start,
+                end,
+                start,
+                requested_limit,
+                READ_WINDOW_BYTES.saturating_sub(overhead),
+            )?;
+            (revision, start, end, text.split('\n').count() as u64, Some(qualified), window, None)
+        } else if let Some(tail) = tail {
+            let (revision, total, start, window) = stream_tail(
+                file,
+                tail,
+                READ_WINDOW_BYTES.saturating_sub(shown_path.len() + 512),
+            )?;
+            (revision, 1, total, total, None, window, Some(start))
+        } else {
+            let from = offset.unwrap_or(1);
+            let (revision, total, window) = stream_window(
+                file,
+                from,
+                requested_limit,
+                READ_WINDOW_BYTES.saturating_sub(shown_path.len() + 512),
+            )?;
+            (revision, 1, total, total, None, window, None)
+        };
     let total = range_end - range_start + 1;
-    let from = offset.unwrap_or(range_start);
+    let from = tail_start.unwrap_or_else(|| offset.unwrap_or(range_start));
     // Past the last line is a finished read, not an error.
     if from > range_end {
         let rendered = format!(
@@ -421,54 +874,105 @@ pub fn read_one_file(file: &str, symbol: Option<&str>, offset: Option<u64>, limi
         );
         let value = json!({
             "items": [], "complete": true, "total": total, "snapshot": revision,
+            "fileLines": file_lines, "eof": true, "displayTruncated": false,
             "symbol": symbol_name,
         });
         return Ok((value, rendered));
     }
-    let complete = window.end_line >= range_end;
+    // An explicit range can be complete before EOF. Only the unserved
+    // portion of this selection should prompt the caller to continue.
+    let requested_end = limit.map_or(range_end, |n| from.saturating_add(n - 1).min(range_end));
+    let remaining = window.end_line < requested_end;
+    let eof = window.end_line == file_lines;
+    let clipped = window.first_clipped.is_some();
+    let complete = !remaining && !window.capped && !clipped;
     let mut item = Map::new();
     item.insert("path".into(), json!(shown_path));
     item.insert("revision".into(), json!(revision));
     item.insert("startLine".into(), json!(from));
     item.insert("endLine".into(), json!(window.end_line));
     item.insert("total".into(), json!(total));
+    item.insert("fileLines".into(), json!(file_lines));
+    item.insert("eof".into(), json!(eof));
+    item.insert("displayTruncated".into(), json!(clipped));
     item.insert("text".into(), json!(window.text));
     item.insert("complete".into(), json!(complete));
-    if window.capped { item.insert("capped".into(), json!(true)); }
-    if let Some(sym) = &symbol_name { item.insert("symbol".into(), json!(sym)); }
+    if window.capped || remaining {
+        item.insert("capped".into(), json!(true));
+    }
+    if let Some(sym) = &symbol_name {
+        item.insert("symbol".into(), json!(sym));
+    }
 
     let mut lines = vec![
         format!("<path>{shown_path}</path>"),
         "<type>file</type>".to_string(),
         "<content>".to_string(),
-        window.text.clone(),
+        window.rendered,
         String::new(),
     ];
-    if window.capped {
-        lines.push(format!("(Output capped. Showing lines {}-{}. Use offset={} to continue.)", from, window.end_line, window.end_line + 1));
-    } else if !complete {
-        lines.push(format!("(Showing lines {}-{} of {total}. Use offset={} to continue.)", from, window.end_line, window.end_line + 1));
+    let mut notes = Vec::new();
+    if let Some(line) = window.first_clipped {
+        let selection = json!([format!("{shown_path}:{line}")]);
+        let note = format!("Text clipped at {READ_LINE_MAX_CHARS} characters per line. First clipped line {line}. Read it in full with read({selection}).");
+        // Avoid repeating a very long or heavily escaped path in a receipt.
+        let note = if note.len() <= 256 { note } else {
+            format!(r#"Text clipped at {READ_LINE_MAX_CHARS} characters per line. Use read(["file:{line}"]) with this path for the first clipped line."#)
+        };
+        lines.push(note.clone());
+        notes.push(note);
+    }
+    if window.capped || remaining {
+        if tail.is_some() {
+            lines.push(format!(
+                "(Tail output capped. Showing trailing lines {}-{} of {total}.)",
+                from, window.end_line
+            ));
+        } else {
+            lines.push(format!(
+                "(Output capped. Showing lines {}-{}. Use offset={} to continue.)",
+                from,
+                window.end_line,
+                window.end_line + 1
+            ));
+        }
     } else if let Some(sym) = &symbol_name {
-        lines.push(format!("(Symbol {sym}: lines {}-{} of {total}.)", from, window.end_line));
+        lines.push(format!(
+            "(Symbol {sym}: lines {}-{} of {file_lines}.)",
+            from, window.end_line
+        ));
+    } else if !eof {
+        lines.push(format!("(Requested lines {from}-{} of {file_lines}.)", window.end_line));
     } else {
         lines.push(format!("(End of file - total {total} lines)"));
     }
     lines.push("</content>".to_string());
     lines.push(format!("[revision={revision}]"));
-    let mut value = json!({ "items": [read_item_value(item)], "complete": complete, "total": total, "snapshot": revision, "symbol": symbol_name });
-    // Page-level continuation: the old ff_read page carried nextOffset on an
-    // incomplete page; the harness continues with it directly.
-    if !complete {
-        value.as_object_mut().unwrap().insert("nextOffset".into(), json!(window.end_line + 1));
+    let mut value = json!({ "items": [read_item_value(item)], "complete": complete, "total": total,
+        "snapshot": revision, "symbol": symbol_name, "fileLines": file_lines,
+        "eof": eof, "displayTruncated": clipped, "notes": notes });
+    if remaining {
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("nextOffset".into(), json!(window.end_line + 1));
     }
     Ok((value, lines.join("\n")))
 }
 
-fn read_hex(file: &str, offset: Option<u64>, limit: Option<u64>, root: Option<&str>) -> Result<(Value, String), V2Error> {
+fn read_hex(
+    file: &str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    root: Option<&str>,
+) -> Result<(Value, String), V2Error> {
     let from = offset.unwrap_or(1);
     let limit = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
     if from == 0 || limit == 0 {
-        return Err(V2Error::eparam("offset and limit must be positive integers", "hex offsets are 1-based 16-byte rows"));
+        return Err(V2Error::eparam(
+            "offset and limit must be positive integers",
+            "hex offsets are 1-based 16-byte rows",
+        ));
     }
     let shown_path = rel_path(root, file);
     let budget = READ_WINDOW_BYTES.saturating_sub(shown_path.len() + 512);
@@ -481,44 +985,93 @@ fn read_hex(file: &str, offset: Option<u64>, limit: Option<u64>, root: Option<&s
     let mut end = from - 1;
     let mut blocked = false;
     let mut emit = |bytes: &[u8], number: u64| {
-        if blocked || number < from || number > stop { return; }
-        let hex = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ");
-        let ascii: String = bytes.iter().map(|byte| if (32..=126).contains(byte) { *byte as char } else { '.' }).collect();
+        if blocked || number < from || number > stop {
+            return;
+        }
+        let hex = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = bytes
+            .iter()
+            .map(|byte| {
+                if (32..=126).contains(byte) {
+                    *byte as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
         let text = format!("{number}: {:016x}  {hex:<47}  |{ascii}|", (number - 1) * 16);
         let size = text.len() + usize::from(!rows.is_empty());
-        if used + size <= budget { used += size; end = number; rows.push(text); }
-        else { blocked = true; }
+        if used + size <= budget {
+            used += size;
+            end = number;
+            rows.push(text);
+        } else {
+            blocked = true;
+        }
     };
     let (revision, bytes) = scan_bytes(file, |chunk| {
         for byte in chunk {
             row[filled] = *byte;
             filled += 1;
-            if filled == 16 { emit(&row, row_number); row_number += 1; filled = 0; }
+            if filled == 16 {
+                emit(&row, row_number);
+                row_number += 1;
+                filled = 0;
+            }
         }
         Ok(())
     })?;
-    if filled > 0 { emit(&row[..filled], row_number); }
+    if filled > 0 {
+        emit(&row[..filled], row_number);
+    }
     drop(emit);
     let total = bytes.div_ceil(16);
     if rows.is_empty() && from <= total {
-        return Err(V2Error::epage("one hex row exceeds the read output budget", "shorten the path"));
+        return Err(V2Error::epage(
+            "one hex row exceeds the read output budget",
+            "shorten the path",
+        ));
     }
     let complete = from > total || end >= total;
     let text = rows.join("\n");
-    let items = if rows.is_empty() { vec![] } else { vec![json!({
-        "path": shown_path, "revision": revision, "view": "hex", "startLine": from,
-        "endLine": end, "total": total, "text": text, "complete": complete,
-    })] };
-    let footer = if complete { format!("End of file - total {total} hex rows ({bytes} bytes)") }
-        else { format!("Showing hex rows {from}-{end} of {total}. Use format=hex offset={} to continue.", end + 1) };
+    let items = if rows.is_empty() {
+        vec![]
+    } else {
+        vec![json!({
+            "path": shown_path, "revision": revision, "view": "hex", "startLine": from,
+            "endLine": end, "total": total, "text": text, "complete": complete,
+        })]
+    };
+    let footer = if complete {
+        format!("End of file - total {total} hex rows ({bytes} bytes)")
+    } else {
+        format!(
+            r#"Showing hex rows {from}-{end} of {total}. Continue with read({}, format="hex", offset={})."#,
+            json!(shown_path),
+            end + 1
+        )
+    };
     let rendered = format!("<path>{shown_path}</path>\n<type>hex</type>\n<content>\n{text}\n\n({footer})\n</content>\n[revision={revision}]");
-    let mut value = json!({ "items": items, "complete": complete, "total": total, "snapshot": revision });
-    if !complete { value.as_object_mut().unwrap().insert("nextOffset".into(), json!(end + 1)); }
+    let mut value =
+        json!({ "items": items, "complete": complete, "total": total, "snapshot": revision });
+    if !complete {
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("nextOffset".into(), json!(end + 1));
+    }
     Ok((value, rendered))
 }
 
 fn filename_of(path: &str) -> String {
-    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -545,25 +1098,52 @@ pub struct BatchState {
 
 /// Validate `files` into selections (src/read-many.ts selectionsOf).
 pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
-    let arr = value.as_array().ok_or_else(|| V2Error::eparam("files must be an array of selections", "files:[{path,...}], 1-20 entries"))?;
+    let arr = value.as_array().ok_or_else(|| {
+        V2Error::eparam(
+            "files must be an array of selections",
+            r#"use read(["a.ts:1-20","b.ts#render"]) with 1-20 selections"#,
+        )
+    })?;
     if arr.is_empty() || arr.len() > 20 {
-        return Err(V2Error::eparam("files must contain 1-20 selections", "split the batch"));
+        return Err(V2Error::eparam(
+            "files must contain 1-20 selections",
+            "split the batch",
+        ));
     }
     let mut out = Vec::with_capacity(arr.len());
     for (index, sel) in arr.iter().enumerate() {
-        let obj = sel.as_object().ok_or_else(|| V2Error::eparam("each selection must be an object", "files:[{path,...}]"))?;
-        let path = obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let obj = sel.as_object().ok_or_else(|| {
+            V2Error::eparam("invalid batch selection", r#"use read(["a.ts:1-20","b.ts#render"])"#)
+        })?;
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
         if path.is_empty() || path.len() > 2048 {
-            return Err(V2Error::eparam("each selection needs a path (max 2048 characters)", "check the files list"));
+            return Err(V2Error::eparam(
+                "each selection needs a path (max 2048 characters)",
+                "check the files list",
+            ));
         }
         for key in obj.keys() {
             if !["path", "symbol", "startLine", "endLine"].contains(&key.as_str()) {
-                return Err(V2Error::eparam(format!("unknown selection field: {key}"), "selections take path, symbol, startLine, endLine"));
+                return Err(V2Error::eparam(
+                    format!("unknown selection field: {key}"),
+                    "selections take path, symbol, startLine, endLine",
+                ));
             }
         }
         let symbol = match obj.get("symbol") {
-            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 512 => Some(s.trim().to_string()),
-            Some(Value::String(_)) => return Err(V2Error::eparam("invalid symbol", "symbol must be a nonempty exact qualified name (max 512 chars)")),
+            Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 512 => {
+                Some(s.trim().to_string())
+            }
+            Some(Value::String(_)) => {
+                return Err(V2Error::eparam(
+                    "invalid symbol",
+                    "symbol must be a nonempty exact qualified name (max 512 chars)",
+                ))
+            }
             Some(_) => return Err(V2Error::eparam("invalid symbol", "symbol must be a string")),
             None => None,
         };
@@ -571,14 +1151,20 @@ pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
         for (i, key) in ["startLine", "endLine"].iter().enumerate() {
             if let Some(n) = obj.get(*key) {
                 let n = n.as_u64().filter(|v| *v >= 1).ok_or_else(|| {
-                    V2Error::eparam("line numbers must be positive integers", format!("check {key}"))
+                    V2Error::eparam(
+                        "line numbers must be positive integers",
+                        format!("check {key}"),
+                    )
                 })?;
                 lines[i] = Some(n);
             }
         }
         let (start_line, end_line) = (lines[0], lines[1]);
         if symbol.is_some() && (start_line.is_some() || end_line.is_some()) {
-            return Err(V2Error::eparam("symbol and line range are mutually exclusive", "drop one of them"));
+            return Err(V2Error::eparam(
+                "symbol and line range are mutually exclusive",
+                "drop one of them",
+            ));
         }
         if let (Some(s), Some(e)) = (start_line, end_line) {
             if e < s {
@@ -588,26 +1174,46 @@ pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
                 ));
             }
         }
-        out.push(Selection { path: path.to_string(), symbol, start_line, end_line });
+        out.push(Selection {
+            path: path.to_string(),
+            symbol,
+            start_line,
+            end_line,
+        });
     }
     Ok(out)
 }
 
 /// Build exactly the two channels budgeted by the batch reader.
-fn batch_page(items: &[Value], parts: &[String], total: usize, snapshot: &str, complete: bool, cursor: Option<&str>, failed: usize) -> (Value, String) {
-    let mut value = json!({ "items": items, "complete": complete, "total": total, "snapshot": snapshot,
-        "failed": failed, "successComplete": complete && failed == 0 });
-    let state = if complete { "complete" } else { "incomplete" };
-    let continuation = match cursor {
-        Some(id) => {
-            value.as_object_mut().unwrap().insert("nextCursor".into(), json!(id));
-            format!("; cursor={id}")
-        }
-        None => String::new(),
-    };
-    let rendered = format!("{}\n[{state}{continuation}; snapshot={snapshot}{}]", parts.join("\n"),
-        if failed == 0 { String::new() } else { format!("; failed={failed}; retry failed selections with files") });
+fn batch_page(
+    items: &[Value],
+    parts: &[String],
+    total: usize,
+    snapshot: &str,
+    page_complete: bool,
+    cursor: Option<&str>,
+    failed: usize,
+) -> (Value, String) {
+    let success = page_complete && failed == 0;
+    let mut value = json!({ "items": items, "complete": success, "pageComplete": page_complete,
+        "total": total, "snapshot": snapshot, "failed": failed, "successComplete": success });
+    if let Some(id) = cursor {
+        value["nextCursor"] = json!(id);
+    }
+    let rendered = format!("{}\n{}", batch_header(&value), parts.join("\n"));
     (value, rendered)
+}
+
+fn batch_header(value: &Value) -> String {
+    let delivered = value["items"].as_array().into_iter().flatten()
+        .filter(|item| item.get("error").is_none()).count();
+    let failed = value["failed"].as_u64().unwrap_or(0);
+    let more = value["pageComplete"] == false;
+    let retry = if failed > 0 { ", retry only failed selections" } else { "" };
+    let resume = value["nextCursor"].as_str()
+        .map(|id| format!(r#", continue with read(cursor="{id}")"#)).unwrap_or_default();
+    format!("[batch deliveredThisPage={delivered}, failed={failed}, more={more}{resume}{retry}, snapshot={}]",
+        value["snapshot"].as_str().unwrap_or_default())
 }
 
 /// Character paging remains lossless for batch reads. Only the requested
@@ -619,70 +1225,123 @@ struct SelectedChars {
     offset: usize,
     total: usize,
     fragment: String,
-    kept: usize,
 }
 
 impl SelectedChars {
     fn new(start: u64, end: u64, offset: usize) -> Self {
-        Self { start, end, line: 1, offset, total: 0, fragment: String::new(), kept: 0 }
+        Self {
+            start,
+            end,
+            line: 1,
+            offset,
+            total: 0,
+            fragment: String::new(),
+        }
     }
     fn push(&mut self, ch: char) {
-        let selected = self.line >= self.start && self.line <= self.end
+        let selected = self.line >= self.start
+            && self.line <= self.end
             && (ch != '\n' || self.line < self.end);
         if selected {
-            if self.total >= self.offset && self.kept < READ_BATCH_BYTES {
+            if self.total >= self.offset && self.fragment.len() < READ_WINDOW_BYTES {
                 self.fragment.push(ch);
-                self.kept += 1;
             }
             self.total += 1;
         }
-        if ch == '\n' { self.line += 1; }
+        if ch == '\n' {
+            self.line += 1;
+        }
     }
 }
 
 struct SelectionRead {
+    path: String,
     revision: String,
+    file_lines: u64,
     start_line: u64,
     end_line: u64,
     total: usize,
     fragment: String,
 }
 
-fn read_selection(selection: &Selection, offset: usize) -> Result<SelectionRead, V2Error> {
+fn read_selection(selection: &Selection, offset: usize, batch: Option<&mut crate::semantic_index::Batch>) -> Result<SelectionRead, V2Error> {
     let (revision, selected) = if let Some(name) = &selection.symbol {
-        let (text, revision) = read_source(&selection.path)?;
-        let (start, end, _) = symbol_range(&selection.path, &text, name)?;
+        let (parsed, start, end, _) = symbol_range(&selection.path, name, batch)?;
+        let text = parsed.source.as_str();
+        let revision = parsed.revision.clone();
         let mut selected = SelectedChars::new(start, end, offset);
-        for ch in text.chars() { selected.push(ch); }
+        for ch in text.chars() {
+            selected.push(ch);
+        }
         (revision, selected)
     } else {
-        let mut selected = SelectedChars::new(selection.start_line.unwrap_or(1), selection.end_line.unwrap_or(u64::MAX), offset);
+        let mut selected = SelectedChars::new(
+            selection.start_line.unwrap_or(1),
+            selection.end_line.unwrap_or(u64::MAX),
+            offset,
+        );
         let revision = scan_text(&selection.path, |ch| selected.push(ch))?;
         (revision, selected)
     };
     if selected.start > selected.line {
-        return Err(V2Error::eparam(format!("startLine exceeds {}'s {} lines", selection.path, selected.line), "check the selection range"));
+        return Err(V2Error::eparam(
+            format!(
+                "startLine exceeds {}'s {} lines",
+                selection.path, selected.line
+            ),
+            "check the selection range",
+        ));
     }
-    Ok(SelectionRead { revision, start_line: selected.start, end_line: selected.end.min(selected.line),
-        total: selected.total, fragment: selected.fragment })
+    Ok(SelectionRead {
+        path: selection.path.clone(),
+        revision,
+        file_lines: selected.line,
+        start_line: selected.start,
+        end_line: selected.end.min(selected.line),
+        total: selected.total,
+        fragment: selected.fragment,
+    })
 }
 
-/// One batch page over a shared 32 KiB budget (rendered + value combined).
+/// One shared page across the selections, with a separate cap per channel.
 /// Successful sources bind cursors to their raw revision. Unreadable selections
 /// remain per-item errors and do not prevent their neighbors from being read.
 pub fn read_many(
     selections: &[Selection],
     prior: Option<&BatchState>,
     root: Option<&str>,
+    budget: BatchBudget,
 ) -> Result<(Value, String, BatchState), V2Error> {
     let (mut index, mut offset) = prior.map(|p| (p.index, p.offset)).unwrap_or((0, 0));
     let mut failed = prior.map_or(0, |p| p.failed);
     let mut revisions = prior.map(|p| p.revisions.clone()).unwrap_or_default();
     let mut prepared = Vec::with_capacity(selections.len());
+    let mut cache = root.filter(|_|selections.iter().any(|s|s.symbol.is_some()))
+        .and_then(|r|Path::new(r).canonicalize().ok()).map(|r|crate::semantic_index::Batch::new(&r));
     for (selection_index, selection) in selections.iter().enumerate() {
-        let result = read_selection(selection, if selection_index == index { offset } else { 0 });
+        let current_offset = if selection_index == index { offset } else { 0 };
+        // Recheck every page, including paths that did not exist on page 1.
+        let result = if let Some(root) = root {
+            match crate::static_query::canonical_file_for_query(Path::new(root), &selection.path) {
+                Ok(path) => {
+                    let mut resolved = selection.clone();
+                    resolved.path = path.to_string_lossy().into_owned();
+                    read_selection(&resolved, current_offset, cache.as_mut())
+                }
+                Err(error) if error.code == "EIO" => Err(error),
+                Err(error) => return Err(error),
+            }
+        } else {
+            read_selection(selection, current_offset, None)
+        };
+        if result.is_err() && prior.is_some_and(|p| p.revisions.contains_key(&selection.path)) {
+            return Err(V2Error::ecursor("a previously readable batch file is unavailable", "restart with files"));
+        }
         if let Ok(source) = &result {
-            if revisions.get(&selection.path).is_some_and(|known| known != &source.revision) {
+            if revisions
+                .get(&selection.path)
+                .is_some_and(|known| known != &source.revision)
+            {
                 return Err(V2Error::ecursor(
                     "read snapshot changed — SEARCH_STALE: a successful selection's content changed since the cursor was issued",
                     "restart with files; failed selections can also be retried independently",
@@ -692,33 +1351,54 @@ pub fn read_many(
         }
         prepared.push(result);
     }
-    let identity: Vec<Value> = revisions.iter().map(|(file, revision)| json!([file, revision])).collect();
+    let identity: Vec<Value> = revisions
+        .iter()
+        .map(|(file, revision)| json!([file, revision]))
+        .collect();
     let snapshot = sha256_hex(serde_json::to_string(&identity).unwrap().as_bytes());
     let mut items: Vec<Value> = Vec::new();
     let mut rendered_parts: Vec<String> = Vec::new();
     let cursor_reserve = format!("forge_c{}", u64::MAX);
     while index < selections.len() && items.len() < 20 {
         let selection = &selections[index];
-        let shown_path = rel_path(root, &selection.path);
         let source = match &prepared[index] {
             Ok(source) => source,
             Err(error) => {
+                let shown_path = rel_path(root, &selection.path);
                 let item = json!({ "index": index, "path": shown_path, "error": error.to_value() });
                 let part = format!("{shown_path}\n{}", error.rendered());
-                let mut page_items = items.clone(); page_items.push(item.clone());
-                let mut page_parts = rendered_parts.clone(); page_parts.push(part.clone());
+                let mut page_items = items.clone();
+                page_items.push(item.clone());
+                let mut page_parts = rendered_parts.clone();
+                page_parts.push(part.clone());
                 let complete = index + 1 == selections.len();
-                let (value, rendered) = batch_page(&page_items, &page_parts, selections.len(), &snapshot,
-                    complete, (!complete).then_some(cursor_reserve.as_str()), failed + 1);
-                if response_bytes(&value, &rendered) > READ_BATCH_BYTES {
-                    if items.is_empty() { return Err(V2Error::epage("error item exceeds the batch output budget", "shorten the selection path")); }
+                let (value, rendered) = batch_page(
+                    &page_items,
+                    &page_parts,
+                    selections.len(),
+                    &snapshot,
+                    complete,
+                    (!complete).then_some(cursor_reserve.as_str()),
+                    failed + 1,
+                );
+                if !budget.fits(&value, &rendered) {
+                    if items.is_empty() {
+                        return Err(V2Error::epage(
+                            "error item exceeds the batch output budget",
+                            "shorten the selection path",
+                        ));
+                    }
                     break;
                 }
-                items.push(item); rendered_parts.push(part); failed += 1;
-                index += 1; offset = 0;
+                items.push(item);
+                rendered_parts.push(part);
+                failed += 1;
+                index += 1;
+                offset = 0;
                 continue;
             }
         };
+        let shown_path = rel_path(root, &source.path);
         let start_line = source.start_line;
         let end_line = source.end_line;
         let revision = &source.revision;
@@ -731,41 +1411,81 @@ pub fn read_many(
             let item = json!({
                 "index": index, "path": shown_path, "revision": revision,
                 "startLine": start_line, "endLine": end_line,
+                "fileLines": source.file_lines, "eof": complete && end_line == source.file_lines,
+                "displayTruncated": false,
                 "offset": offset, "end": end, "total": total,
                 "text": fragment, "complete": complete,
             });
             let part = format!("{shown_path} L{start_line}-{end_line} [{offset}:{end}/{total}]\n[revision={revision}]\n{fragment}");
-            let mut page_items = items.clone(); page_items.push(item.clone());
-            let mut page_parts = rendered_parts.clone(); page_parts.push(part.clone());
+            let mut page_items = items.clone();
+            page_items.push(item.clone());
+            let mut page_parts = rendered_parts.clone();
+            page_parts.push(part.clone());
             let page_complete = complete && index + 1 == selections.len();
-            let (value, rendered) = batch_page(&page_items, &page_parts, selections.len(), &snapshot,
-                page_complete, (!page_complete).then_some(cursor_reserve.as_str()), failed);
-            (item, part, response_bytes(&value, &rendered))
+            let (value, rendered) = batch_page(
+                &page_items,
+                &page_parts,
+                selections.len(),
+                &snapshot,
+                page_complete,
+                (!page_complete).then_some(cursor_reserve.as_str()),
+                failed,
+            );
+            (item, part, budget.fits(&value, &rendered))
         };
         let mut count = chars.len();
-        if candidate(count).2 > READ_BATCH_BYTES {
+        let mut selected = candidate(count);
+        if !selected.2 {
             let (mut low, mut high) = (0usize, count.saturating_sub(1));
             while low < high {
                 let middle = (low + high).div_ceil(2);
-                if candidate(middle).2 <= READ_BATCH_BYTES { low = middle } else { high = middle - 1 }
+                if candidate(middle).2 {
+                    low = middle
+                } else {
+                    high = middle - 1
+                }
             }
             count = low;
+            selected = candidate(count);
         }
-        let (item, part, bytes) = candidate(count);
-        if bytes > READ_BATCH_BYTES || (count == 0 && offset < total) {
+        let (item, part, fits) = selected;
+        if !fits || (count == 0 && offset < total) {
             if items.is_empty() {
-                return Err(V2Error::epage("selection identity and one character exceed the batch output budget", "narrow files"));
+                return Err(V2Error::epage(
+                    "selection identity and one character exceed the batch output budget",
+                    "narrow files",
+                ));
             }
             break;
         }
         let end = offset + count;
-        rendered_parts.push(part); items.push(item);
-        if end != total { offset = end; break; }
-        index += 1; offset = 0;
+        rendered_parts.push(part);
+        items.push(item);
+        if end != total {
+            offset = end;
+            break;
+        }
+        index += 1;
+        offset = 0;
     }
     let complete = index == selections.len();
-    let state = BatchState { selections: selections.to_vec(), snapshot: snapshot.clone(), index, offset, revisions, failed };
-    let (value, rendered) = batch_page(&items, &rendered_parts, selections.len(), &snapshot, complete, None, failed);
+    let state = BatchState {
+        selections: selections.to_vec(),
+        snapshot: snapshot.clone(),
+        index,
+        offset,
+        revisions,
+        failed,
+    };
+    let (value, rendered) = batch_page(
+        &items,
+        &rendered_parts,
+        selections.len(),
+        &snapshot,
+        complete,
+        None,
+        failed,
+    );
     Ok((value, rendered, state))
 }
 
@@ -776,7 +1496,9 @@ mod tests {
 
     fn temp_file(tag: &str, body: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("dsh-read-{}-{tag}", std::process::id()));
-        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).unwrap(); }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(&path, body).unwrap();
         path
     }
@@ -788,26 +1510,39 @@ mod tests {
         let file = dir.join("a.rs");
         std::fs::write(&file, "fn a() {}\n").unwrap();
         let p = file.to_string_lossy().into_owned();
-        assert_eq!(split_target(&format!("{p}#main")), (p.clone(), Some("main".into())));
+        assert_eq!(
+            split_target(&format!("{p}#main")),
+            (p.clone(), Some("main".into()))
+        );
         assert_eq!(split_target(&p), (p.clone(), None));
         // A trailing `#` is not a split (the whole string does not name a file,
         // but neither does the head minus the delimiter being empty).
         assert_eq!(split_target(&format!("{p}#")), (format!("{p}#"), None));
-        assert_eq!(split_target("no/such#thing"), ("no/such#thing".into(), None));
+        assert_eq!(
+            split_target("no/such#thing"),
+            ("no/such#thing".into(), None)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn read_window_numbers_absolute_lines_and_reports_capped() {
-        let text = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let text = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         // Window over lines 5.., 10 lines max but byte-capped to fewer.
         let w = read_window(&text, 1, 30, 5, 10).unwrap();
-        assert!(w.text.starts_with("5: line 5"));
-        assert!(w.text.contains("\n14: line 14"));
+        assert!(w.rendered.starts_with("5: line 5"));
+        assert!(w.rendered.contains("\n14: line 14"));
+        assert!(w.text.starts_with("line 5\nline 6"));
         assert!(!w.capped, "10 short lines fit the 64 KiB window");
         assert_eq!(w.end_line, 14);
         // Byte cap: 4000 long lines exceed 64 KiB after a few rows.
-        let long = (1..=4000).map(|_| "x".repeat(100)).collect::<Vec<_>>().join("\n");
+        let long = (1..=4000)
+            .map(|_| "x".repeat(100))
+            .collect::<Vec<_>>()
+            .join("\n");
         let w = read_window(&long, 1, 4000, 1, 2000).unwrap();
         assert!(w.capped);
         assert!(w.end_line < 2000);
@@ -817,7 +1552,9 @@ mod tests {
     fn read_window_truncates_long_lines_with_the_exact_marker() {
         let long = "y".repeat(3000);
         let w = read_window(&long, 1, 1, 1, 5).unwrap();
-        assert!(w.text.contains("... (line truncated to 2000 chars)"));
+        assert!(w.rendered.contains("... (line truncated to 2000 chars)"));
+        assert_eq!(w.text.chars().count(), 2000);
+        assert_eq!(w.first_clipped, Some(1));
     }
 
     #[test]
@@ -826,8 +1563,8 @@ mod tests {
         // own order), so even a pathological first line renders whole.
         let long = "z".repeat(READ_WINDOW_BYTES + 10);
         let w = read_window(&long, 1, 1, 1, 5).unwrap();
-        assert!(w.text.contains("... (line truncated to 2000 chars)"));
-        assert!(text_bytes(&w.text) <= READ_WINDOW_BYTES);
+        assert!(w.rendered.contains("... (line truncated to 2000 chars)"));
+        assert!(w.rendered.len() <= READ_WINDOW_BYTES);
         // The EPAGE path stays reserved for a budget that cannot hold one
         // truncated row.
         assert_eq!(read_window(&long, 1, 1, 1, 5).unwrap().end_line, 1);
@@ -836,7 +1573,8 @@ mod tests {
     #[test]
     fn read_one_file_renders_tags_and_end_footer_verbatim() {
         let file = temp_file("golden", "alpha\nbeta\ngamma");
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), None, None, None, None).unwrap();
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), None, None, None, None).unwrap();
         assert_eq!(
             rendered,
             format!(
@@ -853,22 +1591,62 @@ mod tests {
     }
 
     #[test]
-    fn read_one_file_offset_continuation_footer() {
+    fn read_one_file_range_finishes_before_eof() {
         let file = temp_file("offset", "a\nb\nc\nd\ne");
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), None, Some(2), Some(2), None).unwrap();
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), None, Some(2), Some(2), None).unwrap();
         assert!(rendered.contains("2: b\n3: c"), "{rendered}");
-        assert!(rendered.contains("(Showing lines 2-3 of 5. Use offset=4 to continue.)"), "{rendered}");
-        // S07: the page-level continuation the harness follows.
-        assert_eq!(value["nextOffset"], json!(4), "{}", rendered);
-        assert_eq!(value["complete"], json!(false));
+        assert!(
+            rendered.contains("(Requested lines 2-3 of 5.)"),
+            "{rendered}"
+        );
+        assert!(value.get("nextOffset").is_none());
+        assert_eq!(value["complete"], true);
+        assert_eq!(value["eof"], false);
+        assert_eq!(value["displayTruncated"], false);
+        assert_eq!(value["items"][0]["text"], "b\nc");
         // A one-line file read with limit=1 completes: the end footer shows,
         // and a complete page carries no nextOffset.
         let one = temp_file("one", "solo");
-        let (done_value, done) = read_one_file(one.to_str().unwrap(), None, None, Some(1), None).unwrap();
+        let (done_value, done) =
+            read_one_file(one.to_str().unwrap(), None, None, Some(1), None).unwrap();
         assert!(done.contains("(End of file - total 1 lines)"), "{done}");
         assert!(done_value.get("nextOffset").is_none());
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&one);
+    }
+
+    #[test]
+    fn read_tail_keeps_absolute_lines_and_marks_budget_capping() {
+        let file = temp_file("tail", "alpha\nbeta\ngamma\n");
+        let (value, rendered) = read_one_file_tail(file.to_str().unwrap(), 3, None).unwrap();
+        assert_eq!(value["items"][0]["startLine"], json!(2));
+        assert_eq!(value["items"][0]["endLine"], json!(4));
+        assert_eq!(value["items"][0]["text"], "beta\ngamma\n");
+        assert_eq!(value["items"][0]["complete"], json!(true));
+        assert!(rendered.contains("(End of file - total 4 lines)"));
+
+        let (_, total, start, window) = stream_tail(file.to_str().unwrap(), 4, 12).unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(start, 3);
+        assert_eq!(window.end_line, 4);
+        assert!(window.capped);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn read_protocol_accepts_tail_field() {
+        let file = temp_file("tail-protocol", "one\ntwo\nthree");
+        let mut cursors = CursorStore::default();
+        let (value, _) = read(
+            &json!({"path":file.to_string_lossy(),"tail":2}),
+            &mut cursors,
+            BatchBudget::Standalone,
+        )
+        .unwrap();
+        assert_eq!(value["items"][0]["startLine"], json!(2));
+        assert_eq!(value["items"][0]["text"], "two\nthree");
+        let _ = std::fs::remove_file(file);
     }
 
     /// S08: `#` is the spec §2 alias field for a symbol selection.
@@ -913,21 +1691,35 @@ mod tests {
 
     #[test]
     fn read_one_file_capped_footer_when_bytes_run_out() {
-        let body: String = (0..3000).map(|i| format!("{i} {}", "x".repeat(80))).collect::<Vec<_>>().join("\n");
+        let body: String = (0..3000)
+            .map(|i| format!("{i} {}", "x".repeat(80)))
+            .collect::<Vec<_>>()
+            .join("\n");
         let file = temp_file("capped", &body);
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), None, None, Some(2000), None).unwrap();
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), None, None, Some(2000), None).unwrap();
         assert_eq!(value["items"][0]["capped"], json!(true));
         assert!(rendered.len() <= READ_WINDOW_BYTES, "{}", rendered.len());
-        assert!(rendered.contains(&format!("[revision={}]", value["snapshot"].as_str().unwrap())));
+        assert!(rendered.contains(&format!(
+            "[revision={}]",
+            value["snapshot"].as_str().unwrap()
+        )));
         let end = value["items"][0]["endLine"].as_u64().unwrap();
-        assert!(rendered.contains(&format!("(Output capped. Showing lines 1-{end}. Use offset={} to continue.)", end + 1)), "{rendered}");
+        assert!(
+            rendered.contains(&format!(
+                "(Output capped. Showing lines 1-{end}. Use offset={} to continue.)",
+                end + 1
+            )),
+            "{rendered}"
+        );
         let _ = std::fs::remove_file(&file);
     }
 
     #[test]
     fn read_one_file_past_the_last_line_is_complete_not_an_error() {
         let file = temp_file("past", "a\nb");
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), None, Some(9), None, None).unwrap();
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), None, Some(9), None, None).unwrap();
         assert_eq!(value["complete"], json!(true));
         assert!(rendered.contains("(offset is past the last line; total 2 lines)"));
         let _ = std::fs::remove_file(&file);
@@ -938,12 +1730,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsh-read-sym-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sym.ts");
-        std::fs::write(&file, "// leading doc\nfunction target() {\n  return 1;\n}\n\nfunction other() {}\n").unwrap();
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), Some("target"), None, None, None).unwrap();
-        assert_eq!(value["items"][0]["total"], json!(4), "comment line included");
+        std::fs::write(
+            &file,
+            "// leading doc\nfunction target() {\n  return 1;\n}\n\nfunction other() {}\n",
+        )
+        .unwrap();
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), Some("target"), None, None, None).unwrap();
+        assert_eq!(
+            value["items"][0]["total"],
+            json!(4),
+            "comment line included"
+        );
         assert_eq!(value["items"][0]["symbol"], json!("target"));
-        assert!(rendered.contains("(Symbol target: lines 1-4 of 4.)"), "{rendered}");
-        let err = read_one_file(file.to_str().unwrap(), Some("missing"), None, None, None).unwrap_err();
+        assert!(
+            rendered.contains("(Symbol target: lines 1-4 of 7.)"),
+            "{rendered}"
+        );
+        let err =
+            read_one_file(file.to_str().unwrap(), Some("missing"), None, None, None).unwrap_err();
         assert_eq!(err.code, "EPARAM");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -954,7 +1759,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("in.rs");
         std::fs::write(&file, "x\n").unwrap();
-        let (_, rendered) = read_one_file(file.to_str().unwrap(), None, None, None, Some(dir.to_str().unwrap())).unwrap();
+        let (_, rendered) = read_one_file(
+            file.to_str().unwrap(),
+            None,
+            None,
+            None,
+            Some(dir.to_str().unwrap()),
+        )
+        .unwrap();
         assert!(rendered.starts_with("<path>in.rs</path>"), "{rendered}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -971,7 +1783,10 @@ mod tests {
         ]);
         let error = selections_of(&bad_range).unwrap_err();
         assert_eq!(error.code, "EPARAM");
-        assert_eq!(error.message, "files[1] (\"queue.rs\"): endLine (290) precedes startLine (1070)");
+        assert_eq!(
+            error.message,
+            "files[1] (\"queue.rs\"): endLine (290) precedes startLine (1070)"
+        );
         assert!(error.recover.contains("absolute inclusive line numbers"));
         assert!(error.recover.contains("endLine = startLine + N - 1"));
         assert!(error.recover.contains("offset/limit do not apply"));
@@ -994,18 +1809,27 @@ mod tests {
             { "path": b.to_string_lossy() },
         ]);
         let selections = selections_of(&files).unwrap();
-        let (value, rendered, state) = read_many(&selections, None, None).unwrap();
+        let (value, rendered, state) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         assert_eq!(value["complete"], json!(true));
         assert_eq!(value["total"], json!(2));
-        assert!(rendered.contains(&format!("{} L1-3 [0:8/8]", a.to_string_lossy())), "{rendered}");
+        assert!(
+            rendered.contains(&format!("{} L1-3 [0:8/8]", a.to_string_lossy())),
+            "{rendered}"
+        );
         assert!(rendered.contains("\na1\na2\na3"), "{rendered}");
-        assert!(rendered.contains(&format!("[revision={}]", value["items"][0]["revision"].as_str().unwrap())));
-        assert!(rendered.contains("[complete; snapshot="), "{rendered}");
+        assert!(rendered.contains(&format!(
+            "[revision={}]",
+            value["items"][0]["revision"].as_str().unwrap()
+        )));
+        assert!(rendered.starts_with("[batch deliveredThisPage=2, failed=0, more=false"), "{rendered}");
         assert_eq!(state.index, 2);
         // Line-range selection.
         let files = json!([{ "path": a.to_string_lossy(), "startLine": 2, "endLine": 3 }]);
-        let (value, rendered, _) = read_many(&selections_of(&files).unwrap(), None, None).unwrap();
-        assert!(rendered.contains("L2-3 [0:5/5]") && rendered.contains("\na2\na3"), "{rendered}");
+        let (value, rendered, _) = read_many(&selections_of(&files).unwrap(), None, None, BatchBudget::Standalone).unwrap();
+        assert!(
+            rendered.contains("L2-3 [0:5/5]") && rendered.contains("\na2\na3"),
+            "{rendered}"
+        );
         assert_eq!(value["items"][0]["total"], json!(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1015,27 +1839,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsh-read-page-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("big.txt");
-        std::fs::write(&big, "x".repeat(40_000) + "\ntail").unwrap();
+        std::fs::write(&big, "x".repeat(READ_WINDOW_BYTES + 4096) + "\ntail").unwrap();
         let files = json!([{ "path": big.to_string_lossy() }]);
         let selections = selections_of(&files).unwrap();
-        let (value, rendered, state) = read_many(&selections, None, None).unwrap();
+        let (value, rendered, state) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         assert_eq!(value["complete"], json!(false));
         let first = value["items"][0]["text"].as_str().unwrap();
-        assert_eq!(first.chars().count(), value["items"][0]["end"].as_u64().unwrap() as usize);
-        assert!(rendered.contains("[incomplete; snapshot="), "{rendered}");
+        assert_eq!(
+            first.chars().count(),
+            value["items"][0]["end"].as_u64().unwrap() as usize
+        );
+        assert!(rendered.starts_with("[batch deliveredThisPage=1, failed=0, more=true"), "{rendered}");
         assert_eq!(state.offset, first.chars().count());
-        // The combined 32 KiB cap may require more than two pages. Check the
+        // Escaping can require additional pages. Check the
         // reconstructed source rather than encoding the old over-budget size.
         let mut reconstructed = first.to_string();
         let mut state = state;
         while state.index < selections.len() {
-            let (page, rendered, next) = read_many(&selections, Some(&state), None).unwrap();
-            assert!(response_bytes(&page, &rendered) <= READ_BATCH_BYTES);
+            let (page, rendered, next) = read_many(&selections, Some(&state), None, BatchBudget::Standalone).unwrap();
+            assert!(BatchBudget::Standalone.fits(&page, &rendered));
             reconstructed.push_str(page["items"][0]["text"].as_str().unwrap());
             assert!(next.index > state.index || next.offset > state.offset);
             state = next;
         }
-        assert_eq!(reconstructed, "x".repeat(40_000) + "\ntail");
+        assert_eq!(reconstructed, "x".repeat(READ_WINDOW_BYTES + 4096) + "\ntail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1051,11 +1878,18 @@ mod tests {
         let mut collected = [String::new(), String::new()];
         let mut page_count = 0;
         loop {
-            let (value, rendered) = read(&request, &mut cursors).unwrap();
-            assert!(response_bytes(&value, &rendered) <= READ_BATCH_BYTES, "{}", response_bytes(&value, &rendered));
+            let (value, rendered) = read(&request, &mut cursors, BatchBudget::Standalone).unwrap();
+            assert!(
+                BatchBudget::Standalone.fits(&value, &rendered),
+                "{}",
+                crate::budget::json_bytes(&value)
+            );
             for item in value["items"].as_array().unwrap() {
                 let index = item["index"].as_u64().unwrap() as usize;
-                assert_eq!(item["offset"].as_u64().unwrap() as usize, collected[index].chars().count());
+                assert_eq!(
+                    item["offset"].as_u64().unwrap() as usize,
+                    collected[index].chars().count()
+                );
                 collected[index].push_str(item["text"].as_str().unwrap());
             }
             page_count += 1;
@@ -1064,7 +1898,9 @@ mod tests {
                 assert!(value.get("nextCursor").is_none());
                 break;
             }
-            let cursor = value["nextCursor"].as_str().expect("first and intermediate pages expose a cursor");
+            let cursor = value["nextCursor"]
+                .as_str()
+                .expect("first and intermediate pages expose a cursor");
             assert!(rendered.contains(cursor));
             request = json!({ "cursor": cursor });
         }
@@ -1078,14 +1914,20 @@ mod tests {
     fn streaming_read_exceeds_ast_cap_with_full_raw_revision() {
         let body = "abc\n".repeat((READ_SOURCE_BYTES / 4 + 1) as usize);
         let file = temp_file("stream-large", &body);
-        let (value, rendered) = read_one_file(file.to_str().unwrap(), None, Some(2), Some(1), None).unwrap();
-        assert_eq!(value["items"][0]["text"], "2: abc");
+        let (value, rendered) =
+            read_one_file(file.to_str().unwrap(), None, Some(2), Some(1), None).unwrap();
+        assert_eq!(value["items"][0]["text"], "abc");
         assert_eq!(value["total"], json!(body.len() / 4 + 1));
         assert_eq!(value["snapshot"], sha256_hex(body.as_bytes()));
-        assert_eq!(value["nextOffset"], 3);
+        assert_eq!(value["complete"], true);
+        assert_eq!(value["eof"], false);
+        assert!(value.get("nextOffset").is_none());
         assert!(rendered.len() < 1000);
-        let selections = selections_of(&json!([{ "path": file.to_string_lossy(), "startLine": 2, "endLine": 2 }])).unwrap();
-        let (batch, _, _) = read_many(&selections, None, None).unwrap();
+        let selections = selections_of(
+            &json!([{ "path": file.to_string_lossy(), "startLine": 2, "endLine": 2 }]),
+        )
+        .unwrap();
+        let (batch, _, _) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         assert_eq!(batch["items"][0]["text"], "abc");
         assert_eq!(batch["items"][0]["revision"], value["snapshot"]);
         let error = read_source(file.to_str().unwrap()).unwrap_err();
@@ -1099,22 +1941,30 @@ mod tests {
         // BOM plus this prefix places a four-byte code point across the 64 KiB boundary.
         let body = format!("\u{feff}{}😀\r\nbeta\rgamma\n", "x".repeat(65_532));
         let file = temp_file("stream-boundaries", &body);
-        let (first, rendered) = read_one_file(file.to_str().unwrap(), None, Some(1), Some(1), None).unwrap();
+        let (first, rendered) =
+            read_one_file(file.to_str().unwrap(), None, Some(1), Some(1), None).unwrap();
         assert!(rendered.contains("line truncated to 2000 chars"));
+        assert_eq!(first["complete"], false);
+        assert_eq!(first["displayTruncated"], true);
+        assert_eq!(first["items"][0]["displayTruncated"], true);
+        assert!(first.get("nextOffset").is_none());
+        assert!(rendered.contains("read(["));
         assert_eq!(first["total"], 4);
         assert_eq!(first["snapshot"], sha256_hex(body.as_bytes()));
-        let (tail, _) = read_one_file(file.to_str().unwrap(), None, Some(2), Some(3), None).unwrap();
-        assert_eq!(tail["items"][0]["text"], "2: beta\n3: gamma\n4: ");
+        let (tail, _) =
+            read_one_file(file.to_str().unwrap(), None, Some(2), Some(3), None).unwrap();
+        assert_eq!(tail["items"][0]["text"], "beta\ngamma\n");
         assert_eq!(tail["snapshot"], first["snapshot"]);
         assert_eq!(tail["complete"], true);
         // Decoding validates the whole source even if the requested first line is valid.
         std::fs::write(&file, b"valid\n\xf0\x9f").unwrap();
-        let error = read_one_file(file.to_str().unwrap(), None, Some(1), Some(1), None).unwrap_err();
+        let error =
+            read_one_file(file.to_str().unwrap(), None, Some(1), Some(1), None).unwrap_err();
         assert_eq!(error.code, "EPARAM");
-        assert!(error.recover.contains("format=hex"));
+        assert!(error.recover.contains(r#"format="hex""#));
         std::fs::write(&file, "").unwrap();
         let (empty, _) = read_one_file(file.to_str().unwrap(), None, None, None, None).unwrap();
-        assert_eq!(empty["items"][0]["text"], "1: ");
+        assert_eq!(empty["items"][0]["text"], "");
         assert_eq!(empty["total"], 1);
         let _ = std::fs::remove_file(file);
     }
@@ -1125,7 +1975,12 @@ mod tests {
         let bytes: Vec<u8> = (0..35).collect();
         std::fs::write(&file, &bytes).unwrap();
         let mut cursors = CursorStore::default();
-        let (first, rendered) = read(&json!({ "path": file.to_string_lossy(), "view": "hex", "limit": 1 }), &mut cursors).unwrap();
+        let (first, rendered) = read(
+            &json!({ "path": file.to_string_lossy(), "view": "hex", "limit": 1 }),
+            &mut cursors,
+            BatchBudget::Standalone,
+        )
+        .unwrap();
         assert_eq!(first["snapshot"], sha256_hex(&bytes));
         assert_eq!(first["items"][0]["view"], "hex");
         assert_eq!(first["total"], 3);
@@ -1156,17 +2011,22 @@ mod tests {
             { "path": binary.to_string_lossy() }, { "path": invalid.to_string_lossy() },
             { "path": good.to_string_lossy(), "symbol": "missing" },
             { "path": good.to_string_lossy(), "startLine": 1, "endLine": 1 },
-        ])).unwrap();
-        let (value, rendered, state) = read_many(&selections, None, None).unwrap();
+        ]))
+        .unwrap();
+        let (value, rendered, state) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         assert_eq!(value["items"].as_array().unwrap().len(), 6);
         assert_eq!(value["items"][0]["text"], "healthy\n");
         assert_eq!(value["items"][5]["text"], "healthy");
-        for index in 1..5 { assert!(value["items"][index]["error"]["code"].is_string()); }
+        for index in 1..5 {
+            assert!(value["items"][index]["error"]["code"].is_string());
+        }
         assert_eq!(value["failed"], 4);
-        assert_eq!(value["complete"], true);
+        assert_eq!(value["complete"], false);
+        assert_eq!(value["pageComplete"], true);
+        assert!(rendered.starts_with("[batch deliveredThisPage=2, failed=4, more=false"));
         assert_eq!(value["successComplete"], false);
         assert_eq!(state.index, 6);
-        assert!(response_bytes(&value, &rendered) <= READ_BATCH_BYTES);
+        assert!(BatchBudget::Standalone.fits(&value, &rendered));
         let _ = std::fs::remove_file(good);
         let _ = std::fs::remove_file(binary);
         let _ = std::fs::remove_file(invalid);
@@ -1174,19 +2034,23 @@ mod tests {
 
     #[test]
     fn not_yet_delivered_error_can_recover_without_invalidating_batch_cursor() {
-        let big = temp_file("recover-big", &"x".repeat(40_000));
+        let big = temp_file("recover-big", &"x".repeat(READ_WINDOW_BYTES + 4096));
         let missing = big.with_extension("recovering");
         let selections = selections_of(&json!([
             { "path": big.to_string_lossy() }, { "path": missing.to_string_lossy() },
-        ])).unwrap();
-        let (_, _, mut state) = read_many(&selections, None, None).unwrap();
+        ]))
+        .unwrap();
+        let (_, _, mut state) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         assert_eq!(state.index, 0);
         std::fs::write(&missing, "recovered").unwrap();
         let mut found = false;
         while state.index < selections.len() {
-            let (page, _, next) = read_many(&selections, Some(&state), None).unwrap();
+            let (page, _, next) = read_many(&selections, Some(&state), None, BatchBudget::Standalone).unwrap();
             for item in page["items"].as_array().unwrap() {
-                if item["index"] == 1 { assert_eq!(item["text"], "recovered"); found = true; }
+                if item["index"] == 1 {
+                    assert_eq!(item["text"], "recovered");
+                    found = true;
+                }
             }
             assert!(next.index > state.index || next.offset > state.offset);
             state = next;
@@ -1202,12 +2066,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dsh-read-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("f.txt");
-        std::fs::write(&f, "x".repeat(40_000) + "\ntail").unwrap();
+        std::fs::write(&f, "x".repeat(READ_WINDOW_BYTES + 4096) + "\ntail").unwrap();
         let files = json!([{ "path": f.to_string_lossy() }]);
         let selections = selections_of(&files).unwrap();
-        let (_, _, state) = read_many(&selections, None, None).unwrap();
+        let (_, _, state) = read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
         std::fs::write(&f, "changed entirely").unwrap();
-        let err = read_many(&selections, Some(&state), None).unwrap_err();
+        let err = read_many(&selections, Some(&state), None, BatchBudget::Standalone).unwrap_err();
         assert_eq!(err.code, "ECURSOR");
         assert!(err.message.contains("SEARCH_STALE"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1221,12 +2085,32 @@ mod tests {
 use crate::v2::CursorStore;
 
 /// Protocol v2 `read`: single-file windows and cursor-paged batch selections.
-pub fn read(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
-    let root = req.get("root").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+pub fn read(
+    req: &Value,
+    cursors: &mut CursorStore,
+    batch_budget: BatchBudget,
+) -> Result<(Value, String), V2Error> {
+    let root = req
+        .get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match parse_request(req)? {
-        ReadMode::Single { path, symbol, offset, limit, view } => {
-            let (mut value, rendered) = if view == "hex" { read_hex(&path, offset, limit, root)? }
-                else { read_one_file(&path, symbol.as_deref(), offset, limit, root)? };
+        ReadMode::Single {
+            path,
+            symbol,
+            offset,
+            limit,
+            tail,
+            view,
+        } => {
+            let (mut value, rendered) = if view == "hex" {
+                read_hex(&path, offset, limit, root)?
+            } else if let Some(tail) = tail {
+                read_one_file_tail(&path, tail, root)?
+            } else {
+                read_one_file(&path, symbol.as_deref(), offset, limit, root)?
+            };
             if let Some(obj) = value.as_object_mut() {
                 if obj.get("symbol").map(Value::is_null).unwrap_or(false) {
                     obj.remove("symbol");
@@ -1235,11 +2119,15 @@ pub fn read(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V
             Ok((value, rendered))
         }
         ReadMode::Many { files, cursor } => {
+            let cursor_key = format!("read:{}", root.unwrap_or_default());
             let prior = match &cursor {
                 Some(id) => {
-                    let payload = cursors.take(id, "read")?;
+                    let payload = cursors.take(id, &cursor_key)?;
                     let state = BatchState::from_json(&payload).ok_or_else(|| {
-                        V2Error::ecursor("read cursor payload is unreadable — SEARCH_STALE: restart with files", "re-run the original batch read")
+                        V2Error::ecursor(
+                            "read cursor payload is unreadable — SEARCH_STALE: restart with files",
+                            "re-run the original batch read",
+                        )
                     })?;
                     Some(state)
                 }
@@ -1249,14 +2137,22 @@ pub fn read(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V
                 Some(state) => state.selections.clone(),
                 None => selections_of(&files)?,
             };
-            let (mut value, mut rendered, state) = read_many(&selections, prior.as_ref(), root)?;
-            if !value["complete"].as_bool().unwrap_or(true) {
-                let next = cursors.put("read".to_string(), state.to_json())?;
-                value.as_object_mut().unwrap().insert("nextCursor".into(), json!(next));
-                rendered = rendered.replace("[incomplete; snapshot=", &format!("[incomplete; cursor={next}; snapshot="));
+            let (mut value, mut rendered, state) = read_many(&selections, prior.as_ref(), root, batch_budget)?;
+            if value["pageComplete"] == false {
+                let next = cursors.put(cursor_key, state.to_json())?;
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("nextCursor".into(), json!(next));
+                // The first line belongs to us. Never replace markers in file text.
+                let header_end = rendered.find('\n').unwrap_or(rendered.len());
+                rendered.replace_range(..header_end, &batch_header(&value));
             }
-            if response_bytes(&value, &rendered) > READ_BATCH_BYTES {
-                return Err(V2Error::epage("batch output exceeds its serialized budget", "narrow files"));
+            if !batch_budget.fits(&value, &rendered) {
+                return Err(V2Error::epage(
+                    "batch output exceeds its serialized budget",
+                    r#"read smaller ranges, e.g. read(["a.ts:1-20"])"#,
+                ));
             }
             Ok((value, rendered))
         }
@@ -1294,8 +2190,11 @@ impl BatchState {
             snapshot: value["snapshot"].as_str()?.to_string(),
             index: value["index"].as_u64()? as usize,
             offset: value["offset"].as_u64()? as usize,
-            revisions: value["revisions"].as_object()?.iter().map(|(path, revision)|
-                Some((path.clone(), revision.as_str()?.to_string()))).collect::<Option<BTreeMap<_, _>>>()?,
+            revisions: value["revisions"]
+                .as_object()?
+                .iter()
+                .map(|(path, revision)| Some((path.clone(), revision.as_str()?.to_string())))
+                .collect::<Option<BTreeMap<_, _>>>()?,
             failed: value["failed"].as_u64()? as usize,
         })
     }

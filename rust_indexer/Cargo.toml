@@ -2,8 +2,8 @@
 name = "dsh_forge_indexer"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
-description = "dsh-forge clean-room AST symbol indexer (tree-sitter) — outline/symbol search over stdio JSON-lines"
+rust-version = "1.89"
+description = "Forge workspace queries, editing and ledger transactions over stdio JSON-lines"
 license = "MIT"
 
 # Grammar versions pin the tree-sitter ABI (15): upgrade core + grammars together.
@@ -17,7 +17,6 @@ flate2 = "1"
 globset = "0.4"
 grep-matcher = "0.1"
 grep-regex = "0.1"
-grep-searcher = { version = "0.1", features = ["simd-accel"] }
 ignore = "0.4"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +26,7 @@ tree-sitter = "~0.25"
 tree-sitter-c = "=0.24.2"
 tree-sitter-c-sharp = "=0.23.5"
 tree-sitter-cpp = "=0.23.4"
+tree-sitter-css = "=0.25.0"
 tree-sitter-go = "=0.25.0"
 tree-sitter-java = "=0.23.5"
 tree-sitter-javascript = "=0.25.0"
@@ -34,7 +34,10 @@ tree-sitter-lua = "=0.5.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
-fs2 = "0.4.3"
+
+[dev-dependencies]
+# Only the grep_latency comparison example uses the streaming searcher.
+grep-searcher = "0.1"
 
 [profile.release]
 lto = "thin"

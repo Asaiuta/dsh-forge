@@ -15,7 +15,115 @@
 //!   node.id                -> node.id()             (sibling identity)
 
 use crate::symbol::Symbol;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use tree_sitter::Node;
+
+const MAX_SYNTAX_ERROR_SITES: usize = 2_048;
+const MAX_SYNTAX_ERROR_HASH_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SyntaxErrorSignature {
+    kind_id: u16,
+    pub missing: bool,
+    content_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct SyntaxErrorSite {
+    pub signature: SyntaxErrorSignature,
+    pub kind: String,
+    pub row: u32,
+    pub end_row: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyntaxErrorSet {
+    pub sites: Vec<SyntaxErrorSite>,
+    pub truncated: bool,
+}
+
+fn collect_syntax_error_sites(
+    node: Node<'_>,
+    source: &str,
+    sites: &mut Vec<SyntaxErrorSite>,
+    truncated: &mut bool,
+    hashed_bytes: &mut usize,
+) {
+    if !node.has_error() || *truncated {
+        return;
+    }
+    if node.is_error() || node.is_missing() {
+        if sites.len() >= MAX_SYNTAX_ERROR_SITES {
+            *truncated = true;
+            return;
+        }
+        let range = node.byte_range();
+        let bytes = source.as_bytes().get(range).unwrap_or_default();
+        if bytes.len() > MAX_SYNTAX_ERROR_HASH_BYTES.saturating_sub(*hashed_bytes) {
+            *truncated = true;
+            return;
+        }
+        *hashed_bytes += bytes.len();
+        let content_sha256 = Sha256::digest(bytes).into();
+        let position = node.start_position();
+        sites.push(SyntaxErrorSite {
+            signature: SyntaxErrorSignature {
+                kind_id: node.kind_id(),
+                missing: node.is_missing(),
+                content_sha256,
+            },
+            kind: node.kind().to_string(),
+            row: position.row as u32,
+            end_row: node.end_position().row as u32,
+            column: position.column as u32,
+        });
+    }
+    for index in 0..node.child_count() {
+        if let Some(child) = node.child(index) {
+            if child.has_error() {
+                collect_syntax_error_sites(child, source, sites, truncated, hashed_bytes);
+                if *truncated {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn syntax_error_set(root: Node<'_>, source: &str) -> SyntaxErrorSet {
+    let mut sites = Vec::new();
+    let mut truncated = false;
+    let mut hashed_bytes = 0;
+    collect_syntax_error_sites(root, source, &mut sites, &mut truncated, &mut hashed_bytes);
+    SyntaxErrorSet { sites, truncated }
+}
+
+/// Return the error sites in `after` that cannot be paired with an identical
+/// syntax-error signature from `before`. `None` means either scan exceeded its
+/// bounded site budget, so the edit gate cannot safely prove there are no new
+/// errors.
+pub fn diff_syntax_errors(
+    before: &SyntaxErrorSet,
+    after: &SyntaxErrorSet,
+) -> Option<Vec<SyntaxErrorSite>> {
+    if before.truncated || after.truncated {
+        return None;
+    }
+    let mut remaining = HashMap::<SyntaxErrorSignature, usize>::with_capacity(before.sites.len());
+    for site in &before.sites {
+        *remaining.entry(site.signature).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    for site in &after.sites {
+        match remaining.get_mut(&site.signature) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => added.push(site.clone()),
+        }
+    }
+    Some(added)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -49,17 +157,27 @@ const C_LIKE: Family = Family {
         ("enum_declaration", "enum"),
         ("type_alias_declaration", "type"),
         ("method_signature", "method"),
+        ("abstract_method_signature", "method"),
         ("property_signature", "field"),
         ("public_field_definition", "field"),
         ("field_definition", "field"),
     ],
-    wrappers: &["export_statement", "export_clause", "decorated_definition", "ambient_declaration", "declaration"],
+    wrappers: &[
+        "export_statement",
+        "export_clause",
+        "decorated_definition",
+        "ambient_declaration",
+        "declaration",
+    ],
     comments: &["comment"],
     name_field: "name",
 };
 
 const PY: Family = Family {
-    declarations: &[("function_definition", "function"), ("class_definition", "class")],
+    declarations: &[
+        ("function_definition", "function"),
+        ("class_definition", "class"),
+    ],
     wrappers: &["decorated_definition", "block"],
     comments: &["comment"],
     name_field: "name",
@@ -116,7 +234,11 @@ const NATIVE_C: Family = Family {
         ("alias_declaration", "type"),
         ("enumerator", "field"),
     ],
-    wrappers: &["template_declaration", "linkage_specification", "declaration_list"],
+    wrappers: &[
+        "template_declaration",
+        "linkage_specification",
+        "declaration_list",
+    ],
     comments: &["comment"],
     name_field: "name",
 };
@@ -185,7 +307,10 @@ fn family_for(lang: &str) -> &'static Family {
 }
 
 fn declaration_kind(spec: &Family, kind: &str) -> Option<&'static str> {
-    spec.declarations.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
+    spec.declarations
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, v)| *v)
 }
 
 fn is_wrapper(spec: &Family, kind: &str) -> bool {
@@ -197,7 +322,10 @@ fn is_comment(spec: &Family, kind: &str) -> bool {
 }
 
 fn is_container_kind(kind: &str) -> bool {
-    matches!(kind, "class" | "interface" | "trait" | "struct" | "enum" | "object")
+    matches!(
+        kind,
+        "class" | "interface" | "trait" | "struct" | "enum" | "object"
+    )
 }
 fn is_callable_kind(kind: &str) -> bool {
     matches!(kind, "function" | "method")
@@ -215,7 +343,9 @@ fn is_java_family(lang: &str) -> bool {
 
 /// All children (named AND anonymous), matching `node.children` in ast.ts.
 fn children(node: Node) -> Vec<Node> {
-    (0..node.child_count()).filter_map(|i| node.child(i)).collect()
+    (0..node.child_count())
+        .filter_map(|i| node.child(i))
+        .collect()
 }
 
 /// `table` (WASM grammar, Azganoth 2.x) and `table_constructor` (crates.io
@@ -244,7 +374,8 @@ fn find_descendant2<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
 
 /// `nameOf`: the name-field child's text.
 fn name_of(node: Node, spec: &Family, src: &str) -> Option<String> {
-    node.child_by_field_name(spec.name_field).map(|n| text_of(n, src))
+    node.child_by_field_name(spec.name_field)
+        .map(|n| text_of(n, src))
 }
 
 fn text_of(node: Node, src: &str) -> String {
@@ -254,7 +385,9 @@ fn text_of(node: Node, src: &str) -> String {
 /// Go receiver type: `func (s *Store) Put()` -> `Store`.
 fn go_receiver_name(node: Node, src: &str) -> Option<String> {
     let receiver = node.child_by_field_name("receiver")?;
-    let parameter = children(receiver).into_iter().find(|n| n.kind() == "parameter_declaration")?;
+    let parameter = children(receiver)
+        .into_iter()
+        .find(|n| n.kind() == "parameter_declaration")?;
     let ty = parameter.child_by_field_name("type")?;
     let raw = text_of(ty, src);
     let trimmed = raw.strip_prefix('*').unwrap_or(&raw);
@@ -271,7 +404,10 @@ fn declaration_start(node: Node, parent: Option<Node>, lang: &str) -> usize {
     let mut cursor = node;
     let mut owner = parent;
     while let Some(o) = owner {
-        if matches!(o.kind(), "decorated_definition" | "export_statement" | "template_declaration") {
+        if matches!(
+            o.kind(),
+            "decorated_definition" | "export_statement" | "template_declaration"
+        ) {
             start = o.start_byte();
             cursor = o;
             owner = o.parent();
@@ -305,9 +441,12 @@ fn rust_base_type(raw: &str) -> String {
 }
 
 fn is_list_member(node: Node, parent: Option<Node>, lang: &str) -> bool {
-    matches!(node.kind(), "pair" | "enum_variant" | "enumerator" | "enum_constant" | "enum_member_declaration")
-        || (lang == "lua" && node.kind() == "field")
-        || (node.kind() == "method_definition" && parent.map(|p| p.kind() == "object").unwrap_or(false))
+    matches!(
+        node.kind(),
+        "pair" | "enum_variant" | "enumerator" | "enum_constant" | "enum_member_declaration"
+    ) || (lang == "lua" && node.kind() == "field")
+        || (node.kind() == "method_definition"
+            && parent.map(|p| p.kind() == "object").unwrap_or(false))
 }
 
 /// Comment run immediately above `node`, climbing through wrappers.
@@ -329,7 +468,10 @@ fn comment_start_row(parent: Option<Node>, node: Node, spec: &Family) -> Option<
             if is_comment(spec, p.kind()) {
                 first = Some(p);
                 next_row = p.start_position().row as i64;
-            } else if matches!(p.kind(), "decorator" | "attribute_item" | "decorator_definition") {
+            } else if matches!(
+                p.kind(),
+                "decorator" | "attribute_item" | "decorator_definition"
+            ) {
                 next_row = p.start_position().row as i64;
             } else {
                 break;
@@ -375,6 +517,18 @@ impl Utf16Map {
         Self { checkpoints }
     }
 
+    /// Used for tree-derived symbol boundaries in the original source.
+    pub fn to_byte(&self, utf16: u32) -> usize {
+        match self.checkpoints.binary_search_by_key(&utf16, |&(_, u)| u) {
+            Ok(i) => self.checkpoints[i].0 as usize,
+            Err(0) => utf16 as usize,
+            Err(i) => {
+                let (b,u) = self.checkpoints[i-1];
+                (b + (utf16 - u)) as usize
+            }
+        }
+    }
+
     pub fn to_utf16(&self, byte: usize) -> u32 {
         let target = byte as u32;
         if self.checkpoints.is_empty() {
@@ -391,6 +545,34 @@ impl Utf16Map {
     }
 }
 
+/// Parse a masked component view but always slice and map offsets against the
+/// original normalized UTF-8 source. Mask bytes do not preserve UTF-16 length.
+pub struct FileSyntax {
+    pub tree: tree_sitter::Tree,
+    pub incomplete: bool,
+}
+
+impl FileSyntax {
+    pub fn parse(path: &std::path::Path, src: &str, lang: &'static str) -> Option<Self> {
+        let (syntax, partial) = crate::sfc::syntax_source(path, src);
+        let tree = parser_for(lang)?.parse(syntax.as_ref(), None)?;
+        let incomplete = partial
+            || (crate::sfc::is_sfc_path(path) && crate::sfc::crosses_blocks(src, tree.root_node()));
+        Some(Self { tree, incomplete })
+    }
+
+    pub fn symbols(&self, src: &str, lang: &'static str) -> (Vec<Symbol>, bool) {
+        let (symbols, partial) = Collector::extract_root(src, lang, self.tree.root_node());
+        (symbols, partial || self.incomplete)
+    }
+
+    pub fn errors(&self, src: &str) -> SyntaxErrorSet {
+        let mut set = syntax_error_set(self.tree.root_node(), src);
+        set.truncated |= self.incomplete;
+        set
+    }
+}
+
 pub struct Collector<'a> {
     pub out: Vec<Symbol>,
     spec: &'static Family,
@@ -401,16 +583,32 @@ pub struct Collector<'a> {
 }
 
 impl<'a> Collector<'a> {
-    /// Debug helper: dump the parse tree as an s-expression so grammar node
-    /// names can be compared against the WASM grammar's expectations.
-    pub fn sexp(src: &str, lang: &'static str) -> Option<String> {
-        let mut parser = parser_for(lang)?;
-        let tree = parser.parse(src, None)?;
-        Some(tree.root_node().to_sexp())
+    pub fn extract_file(
+        path: &std::path::Path,
+        src: &str,
+        lang: &'static str,
+    ) -> (Vec<Symbol>, bool) {
+        FileSyntax::parse(path, src, lang)
+            .map(|syntax| syntax.symbols(src, lang))
+            .unwrap_or_else(|| (Vec::new(), true))
     }
 
-    /// Extract symbols and the parse-error flag (mirrors `partial = rootNode.hasError`).
-    pub fn extract(src: &'a str, lang: &'static str) -> (Vec<Symbol>, bool) {
+    #[cfg(test)]
+    pub fn extract_file_with_errors(
+        path: &std::path::Path,
+        src: &str,
+        lang: &'static str,
+    ) -> (Vec<Symbol>, bool, Option<SyntaxErrorSet>) {
+        let Some(syntax) = FileSyntax::parse(path, src, lang) else {
+            return (Vec::new(), true, None);
+        };
+        let (symbols, partial) = syntax.symbols(src, lang);
+        (symbols, partial, Some(syntax.errors(src)))
+    }
+
+    /// Extract from a syntax tree the caller already parsed, avoiding a second
+    /// parse when a query needs both symbol boundaries and detailed syntax.
+    pub fn extract_root(src: &'a str, lang: &'static str, root: Node<'_>) -> (Vec<Symbol>, bool) {
         let map = Utf16Map::new(src);
         let mut c = Collector {
             out: Vec::new(),
@@ -420,14 +618,8 @@ impl<'a> Collector<'a> {
             src,
             map: &map,
         };
-        let Some(mut parser) = parser_for(lang) else {
-            return (c.out, false);
-        };
-        let mut has_error = false;
-        if let Some(tree) = parser.parse(src, None) {
-            has_error = tree.root_node().has_error();
-            c.collect(tree.root_node(), None, None, Scope::Module);
-        }
+        let has_error = root.has_error();
+        c.collect(root, None, None, Scope::Module);
         (c.out, has_error)
     }
 
@@ -503,25 +695,44 @@ impl<'a> Collector<'a> {
         self.map.to_utf16(byte)
     }
 
-    pub fn collect(&mut self, node: Node, prefix: Option<&str>, parent: Option<Node>, scope: Scope) {
+    pub fn collect(
+        &mut self,
+        node: Node,
+        prefix: Option<&str>,
+        parent: Option<Node>,
+        scope: Scope,
+    ) {
         let k = node.kind();
 
         // --- C / C++ declarator handling ------------------------------------
-        if is_c_family(self.lang) && matches!(k, "declaration" | "field_declaration" | "type_definition") {
+        if is_c_family(self.lang)
+            && matches!(k, "declaration" | "field_declaration" | "type_definition")
+        {
             if scope == Scope::Function {
                 return;
             }
             const DECLARATOR_KINDS: [&str; 7] = [
-                "identifier", "field_identifier", "type_identifier", "init_declarator",
-                "function_declarator", "pointer_declarator", "array_declarator",
+                "identifier",
+                "field_identifier",
+                "type_identifier",
+                "init_declarator",
+                "function_declarator",
+                "pointer_declarator",
+                "array_declarator",
             ];
             let kids = children(node);
-            let declarators: Vec<Node> = kids.iter().copied().filter(|c| DECLARATOR_KINDS.contains(&c.kind())).collect();
-            let has_specifier_body = kids
+            let declarators: Vec<Node> = kids
                 .iter()
-                .any(|c| c.kind().ends_with("_specifier") && c.child_by_field_name("body").is_some());
+                .copied()
+                .filter(|c| DECLARATOR_KINDS.contains(&c.kind()))
+                .collect();
+            let has_specifier_body = kids.iter().any(|c| {
+                c.kind().ends_with("_specifier") && c.child_by_field_name("body").is_some()
+            });
             for child in &kids {
-                if child.kind().ends_with("_specifier") && child.child_by_field_name("body").is_some() {
+                if child.kind().ends_with("_specifier")
+                    && child.child_by_field_name("body").is_some()
+                {
                     self.collect(*child, prefix, Some(node), scope);
                 }
                 if !DECLARATOR_KINDS.contains(&child.kind()) {
@@ -539,7 +750,11 @@ impl<'a> Collector<'a> {
                 let kind = if node.kind() == "type_definition" {
                     "type"
                 } else if callable {
-                    if scope == Scope::Class { "method" } else { "function" }
+                    if scope == Scope::Class {
+                        "method"
+                    } else {
+                        "function"
+                    }
                 } else if scope == Scope::Class {
                     "field"
                 } else {
@@ -552,7 +767,10 @@ impl<'a> Collector<'a> {
             }
             return;
         }
-        if is_c_family(self.lang) && k.ends_with("_specifier") && node.child_by_field_name("body").is_none() {
+        if is_c_family(self.lang)
+            && k.ends_with("_specifier")
+            && node.child_by_field_name("body").is_none()
+        {
             return;
         }
 
@@ -563,9 +781,11 @@ impl<'a> Collector<'a> {
             stack.reverse();
             while let Some(child) = stack.pop() {
                 if child.kind() == "variable_declarator" {
-                    let name = child
-                        .child_by_field_name("name")
-                        .or_else(|| children(child).into_iter().find(|c| c.kind() == "identifier"));
+                    let name = child.child_by_field_name("name").or_else(|| {
+                        children(child)
+                            .into_iter()
+                            .find(|c| c.kind() == "identifier")
+                    });
                     if let Some(name) = name {
                         let slot = self.out.len();
                         self.emit(node, text_of(name, self.src), "field", prefix, parent);
@@ -591,7 +811,11 @@ impl<'a> Collector<'a> {
             if scope != Scope::Function {
                 if let Some(t) = target {
                     if t.kind() == "identifier" {
-                        let kind = if scope == Scope::Class { "field" } else { "variable" };
+                        let kind = if scope == Scope::Class {
+                            "field"
+                        } else {
+                            "variable"
+                        };
                         self.emit(node, text_of(t, self.src), kind, prefix, parent);
                     }
                 }
@@ -603,7 +827,10 @@ impl<'a> Collector<'a> {
         if self.lang == "lua"
             && matches!(
                 k,
-                "local_variable_declaration" | "variable_assignment" | "variable_declaration" | "assignment_statement"
+                "local_variable_declaration"
+                    | "variable_assignment"
+                    | "variable_declaration"
+                    | "assignment_statement"
             )
         {
             if scope == Scope::Function {
@@ -625,7 +852,11 @@ impl<'a> Collector<'a> {
                 };
                 let mut children_out = Vec::new();
                 if let Some(v) = value {
-                    let vscope = if is_lua_table(v.kind()) { Scope::Class } else { Scope::Function };
+                    let vscope = if is_lua_table(v.kind()) {
+                        Scope::Class
+                    } else {
+                        Scope::Function
+                    };
                     let qualified = match prefix {
                         Some(p) => format!("{}{}{}", p, self.sep, name),
                         None => name.clone(),
@@ -659,7 +890,11 @@ impl<'a> Collector<'a> {
                     };
                     let mut children_out = Vec::new();
                     if let Some(v) = value {
-                        let vscope = if is_lua_table(v.kind()) { Scope::Class } else { Scope::Function };
+                        let vscope = if is_lua_table(v.kind()) {
+                            Scope::Class
+                        } else {
+                            Scope::Function
+                        };
                         children_out = self.children_of(v, &qualified, vscope);
                     }
                     let slot = self.emit(node, text_of(key, self.src), kind, prefix, parent);
@@ -755,15 +990,24 @@ impl<'a> Collector<'a> {
             if self.lang == "lua" {
                 simple = simple.map(|s| s.replace(':', "."));
             }
-            let effective_kind: &str = if self.lang == "python" && k == "function_definition" && scope == Scope::Class {
-                "method"
-            } else if is_c_family(self.lang) && base_kind == "function" && scope == Scope::Class {
-                "method"
-            } else if self.lang == "lua" && simple.as_deref().map(|s| s.contains('.')).unwrap_or(false) && base_kind == "function" {
-                "method"
-            } else {
-                base_kind
-            };
+            let effective_kind: &str =
+                if is_js(self.lang) && matches!(k, "public_field_definition" | "field_definition")
+                    && node.child_by_field_name("value").is_some_and(|v| matches!(v.kind(),
+                        "arrow_function" | "function_expression" | "generator_function")) {
+                    "method"
+                } else if self.lang == "python" && k == "function_definition" && scope == Scope::Class {
+                    "method"
+                } else if is_c_family(self.lang) && base_kind == "function" && scope == Scope::Class
+                {
+                    "method"
+                } else if self.lang == "lua"
+                    && simple.as_deref().map(|s| s.contains('.')).unwrap_or(false)
+                    && base_kind == "function"
+                {
+                    "method"
+                } else {
+                    base_kind
+                };
             if effective_kind == "variable" && scope == Scope::Function {
                 return;
             }
@@ -777,7 +1021,10 @@ impl<'a> Collector<'a> {
                     Some(p) => format!("{}{}{}", p, self.sep, simple),
                     None => simple.clone(),
                 };
-                let start_line = if parent.map(|p| p.kind() == "decorated_definition").unwrap_or(false) {
+                let start_line = if parent
+                    .map(|p| p.kind() == "decorated_definition")
+                    .unwrap_or(false)
+                {
                     parent.unwrap().start_position().row as u32 + 1
                 } else {
                     node.start_position().row as u32 + 1
@@ -799,12 +1046,19 @@ impl<'a> Collector<'a> {
                 if is_c_family(self.lang) {
                     if let Some(p) = parent {
                         const DECLARATOR_KINDS: [&str; 7] = [
-                            "identifier", "field_identifier", "type_identifier", "init_declarator",
-                            "function_declarator", "pointer_declarator", "array_declarator",
+                            "identifier",
+                            "field_identifier",
+                            "type_identifier",
+                            "init_declarator",
+                            "function_declarator",
+                            "pointer_declarator",
+                            "array_declarator",
                         ];
                         let pk = p.kind();
                         if matches!(pk, "declaration" | "field_declaration" | "type_definition")
-                            && children(p).iter().any(|c| DECLARATOR_KINDS.contains(&c.kind()))
+                            && children(p)
+                                .iter()
+                                .any(|c| DECLARATOR_KINDS.contains(&c.kind()))
                         {
                             sym.shared_declaration = Some(true);
                         }
@@ -835,15 +1089,32 @@ impl<'a> Collector<'a> {
 
         // --- JS arrow/function assignments ------------------------------------
         if is_js(self.lang) && matches!(k, "lexical_declaration" | "variable_declaration") {
-            let declarators: Vec<Node> = children(node).into_iter().filter(|c| c.kind() == "variable_declarator").collect();
+            let declarators: Vec<Node> = children(node)
+                .into_iter()
+                .filter(|c| c.kind() == "variable_declarator")
+                .collect();
             for declarator in &declarators {
                 let value = declarator.child_by_field_name("value");
                 let target = declarator.child_by_field_name("name");
                 let callable = value
-                    .map(|v| matches!(v.kind(), "arrow_function" | "function_expression" | "function" | "generator_function"))
+                    .map(|v| {
+                        matches!(
+                            v.kind(),
+                            "arrow_function"
+                                | "function_expression"
+                                | "function"
+                                | "generator_function"
+                        )
+                    })
                     .unwrap_or(false);
                 let is_ident = target.map(|t| t.kind() == "identifier").unwrap_or(false);
                 if !(is_ident && (callable || scope != Scope::Function)) {
+                    // A local binding may contain an object method, a callback
+                    // registration or an inline type with method signatures.
+                    // Keep the enclosing scope without indexing the local itself.
+                    if scope == Scope::Function {
+                        self.collect(*declarator, prefix, Some(node), scope);
+                    }
                     continue;
                 }
                 let name = text_of(target.unwrap(), self.src);
@@ -859,7 +1130,10 @@ impl<'a> Collector<'a> {
                     "variable"
                 };
                 let (start_off, end_off) = if declarators.len() == 1 {
-                    let s = if parent.map(|p| p.kind() == "export_statement").unwrap_or(false) {
+                    let s = if parent
+                        .map(|p| p.kind() == "export_statement")
+                        .unwrap_or(false)
+                    {
                         parent.unwrap().start_byte()
                     } else {
                         node.start_byte()
@@ -879,7 +1153,11 @@ impl<'a> Collector<'a> {
                     children: Vec::new(),
                     comment_start_line: None,
                     comment_start_offset: None,
-                    shared_declaration: if declarators.len() > 1 { Some(true) } else { None },
+                    shared_declaration: if declarators.len() > 1 {
+                        Some(true)
+                    } else {
+                        None
+                    },
                     list_member: None,
                 };
                 if let Some((line, offset)) = comment_start_row(parent, node, self.spec) {
@@ -889,7 +1167,11 @@ impl<'a> Collector<'a> {
                     }
                 }
                 if let Some(v) = value {
-                    let vscope = if callable { Scope::Function } else { Scope::Class };
+                    let vscope = if callable {
+                        Scope::Function
+                    } else {
+                        Scope::Class
+                    };
                     sym.children = self.children_of(v, &qualified, vscope);
                 }
                 self.out.push(sym);
@@ -904,7 +1186,12 @@ impl<'a> Collector<'a> {
             if let Some(key) = key {
                 if key.kind() == "property_identifier" {
                     let callable = value
-                        .map(|v| matches!(v.kind(), "arrow_function" | "function_expression" | "function"))
+                        .map(|v| {
+                            matches!(
+                                v.kind(),
+                                "arrow_function" | "function_expression" | "function"
+                            )
+                        })
                         .unwrap_or(false);
                     let kind = if callable {
                         "method"
@@ -920,7 +1207,11 @@ impl<'a> Collector<'a> {
                     };
                     let mut children_out = Vec::new();
                     if let Some(v) = value {
-                        let vscope = if callable { Scope::Function } else { Scope::Class };
+                        let vscope = if callable {
+                            Scope::Function
+                        } else {
+                            Scope::Class
+                        };
                         children_out = self.children_of(v, &qualified, vscope);
                     }
                     let slot = self.emit(node, name, kind, prefix, parent);
@@ -950,6 +1241,7 @@ pub(crate) fn parser_for(lang: &'static str) -> Option<tree_sitter::Parser> {
         "go" => tree_sitter_go::LANGUAGE.into(),
         "c" => tree_sitter_c::LANGUAGE.into(),
         "cpp" => tree_sitter_cpp::LANGUAGE.into(),
+        "css" => tree_sitter_css::LANGUAGE.into(),
         "java" => tree_sitter_java::LANGUAGE.into(),
         "c_sharp" => tree_sitter_c_sharp::LANGUAGE.into(),
         "lua" => tree_sitter_lua::LANGUAGE.into(),
@@ -959,4 +1251,62 @@ pub(crate) fn parser_for(lang: &'static str) -> Option<tree_sitter::Parser> {
         return None;
     }
     Some(parser)
+}
+
+#[cfg(test)]
+mod syntax_error_tests {
+    use super::*;
+
+    fn site(signature: SyntaxErrorSignature, row: u32) -> SyntaxErrorSite {
+        SyntaxErrorSite {
+            signature,
+            kind: "ERROR".to_string(),
+            row,
+            end_row: row,
+            column: 0,
+        }
+    }
+
+    #[test]
+    fn syntax_error_diff_uses_a_bounded_multiset_of_signatures() {
+        let original = SyntaxErrorSignature {
+            kind_id: 7,
+            missing: false,
+            content_sha256: [1; 32],
+        };
+        let added = SyntaxErrorSignature {
+            kind_id: 8,
+            missing: true,
+            content_sha256: [2; 32],
+        };
+        let before = SyntaxErrorSet {
+            sites: vec![site(original, 1), site(original, 2)],
+            truncated: false,
+        };
+        let after = SyntaxErrorSet {
+            sites: vec![site(original, 8), site(added, 9)],
+            truncated: false,
+        };
+        let diff = diff_syntax_errors(&before, &after).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].signature, added);
+        assert_eq!(diff[0].row, 9);
+
+        let incomplete = SyntaxErrorSet {
+            sites: Vec::new(),
+            truncated: true,
+        };
+        assert!(diff_syntax_errors(&before, &incomplete).is_none());
+    }
+
+    #[test]
+    fn syntax_error_extraction_keeps_bounded_source_locations() {
+        let source = "fn broken() {\n    let value = ;\n}";
+        let (_, partial, errors) =
+            Collector::extract_file_with_errors(std::path::Path::new("x.rs"), source, "rust");
+        let errors = errors.expect("Rust parser is available");
+        assert!(partial);
+        assert!(!errors.sites.is_empty());
+        assert!(errors.sites.iter().any(|site| site.row == 1));
+    }
 }

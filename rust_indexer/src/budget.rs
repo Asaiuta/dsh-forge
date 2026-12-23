@@ -10,8 +10,24 @@ use serde_json::Value;
 pub const PAGE_BYTES: usize = 32 * 1024;
 /// Single-file read window (spec §1 raised the old 50 KiB page to 64 KiB).
 pub const READ_WINDOW_BYTES: usize = 64 * 1024;
-/// Batch read: rendered + value combined.
-pub const READ_BATCH_BYTES: usize = 32 * 1024;
+/// Batch text appears in both channels. Bound each independently, leaving room
+/// for Query's source receipt, project ID and (in pipelines) delivered indexes.
+#[derive(Clone, Copy)]
+pub enum BatchBudget {
+    Standalone,
+    Composed,
+}
+
+impl BatchBudget {
+    pub fn fits(self, value: &Value, rendered: &str) -> bool {
+        let limit = match self {
+            Self::Standalone => READ_WINDOW_BYTES - 512,
+            Self::Composed => PAGE_BYTES - 1024,
+        };
+        rendered.len() <= limit && json_bytes(value) <= limit
+    }
+}
+
 /// Whole-line cap for a rendered read row; the marker text is part of the
 /// built-in contract and must stay byte-identical (src/tools-read-file.ts).
 pub const READ_LINE_MAX_CHARS: usize = 2000;
@@ -37,7 +53,11 @@ pub struct V2Error {
 
 impl V2Error {
     pub fn new(code: &'static str, message: impl Into<String>, recover: impl Into<String>) -> Self {
-        V2Error { code, message: message.into(), recover: recover.into() }
+        V2Error {
+            code,
+            message: message.into(),
+            recover: recover.into(),
+        }
     }
     pub fn eparam(message: impl Into<String>, recover: impl Into<String>) -> Self {
         Self::new("EPARAM", message, recover)
@@ -63,7 +83,10 @@ impl V2Error {
 
     /// One rendered line: `error: CODE: message` + the recovery hint.
     pub fn rendered(&self) -> String {
-        format!("error: {}: {}\nrecover: {}", self.code, self.message, self.recover)
+        format!(
+            "error: {}: {}\nrecover: {}",
+            self.code, self.message, self.recover
+        )
     }
 
     pub fn to_value(&self) -> Value {
@@ -79,7 +102,10 @@ impl std::fmt::Display for V2Error {
 
 impl From<std::io::Error> for V2Error {
     fn from(e: std::io::Error) -> Self {
-        V2Error::eio(format!("io: {e}"), "retry; if it persists the file or directory may be locked")
+        V2Error::eio(
+            format!("io: {e}"),
+            "retry; if it persists the file or directory may be locked",
+        )
     }
 }
 
@@ -126,7 +152,11 @@ pub fn output_fit<T>(items: &[T], render: impl Fn(&[T]) -> String, budget: usize
     let (mut low, mut high) = (0usize, items.len());
     while low < high {
         let middle = (low + high).div_ceil(2);
-        if text_bytes(&render(&items[..middle])) <= budget { low = middle } else { high = middle - 1 }
+        if text_bytes(&render(&items[..middle])) <= budget {
+            low = middle
+        } else {
+            high = middle - 1
+        }
     }
     low
 }
@@ -136,7 +166,11 @@ pub fn output_fit<T>(items: &[T], render: impl Fn(&[T]) -> String, budget: usize
 /// chars instead of UTF-16 units — Rust strings cannot hold lone surrogates).
 /// Returns the fragment and the end offset; fails when one code point is
 /// already over budget.
-pub fn output_fragment(source: &str, offset: usize, max_bytes: usize) -> Result<(String, usize), V2Error> {
+pub fn output_fragment(
+    source: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<(String, usize), V2Error> {
     let chars: Vec<char> = source.chars().collect();
     let offset = offset.min(chars.len());
     let mut low = 0usize;
@@ -145,14 +179,24 @@ pub fn output_fragment(source: &str, offset: usize, max_bytes: usize) -> Result<
     while low <= high {
         let middle = (low + high) / 2;
         let candidate: String = chars[offset..offset + middle].iter().collect();
-        if candidate.len() <= max_bytes { best = middle; low = middle + 1 } else if middle == 0 { break } else { high = middle - 1 }
+        if candidate.len() <= max_bytes {
+            best = middle;
+            low = middle + 1
+        } else if middle == 0 {
+            break;
+        } else {
+            high = middle - 1
+        }
     }
     if best == 0 && offset < chars.len() {
         // Even one char over budget: the caller chose a budget too small to
         // hold a code point, which is a bug, not a page.
         let one: String = chars[offset..offset + 1].iter().collect();
         if one.len() > max_bytes {
-            return Err(V2Error::epage("output fragment budget cannot fit one code point", "narrow the selection or raise the page budget"));
+            return Err(V2Error::epage(
+                "output fragment budget cannot fit one code point",
+                "narrow the selection or raise the page budget",
+            ));
         }
     }
     let text: String = chars[offset..offset + best].iter().collect();
@@ -171,7 +215,11 @@ pub fn output_preview(source: &str, chars: usize, max_bytes: usize) -> String {
         Ok(v) => v,
         Err(_) => (String::new(), 0),
     };
-    if end < count { format!("{text}\u{2026}") } else { text }
+    if end < count {
+        format!("{text}\u{2026}")
+    } else {
+        text
+    }
 }
 
 #[cfg(test)]
@@ -181,8 +229,8 @@ mod tests {
     #[test]
     fn json_bytes_counts_serialized_utf8() {
         assert_eq!(json_bytes(&serde_json::json!("a")), 3); // "a"
-        // Multibyte payloads count their encoded width (serde_json does not
-        // escape non-ASCII), so the escaped copy can only ever be wider.
+                                                            // Multibyte payloads count their encoded width (serde_json does not
+                                                            // escape non-ASCII), so the escaped copy can only ever be wider.
         assert_eq!(json_bytes(&serde_json::json!("\u{4e2d}")), 5); // quote + 3 bytes + quote
         assert_eq!(text_bytes("\u{4e2d}"), 3);
     }
@@ -191,7 +239,10 @@ mod tests {
     fn response_bytes_counts_both_channels_and_json_escaping() {
         let rendered = "\"\\\n中";
         let value = serde_json::json!({ "text": rendered });
-        assert_eq!(response_bytes(&value, rendered), serde_json::to_vec(&value).unwrap().len() + rendered.len());
+        assert_eq!(
+            response_bytes(&value, rendered),
+            serde_json::to_vec(&value).unwrap().len() + rendered.len()
+        );
         assert!(json_bytes(&value) > rendered.len());
     }
 
@@ -199,7 +250,10 @@ mod tests {
     fn truncate_line_uses_exact_marker() {
         let long = "x".repeat(READ_LINE_MAX_CHARS + 10);
         let out = truncate_line(&long);
-        assert_eq!(out.chars().count(), READ_LINE_MAX_CHARS + "... (line truncated to 2000 chars)".chars().count());
+        assert_eq!(
+            out.chars().count(),
+            READ_LINE_MAX_CHARS + "... (line truncated to 2000 chars)".chars().count()
+        );
         assert!(out.ends_with("... (line truncated to 2000 chars)"));
         assert_eq!(truncate_line("short"), "short");
     }

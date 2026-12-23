@@ -8,7 +8,7 @@ pub fn detect_lang(path: &str) -> Option<&'static str> {
     let lang = match ext.as_str() {
         "js" | "mjs" | "cjs" | "jsx" => "javascript",
         "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
+        "tsx" | "vue" | "svelte" | "html" | "htm" => "tsx",
         "py" | "pyi" => "python",
         "rs" => "rust",
         "go" => "go",
@@ -26,7 +26,16 @@ pub fn detect_lang(path: &str) -> Option<&'static str> {
 pub fn supported(lang: &str) -> bool {
     matches!(
         lang,
-        "javascript" | "typescript" | "tsx"
-            | "python" | "rust" | "go" | "c" | "cpp" | "java" | "c_sharp" | "lua"
+        "javascript"
+            | "typescript"
+            | "tsx"
+            | "python"
+            | "rust"
+            | "go"
+            | "c"
+            | "cpp"
+            | "java"
+            | "c_sharp"
+            | "lua"
     )
 }

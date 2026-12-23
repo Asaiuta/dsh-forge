@@ -22,13 +22,35 @@ const BUDGET_MS: u128 = 400;
 /// Matches are evidence, not an enumeration; three is enough to fix the call.
 const MAX_HITS: usize = 3;
 /// Directories never worth entering (pseudo-filesystems, VCS metadata).
-const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", "$RECYCLE.BIN", "System Volume Information", "lost+found"];
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "lost+found",
+];
 /// Dependency trees and build output: the index-space answer for these is the
 /// visibility note, not a path, and they are most of any tree.
 const HEAVY_DIRS: &[&str] = &[
-    "node_modules", "bower_components", "jspm_packages", "target", "dist", "build", "out", "obj",
-    ".venv", "venv", "site-packages", "__pycache__", ".tox", ".next", ".nuxt", ".turbo",
-    ".parcel-cache", "coverage",
+    "node_modules",
+    "bower_components",
+    "jspm_packages",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "obj",
+    ".venv",
+    "venv",
+    "site-packages",
+    "__pycache__",
+    ".tox",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
 ];
 /// Longest reminder we are willing to add to a failed page.
 const MAX_NOTE: usize = 360;
@@ -46,9 +68,15 @@ pub fn literal_needle(query: &str) -> String {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
             .skip_while(|c| *c == '.')
             .collect();
-        if literal.chars().count() > best.chars().count() { best = literal; }
+        if literal.chars().count() > best.chars().count() {
+            best = literal;
+        }
     }
-    if best.chars().count() >= 3 { best } else { String::new() }
+    if best.chars().count() >= 3 {
+        best
+    } else {
+        String::new()
+    }
 }
 
 pub struct AbsenceWalk {
@@ -74,8 +102,13 @@ pub fn walk_for_name(root: &Path, needle: &str) -> AbsenceWalk {
             truncated = true;
             break;
         }
-        if depth + 1 > MAX_DEPTH { continue; }
-        let entries = match std::fs::read_dir(&dir) { Ok(iter) => iter, Err(_) => continue };
+        if depth + 1 > MAX_DEPTH {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(iter) => iter,
+            Err(_) => continue,
+        };
         for entry in entries.flatten() {
             visited += 1;
             if visited >= MAX_ENTRIES || started.elapsed().as_millis() > BUDGET_MS {
@@ -83,13 +116,23 @@ pub fn walk_for_name(root: &Path, needle: &str) -> AbsenceWalk {
                 break 'walk;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if name.to_lowercase().contains(&lower) {
                 hits.push((child_rel.clone(), is_dir));
-                if hits.len() >= MAX_HITS { break 'walk; }
+                if hits.len() >= MAX_HITS {
+                    break 'walk;
+                }
             }
-            if is_dir && depth + 1 <= MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) && !HEAVY_DIRS.contains(&name.as_str()) {
+            if is_dir
+                && depth + 1 <= MAX_DEPTH
+                && !SKIP_DIRS.contains(&name.as_str())
+                && !HEAVY_DIRS.contains(&name.as_str())
+            {
                 queue.push_back((dir.join(&name), child_rel, depth + 1));
             }
         }
@@ -100,7 +143,9 @@ pub fn walk_for_name(root: &Path, needle: &str) -> AbsenceWalk {
 /// Clip a path for a note, keeping the tail (the part that names the thing).
 fn clip(value: &str, max: usize) -> String {
     let count = value.chars().count();
-    if count <= max { return value.to_string(); }
+    if count <= max {
+        return value.to_string();
+    }
     let head = (max - 1).div_ceil(2);
     let tail = max - 1 - head;
     let head_text: String = value.chars().take(head).collect();
@@ -114,8 +159,16 @@ fn clip(value: &str, max: usize) -> String {
 /// disk, so every segment is listable here.
 fn clause(hit: &(String, bool), matches: usize, truncated: bool) -> String {
     let shown = clip(&hit.0, 58);
-    let rest = if matches > 1 { format!(" (+{} more)", matches - 1) } else { String::new() };
-    let partial = if truncated { "; disk walk stopped early, list is partial" } else { "" };
+    let rest = if matches > 1 {
+        format!(" (+{} more)", matches - 1)
+    } else {
+        String::new()
+    };
+    let partial = if truncated {
+        "; disk walk stopped early, list is partial"
+    } else {
+        ""
+    };
     if hit.1 {
         let segment = hit.0.split('/').next().unwrap_or("");
         return format!(
@@ -130,7 +183,9 @@ fn clause(hit: &(String, bool), matches: usize, truncated: bool) -> String {
 /// sentence by construction.
 pub fn explain_absence(root: &Path, query: &str, walk: Option<&AbsenceWalk>) -> Option<String> {
     let needle = literal_needle(query);
-    if needle.is_empty() { return None; }
+    if needle.is_empty() {
+        return None;
+    }
     let owned;
     let walked = match walk {
         Some(w) => w,
@@ -139,10 +194,14 @@ pub fn explain_absence(root: &Path, query: &str, walk: Option<&AbsenceWalk>) -> 
             &owned
         }
     };
-    if walked.hits.is_empty() { return None; }
+    if walked.hits.is_empty() {
+        return None;
+    }
     let note = clause(&walked.hits[0], walked.hits.len(), walked.truncated);
     let count = note.chars().count();
-    if count <= MAX_NOTE { Some(note) } else {
+    if count <= MAX_NOTE {
+        Some(note)
+    } else {
         let head: String = note.chars().take(MAX_NOTE - 1).collect();
         Some(format!("{head}\u{2026}]"))
     }
@@ -178,7 +237,10 @@ mod tests {
         assert!(walk.hits[0].1, "directory hit");
         let note = explain_absence(&root, "**/genout/**", Some(&walk)).unwrap();
         assert!(note.contains("is a directory"), "{note}");
-        assert!(note.contains("search inside it with path=\"genout\""), "{note}");
+        assert!(
+            note.contains("search inside it with path=\"genout\""),
+            "{note}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

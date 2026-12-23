@@ -35,7 +35,7 @@ const DIR_BUDGET: usize = 40_000;
 
 /// Extensions `SCAN_EXTS` in src/tools-trace.ts accepts, without the dot.
 const SCAN_EXTS: &[&str] = &[
-    "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "html", "vue", "svelte", "py", "pyi",
+    "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "html", "htm", "cs", "vue", "svelte", "py", "pyi",
     "rs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "cppm", "ixx", "go", "java", "lua",
 ];
 
@@ -97,7 +97,9 @@ fn is_scan_candidate(name: &str) -> bool {
     if name == "go.mod" {
         return true;
     }
-    let Some(ext) = extension(name) else { return false };
+    let Some(ext) = extension(name) else {
+        return false;
+    };
     let bare = &ext[1..];
     SCAN_EXTS.contains(&bare) || BINARY_EXTS.contains(&bare)
 }
@@ -105,7 +107,10 @@ fn is_scan_candidate(name: &str) -> bool {
 /// `projectMetadata` in src/js-project.ts also accepts the ts/js config family:
 /// `/^(?:ts|js)config(?:\.[^/]+)?\.json$/`.
 fn is_ts_js_config(name: &str) -> bool {
-    let rest = match name.strip_prefix("tsconfig").or_else(|| name.strip_prefix("jsconfig")) {
+    let rest = match name
+        .strip_prefix("tsconfig")
+        .or_else(|| name.strip_prefix("jsconfig"))
+    {
         Some(rest) => rest,
         None => return false,
     };
@@ -191,10 +196,20 @@ fn read_entries(
         // The path handed to the matcher is relative: `matched_path_or_any_parents`
         // asserts on a rooted path, and a root spelled with a different case
         // than the one on disk would leave the strip to fail.
-        let relative: &Path = absolute.strip_prefix(base).unwrap_or_else(|_| Path::new(&rel));
-        let ignored = matcher.matched_path_or_any_parents(relative, false).is_ignore();
+        let relative: &Path = absolute
+            .strip_prefix(base)
+            .unwrap_or_else(|_| Path::new(&rel));
+        let ignored = matcher
+            .matched_path_or_any_parents(relative, false)
+            .is_ignore();
         let descend = kind == Kind::Dir && !ignored && !blacklisted(&name, &absolute);
-        out.push(Entry { rel, name_len: name.len(), kind, ignored, descend });
+        out.push(Entry {
+            rel,
+            name_len: name.len(),
+            kind,
+            ignored,
+            descend,
+        });
     }
     Ok(out)
 }
@@ -229,7 +244,9 @@ fn replay(
         out.truncated = true;
         return;
     }
-    let Some(snapshot) = snapshots.get(dir) else { return };
+    let Some(snapshot) = snapshots.get(dir) else {
+        return;
+    };
     if snapshot.error {
         out.walk_errors += 1;
         return;
@@ -288,7 +305,14 @@ fn sequential(
         match entry.kind {
             Kind::Dir => {
                 if entry.descend {
-                    sequential(base, &dir.join(entry.name()), &format!("{}/", entry.rel), matcher, out, visited);
+                    sequential(
+                        base,
+                        &dir.join(entry.name()),
+                        &format!("{}/", entry.rel),
+                        matcher,
+                        out,
+                        visited,
+                    );
                 }
             }
             Kind::File => classify(entry, out),
@@ -326,10 +350,22 @@ pub fn collect(root: &str) -> Candidates {
                             next.push((dir.join(entry.name()), format!("{}/", entry.rel)));
                         }
                     }
-                    snapshots.insert(dir, Snapshot { entries, error: false });
+                    snapshots.insert(
+                        dir,
+                        Snapshot {
+                            entries,
+                            error: false,
+                        },
+                    );
                 }
                 Err(_) => {
-                    snapshots.insert(dir, Snapshot { entries: Vec::new(), error: true });
+                    snapshots.insert(
+                        dir,
+                        Snapshot {
+                            entries: Vec::new(),
+                            error: true,
+                        },
+                    );
                 }
             }
         }
@@ -448,28 +484,62 @@ mod tests {
         let mut sequential_result = Candidates::default();
         let rules = matcher(&fixture.root, &mut sequential_result);
         let mut visited = 0;
-        sequential(&fixture.root, &fixture.root, "", &rules, &mut sequential_result, &mut visited);
+        sequential(
+            &fixture.root,
+            &fixture.root,
+            "",
+            &rules,
+            &mut sequential_result,
+            &mut visited,
+        );
 
         same("walk", &walked, &sequential_result);
         assert!(walked.files.contains(&"main.js".to_string()));
         assert!(walked.files.contains(&"keep.js".to_string()));
         assert!(walked.files.contains(&"src/live.js".to_string()));
         assert!(walked.files.contains(&"other/sub/only.js".to_string()));
-        assert!(!walked.files.iter().any(|file| file.starts_with("dist/")), "dist/ children stay out");
-        assert!(!walked.files.contains(&"a.js".to_string()), "[ab].js excludes a");
-        assert!(!walked.files.contains(&"b.js".to_string()), "[ab].js excludes b");
-        assert!(walked.files.contains(&"c.js".to_string()), "the class is [ab], not [a-c]");
+        assert!(
+            !walked.files.iter().any(|file| file.starts_with("dist/")),
+            "dist/ children stay out"
+        );
+        assert!(
+            !walked.files.contains(&"a.js".to_string()),
+            "[ab].js excludes a"
+        );
+        assert!(
+            !walked.files.contains(&"b.js".to_string()),
+            "[ab].js excludes b"
+        );
+        assert!(
+            walked.files.contains(&"c.js".to_string()),
+            "the class is [ab], not [a-c]"
+        );
         assert!(!walked.files.contains(&"#hash.js".to_string()));
         assert!(!walked.files.contains(&"sub/only.js".to_string()));
         assert!(!walked.files.contains(&"cache/c.js".to_string()));
         assert!(!walked.files.contains(&"pkg/cache/c.js".to_string()));
         assert!(!walked.files.contains(&"src/gen/x.js".to_string()));
-        assert!(!walked.files.iter().any(|file| file.starts_with("node_modules/")));
+        assert!(!walked
+            .files
+            .iter()
+            .any(|file| file.starts_with("node_modules/")));
         assert!(!walked.files.iter().any(|file| file.starts_with(".git/")));
-        assert!(!walked.files.iter().any(|file| file.starts_with(".artifact/_dsh/")));
-        assert!(!walked.files.contains(&".artifact/z.js".to_string()), "a _dsh marker skips the whole dot-directory");
-        assert!(walked.files.contains(&".plain/y.js".to_string()), "a dot-directory without the marker is walked");
-        assert_eq!(walked.project, vec!["package.json", "sub/tsconfig.app.json"]);
+        assert!(!walked
+            .files
+            .iter()
+            .any(|file| file.starts_with(".artifact/_dsh/")));
+        assert!(
+            !walked.files.contains(&".artifact/z.js".to_string()),
+            "a _dsh marker skips the whole dot-directory"
+        );
+        assert!(
+            walked.files.contains(&".plain/y.js".to_string()),
+            "a dot-directory without the marker is walked"
+        );
+        assert_eq!(
+            walked.project,
+            vec!["package.json", "sub/tsconfig.app.json"]
+        );
         assert!(!walked.project.iter().any(|file| file.contains("tsconfigX")));
     }
 

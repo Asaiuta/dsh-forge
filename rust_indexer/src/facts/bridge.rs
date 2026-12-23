@@ -14,11 +14,20 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, TreeCursor};
 
 const FUNCTIONS: &[&str] = &[
-    "function_declaration", "generator_function_declaration", "function_expression",
-    "function", "generator_function", "arrow_function", "method_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "function_expression",
+    "function",
+    "generator_function",
+    "arrow_function",
+    "method_definition",
 ];
 const BLOCKS: &[&str] = &[
-    "statement_block", "for_statement", "for_in_statement", "catch_clause", "switch_body",
+    "statement_block",
+    "for_statement",
+    "for_in_statement",
+    "catch_clause",
+    "switch_body",
     "class_body",
 ];
 /// Deeper trees already fall back to WASM; the index must not recurse further.
@@ -39,11 +48,22 @@ pub struct Receiver {
 
 impl Receiver {
     fn plain(object: String, local: bool, uncertain: bool) -> Self {
-        Receiver { object, via_alias: false, uncertain, local, qualified: false, binding: None }
+        Receiver {
+            object,
+            via_alias: false,
+            uncertain,
+            local,
+            qualified: false,
+            binding: None,
+        }
     }
     /// A known local value that resolves to no declaration (a keyword node).
-    pub fn plain_local(object: String) -> Self { Self::plain(object, true, false) }
-    fn is_bridge(&self) -> bool { self.qualified || self.via_alias }
+    pub fn plain_local(object: String) -> Self {
+        Self::plain(object, true, false)
+    }
+    fn is_bridge(&self) -> bool {
+        self.qualified || self.via_alias
+    }
 }
 
 /// `AliasFact` in src/facts.ts, with the declaration identity attached.
@@ -88,7 +108,11 @@ impl<'t> BridgeScopes<'t> {
         let mut scopes = BridgeScopes {
             src,
             ascii: src.is_ascii(),
-            scopes: vec![Scope { parent: None, function: true, declarations: HashMap::new() }],
+            scopes: vec![Scope {
+                parent: None,
+                function: true,
+                declarations: HashMap::new(),
+            }],
             by_node: HashMap::new(),
             decls: Vec::new(),
         };
@@ -105,21 +129,31 @@ impl<'t> BridgeScopes<'t> {
     }
 
     /// Whether columns are bytes (pure ASCII) or need UTF-16 conversion.
-    pub fn ascii(&self) -> bool { self.ascii }
+    pub fn ascii(&self) -> bool {
+        self.ascii
+    }
 
-    fn text_of(&self, node: Node) -> String { self.t(node).to_string() }
+    fn text_of(&self, node: Node) -> String {
+        self.t(node).to_string()
+    }
 
     /// `propertyName`: the static property of a member access.
     fn property_name(&self, node: Node) -> Option<String> {
         let prop = field(node, "property")?;
-        matches!(prop.kind(), "property_identifier" | "identifier" | "private_property_identifier")
-            .then(|| self.text_of(prop))
+        matches!(
+            prop.kind(),
+            "property_identifier" | "identifier" | "private_property_identifier"
+        )
+        .then(|| self.text_of(prop))
     }
 
     /// `spanKey(spanOf(node))` — the identity a resolved alias is matched by.
     fn span_key(&self, node: Node) -> String {
         let span = super::span_of(node, self.src, self.ascii);
-        format!("{}:{}-{}:{}", span.start.line, span.start.column, span.end.line, span.end.column)
+        format!(
+            "{}:{}-{}:{}",
+            span.start.line, span.start.column, span.end.line, span.end.column
+        )
     }
 
     fn add(&mut self, scope: usize, name: Node, node: Node<'t>, value: Option<Node<'t>>) {
@@ -129,25 +163,38 @@ impl<'t> BridgeScopes<'t> {
             return;
         }
         let binding = self.span_key(name);
-        self.decls.push(Decl { node, value, scope, binding, reassigned: false, assigned: Vec::new() });
-        self.scopes[scope].declarations.insert(key, self.decls.len() - 1);
+        self.decls.push(Decl {
+            node,
+            value,
+            scope,
+            binding,
+            reassigned: false,
+            assigned: Vec::new(),
+        });
+        self.scopes[scope]
+            .declarations
+            .insert(key, self.decls.len() - 1);
     }
 
     /// Binding patterns: `this.names` in src/facts.ts.
     fn names(&self, pattern: Node<'t>) -> Vec<Node<'t>> {
         match pattern.kind() {
             "identifier" | "shorthand_property_identifier_pattern" => vec![pattern],
-            "pair_pattern" => field(pattern, "value").map(|value| self.names(value)).unwrap_or_default(),
-            "assignment_pattern" | "object_assignment_pattern" => {
-                field(pattern, "left").map(|left| self.names(left)).unwrap_or_default()
-            }
-            "required_parameter" | "optional_parameter" => {
-                field(pattern, "pattern").or_else(|| field(pattern, "name"))
-                    .map(|value| self.names(value)).unwrap_or_default()
-            }
-            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
-                self.kids(pattern).into_iter().flat_map(|child| self.names(child)).collect()
-            }
+            "pair_pattern" => field(pattern, "value")
+                .map(|value| self.names(value))
+                .unwrap_or_default(),
+            "assignment_pattern" | "object_assignment_pattern" => field(pattern, "left")
+                .map(|left| self.names(left))
+                .unwrap_or_default(),
+            "required_parameter" | "optional_parameter" => field(pattern, "pattern")
+                .or_else(|| field(pattern, "name"))
+                .map(|value| self.names(value))
+                .unwrap_or_default(),
+            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => self
+                .kids(pattern)
+                .into_iter()
+                .flat_map(|child| self.names(child))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -166,32 +213,50 @@ impl<'t> BridgeScopes<'t> {
     }
 
     fn index(&mut self, node: Node<'t>, parent: usize, depth: usize, cursor: &mut TreeCursor<'t>) {
-        if depth > MAX_DEPTH { return; }
+        if depth > MAX_DEPTH {
+            return;
+        }
         let kind = node.kind();
         let function = FUNCTIONS.contains(&kind);
         let name = field(node, "name");
-        if matches!(kind, "function_declaration" | "generator_function_declaration" | "class_declaration") {
-            if let Some(name) = name.filter(|n| n.kind() == "identifier") { self.add(parent, name, node, None); }
+        if matches!(
+            kind,
+            "function_declaration" | "generator_function_declaration" | "class_declaration"
+        ) {
+            if let Some(name) = name.filter(|n| n.kind() == "identifier") {
+                self.add(parent, name, node, None);
+            }
         }
         let mut scope = parent;
         if function || BLOCKS.contains(&kind) {
-            self.scopes.push(Scope { parent: Some(parent), function, declarations: HashMap::new() });
+            self.scopes.push(Scope {
+                parent: Some(parent),
+                function,
+                declarations: HashMap::new(),
+            });
             scope = self.scopes.len() - 1;
         }
         self.by_node.insert(node.id(), scope);
         if function {
             if let Some(params) = field(node, "parameters").or_else(|| field(node, "parameter")) {
-                for param in self.names(params) { self.add(scope, param, param, None); }
+                for param in self.names(params) {
+                    self.add(scope, param, param, None);
+                }
             }
             if let Some(name) = name.filter(|n| n.kind() == "identifier") {
-                if matches!(kind, "function_expression" | "function" | "generator_function") {
+                if matches!(
+                    kind,
+                    "function_expression" | "function" | "generator_function"
+                ) {
                     self.add(scope, name, node, None);
                 }
             }
         }
         if kind == "catch_clause" {
             if let Some(param) = field(node, "parameter") {
-                for bound in self.names(param) { self.add(scope, bound, param, None); }
+                for bound in self.names(param) {
+                    self.add(scope, bound, param, None);
+                }
             }
         }
         if kind == "variable_declarator" {
@@ -200,7 +265,10 @@ impl<'t> BridgeScopes<'t> {
             // `var`/`let`/`const` bind in the nearest function scope, not the
             // block that holds the statement.
             let mut owner = scope;
-            if node.parent().is_some_and(|parent| parent.kind() == "variable_declaration") {
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "variable_declaration")
+            {
                 while !self.scopes[owner].function {
                     match self.scopes[owner].parent {
                         Some(parent) => owner = parent,
@@ -210,24 +278,34 @@ impl<'t> BridgeScopes<'t> {
             }
             if let Some(pattern) = pattern {
                 let bound = pattern.kind() == "identifier";
-                for name in self.names(pattern) { self.add(owner, name, node, if bound { value } else { None }); }
+                for name in self.names(pattern) {
+                    self.add(owner, name, node, if bound { value } else { None });
+                }
             }
         }
         if kind == "import_specifier" {
             if let Some(local) = field(node, "alias").or_else(|| field(node, "name")) {
-                if local.kind() == "identifier" { self.add(scope, local, node, None); }
+                if local.kind() == "identifier" {
+                    self.add(scope, local, node, None);
+                }
             }
         } else if kind == "identifier"
-            && node.parent().is_some_and(|p| matches!(p.kind(), "import_clause" | "namespace_import"))
+            && node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "import_clause" | "namespace_import"))
         {
             self.add(scope, node, node, None);
         }
-        for child in Self::kids_with(node, cursor) { self.index(child, scope, depth + 1, cursor); }
+        for child in Self::kids_with(node, cursor) {
+            self.index(child, scope, depth + 1, cursor);
+        }
     }
 
     /// `this.writes`: a later assignment invalidates an initializer as an alias.
     fn writes(&mut self, node: Node<'t>, depth: usize, cursor: &mut TreeCursor<'t>) {
-        if depth > MAX_DEPTH { return; }
+        if depth > MAX_DEPTH {
+            return;
+        }
         let target = match node.kind() {
             "assignment_expression" | "augmented_assignment_expression" => field(node, "left"),
             "update_expression" => field(node, "argument"),
@@ -238,22 +316,36 @@ impl<'t> BridgeScopes<'t> {
                 let text = self.text_of(name);
                 if let Some(declaration) = self.declaration(node, &text) {
                     self.decls[declaration].reassigned = true;
-                    if let Some(value) = field(node, "right") { self.decls[declaration].assigned.push(value); }
+                    if let Some(value) = field(node, "right") {
+                        self.decls[declaration].assigned.push(value);
+                    }
                 }
             }
         }
-        for child in Self::kids_with(node, cursor) { self.writes(child, depth + 1, cursor); }
+        for child in Self::kids_with(node, cursor) {
+            self.writes(child, depth + 1, cursor);
+        }
     }
 
     fn declaration(&self, node: Node, name: &str) -> Option<usize> {
         let mut scope = *self.by_node.get(&node.id())?;
         loop {
-            if let Some(&found) = self.scopes[scope].declarations.get(name) { return Some(found); }
+            if let Some(&found) = self.scopes[scope].declarations.get(name) {
+                return Some(found);
+            }
             scope = self.scopes[scope].parent?;
         }
     }
 
-    pub fn receiver(&self, node: Node<'t>) -> Receiver { self.resolve(node, &HashSet::new()) }
+    /// Only a unique, unmodified local declaration is usable as import evidence.
+    pub(crate) fn binding_declaration(&self,node:Node,name:&str)->Option<Node<'t>> {
+        let decl=&self.decls[self.declaration(node,name)?];
+        (!decl.reassigned).then_some(decl.node)
+    }
+
+    pub fn receiver(&self, node: Node<'t>) -> Receiver {
+        self.resolve(node, &HashSet::new())
+    }
 
     fn resolve(&self, node: Node<'t>, visited: &HashSet<usize>) -> Receiver {
         let kind = node.kind();
@@ -263,14 +355,19 @@ impl<'t> BridgeScopes<'t> {
             return Receiver::plain(self.text_of(node), true, false);
         }
         if kind == "parenthesized_expression" {
-            if let Some(inner) = self.kids(node).into_iter().next() { return self.resolve(inner, visited); }
+            if let Some(inner) = self.kids(node).into_iter().next() {
+                return self.resolve(inner, visited);
+            }
         }
         if kind == "member_expression" {
             if let Some(base) = field(node, "object") {
                 if base.kind() == "identifier" && matches!(self.t(base), "window" | "globalThis") {
                     if let Some(member) = self.property_name(node) {
                         let shadowed = self.declaration(base, self.t(base)).is_some();
-                        return Receiver { qualified: true, ..Receiver::plain(member, false, shadowed) };
+                        return Receiver {
+                            qualified: true,
+                            ..Receiver::plain(member, false, shadowed)
+                        };
                     }
                 }
             }
@@ -280,11 +377,16 @@ impl<'t> BridgeScopes<'t> {
             let Some(declaration) = self.declaration(node, &text) else {
                 return Receiver::plain(text, false, false);
             };
-            if visited.contains(&declaration) { return Receiver::plain(text, true, false); }
+            if visited.contains(&declaration) {
+                return Receiver::plain(text, true, false);
+            }
             let decl = &self.decls[declaration];
             if visited.len() >= 8 {
-                return Receiver { via_alias: true, binding: Some(decl.binding.clone()),
-                    ..Receiver::plain(text, false, true) };
+                return Receiver {
+                    via_alias: true,
+                    binding: Some(decl.binding.clone()),
+                    ..Receiver::plain(text, false, true)
+                };
             }
             let mut seen = visited.clone();
             seen.insert(declaration);
@@ -298,7 +400,10 @@ impl<'t> BridgeScopes<'t> {
                 for assigned in self.decls[declaration].assigned.clone() {
                     let candidate = self.resolve(assigned, &seen);
                     if candidate.is_bridge() {
-                        value = Receiver { uncertain: true, ..candidate };
+                        value = Receiver {
+                            uncertain: true,
+                            ..candidate
+                        };
                         break;
                     }
                 }
@@ -320,7 +425,12 @@ impl<'t> BridgeScopes<'t> {
             for child in self.kids(node) {
                 let candidate = self.resolve(child, visited);
                 if candidate.is_bridge() {
-                    return Receiver { uncertain: true, via_alias: true, qualified: false, ..candidate };
+                    return Receiver {
+                        uncertain: true,
+                        via_alias: true,
+                        qualified: false,
+                        ..candidate
+                    };
                 }
             }
             Receiver::plain(self.text_of(node), true, false)
@@ -333,7 +443,9 @@ impl<'t> BridgeScopes<'t> {
         let decl = &self.decls[declaration];
         let identifier = field(decl.node, "name");
         let resolved = match identifier {
-            Some(identifier) if identifier.kind() == "identifier" => self.resolve(identifier, &HashSet::new()),
+            Some(identifier) if identifier.kind() == "identifier" => {
+                self.resolve(identifier, &HashSet::new())
+            }
             _ => {
                 let mut seen = HashSet::new();
                 seen.insert(declaration);
@@ -343,7 +455,9 @@ impl<'t> BridgeScopes<'t> {
                 }
             }
         };
-        if !resolved.is_bridge() { return None; }
+        if !resolved.is_bridge() {
+            return None;
+        }
         Some(Alias {
             name: name.to_string(),
             object: resolved.object,

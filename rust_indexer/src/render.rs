@@ -54,11 +54,6 @@ pub fn render_grep_items(items: &[GrepItem], header: &[String]) -> String {
 #[derive(Debug, Clone)]
 pub struct FindItem {
     pub path: String,
-    pub score: f64,
-    /// Row-shape parity with the host's fuzzy rows; the sidecar has no
-    /// frecency database, so the value is always 0.
-    #[allow(dead_code)]
-    pub frecency: f64,
     pub git: String,
     pub match_kind: String,
     pub modified: String,
@@ -70,9 +65,21 @@ pub fn render_find_items(items: &[FindItem], header: &[String]) -> String {
     let mut lines: Vec<String> = header.to_vec();
     for item in items {
         let bits: Vec<&str> = [
-            if item.match_kind.is_empty() { None } else { Some(item.match_kind.as_str()) },
-            if item.git.is_empty() { None } else { Some(item.git.as_str()) },
-            if item.modified.is_empty() { None } else { Some(item.modified.as_str()) },
+            if item.match_kind.is_empty() {
+                None
+            } else {
+                Some(item.match_kind.as_str())
+            },
+            if item.git.is_empty() {
+                None
+            } else {
+                Some(item.git.as_str())
+            },
+            if item.modified.is_empty() {
+                None
+            } else {
+                Some(item.modified.as_str())
+            },
         ]
         .into_iter()
         .flatten()
@@ -115,8 +122,20 @@ pub fn cap_lines(body: &str, budget: usize) -> (String, bool) {
 }
 
 /// Build a grep item from pieces, applying the shared line clip.
-pub fn make_grep_item(file: &str, line: u64, col: usize, raw_line: &str, context: Option<Vec<ContextLine>>) -> GrepItem {
-    GrepItem { file: file.to_string(), line, col, text: clip_line(raw_line), context }
+pub fn make_grep_item(
+    file: &str,
+    line: u64,
+    col: usize,
+    raw_line: &str,
+    context: Option<Vec<ContextLine>>,
+) -> GrepItem {
+    GrepItem {
+        file: file.to_string(),
+        line,
+        col,
+        text: clip_line(raw_line),
+        context,
+    }
 }
 
 #[cfg(test)]
@@ -136,7 +155,11 @@ mod tests {
 
     #[test]
     fn multi_hits_group_under_one_path_heading() {
-        let items = [item("src/a.rs", 3, "first"), item("src/a.rs", 9, "second"), item("src/b.rs", 1, "lone")];
+        let items = [
+            item("src/a.rs", 3, "first"),
+            item("src/a.rs", 9, "second"),
+            item("src/b.rs", 1, "lone"),
+        ];
         let out = render_grep_items(&items, &[]);
         assert_eq!(out, "src/a.rs\n  3: first\n  9: second\nsrc/b.rs:1: lone");
     }
@@ -144,7 +167,10 @@ mod tests {
     #[test]
     fn context_lines_render_under_their_hit() {
         let mut hit = item("a.rs", 2, "needle");
-        hit.context = Some(vec![ContextLine { line: 1, text: "before".into() }]);
+        hit.context = Some(vec![ContextLine {
+            line: 1,
+            text: "before".into(),
+        }]);
         let out = render_grep_items(&[hit], &["[note]".to_string()]);
         assert_eq!(out, "[note]\na.rs:2: needle\n  1 | before");
     }
@@ -152,8 +178,18 @@ mod tests {
     #[test]
     fn find_items_shape_the_parenthetical() {
         let items = [
-            FindItem { path: "src/a.rs".into(), score: 0.9, frecency: 0.0, git: "".into(), match_kind: "exact".into(), modified: "2026-01-02".into() },
-            FindItem { path: "b.rs".into(), score: 0.5, frecency: 0.0, git: "".into(), match_kind: "".into(), modified: "".into() },
+            FindItem {
+                path: "src/a.rs".into(),
+                git: "".into(),
+                match_kind: "exact".into(),
+                modified: "2026-01-02".into(),
+            },
+            FindItem {
+                path: "b.rs".into(),
+                git: "".into(),
+                match_kind: "".into(),
+                modified: "".into(),
+            },
         ];
         let out = render_find_items(&items, &[]);
         assert_eq!(out, "src/a.rs  (exact, 2026-01-02)\nb.rs");
