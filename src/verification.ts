@@ -26,9 +26,81 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
+import ignore from 'ignore'
+import { canonicalTarget, readBoundedFile, within } from './fs-paths.ts'
 import { withFileLock } from './write-gates.ts'
 import { atomicWrite, storeFor, type StorePaths } from './ledger.ts'
-import { candidateSetDrift } from './trace-candidates.ts'
+
+const CANDIDATE_FILE_CAP = 20_000
+const CANDIDATE_VISIT_CAP = 200_000
+const CANDIDATE_EXTENSIONS = new Set([
+  '.c', '.cc', '.cjs', '.cpp', '.cppm', '.cts', '.cxx', '.go', '.h', '.hh',
+  '.hpp', '.html', '.hxx', '.ixx', '.java', '.js', '.jsx', '.lua', '.mjs',
+  '.mts', '.py', '.pyi', '.rs', '.svelte', '.ts', '.tsx', '.vue',
+  '.dll', '.elf', '.exe', '.node', '.so', '.wasm',
+])
+const IGNORE_RULES = new Map<string, { text: string; rules: ReturnType<typeof ignore> }>()
+
+function isProjectMetadataFile(name: string): boolean {
+  return name === 'package.json'
+    || name === 'pnpm-workspace.yaml'
+    || /^(?:ts|js)config(?:\.[^/]+)?\.json$/.test(name)
+    || name === 'pyproject.toml'
+    || name === 'setup.cfg'
+    || name === 'Cargo.toml'
+    || name === 'go.mod'
+    || name === 'go.work'
+}
+
+/** Added/deleted inputs and an incomplete walk invalidate an archived trace check. */
+function candidateSetDrift(workspace: string, expected: readonly string[]): string[] {
+  let walkErrors = 0
+  let text = ''
+  const gitignore = path.join(workspace, '.gitignore')
+  if (existsSync(gitignore)) {
+    try { text = readFileSync(gitignore, 'utf8') }
+    catch { walkErrors++ }
+  }
+  let cached = IGNORE_RULES.get(workspace)
+  if (!cached || cached.text !== text) {
+    cached = { text, rules: ignore().add(text) }
+    IGNORE_RULES.delete(workspace)
+    IGNORE_RULES.set(workspace, cached)
+    if (IGNORE_RULES.size > 8) IGNORE_RULES.delete(IGNORE_RULES.keys().next().value!)
+  }
+  const rules = cached.rules
+  const actual = new Set<string>()
+  let visited = 0
+  let truncated = false
+  const walk = (dir: string, prefix = ''): void => {
+    if (actual.size >= CANDIDATE_FILE_CAP || visited > CANDIDATE_VISIT_CAP) { truncated = true; return }
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) }
+    catch { walkErrors++; return }
+    for (const entry of entries) {
+      if (actual.size >= CANDIDATE_FILE_CAP || visited > CANDIDATE_VISIT_CAP) { truncated = true; return }
+      visited++
+      const abs = path.join(dir, entry.name)
+      const rel = prefix + entry.name
+      if (rules.ignores(rel)) continue
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.dsh') continue
+        if (entry.name.startsWith('.') && existsSync(path.join(abs, '_dsh'))) continue
+        walk(abs, rel + '/')
+      } else if (entry.isFile()) {
+        if (isProjectMetadataFile(entry.name) || CANDIDATE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+          actual.add(rel)
+        }
+      }
+    }
+  }
+  walk(workspace)
+  const previous = new Set(expected)
+  const drifted = [...actual].filter(file => !previous.has(file))
+  for (const file of previous) if (!actual.has(file)) drifted.push(file)
+  if (truncated || walkErrors > 0) drifted.push('(incomplete source discovery)')
+  return drifted
+}
 
 /**
  * One captured stream of a host execution.
@@ -69,12 +141,10 @@ export type CheckStatus = 'passed' | 'failed' | 'partial' | 'not_run' | 'unavail
  * What kind of check produced a result.
  *
  * `process` is deliberately separate from `tests`. A process exiting 0 is a fact
- * about a process; it is not a statement that the tests inside it succeeded. The
- * contract's vocabulary has no slot for that distinction because it assumed the
- * TAP interpretation layer would exist; until it does, recording a process run
- * as `tests` would be exactly the false claim the module is built to avoid.
+ * about a process. Test counts require a recognizable, complete report.
+ * A function returning a value only passes with an explicit expectation.
  */
-export type CheckKind = 'bridge' | 'syntax' | 'ipc' | 'types' | 'tests' | 'process' | 'external'
+export type CheckKind = 'bridge' | 'syntax' | 'ipc' | 'types' | 'tests' | 'process' | 'function' | 'external'
 
 /**
  * Where a result came from. `external-report` is a report a user or agent
@@ -98,6 +168,13 @@ export interface CheckFinding {
   source?: CheckSourceRef
 }
 
+export interface DependencyScope {
+  selected: number
+  added: number
+  unresolved: number
+  limited: boolean
+}
+
 export interface CheckCoverage {
   /** Files the check actually examined. */
   files: number
@@ -113,6 +190,7 @@ export interface CheckResult {
   status: CheckStatus
   reason?: string
   coverage: CheckCoverage
+  tests?: { passed: number; failed: number; skipped: number }
   findings: CheckFinding[]
   /** Each recipe retains its own host and complete-stream references. */
   execution?: { callId: string; recipeId: string; exitCode: number | null; output: HostOutputRef }
@@ -132,7 +210,10 @@ export interface VerificationRecord {
   workspaceId: string
   checkPlanId?: string
   batchIds: number[]
-  afterHashes: Array<{ file: string; hash: string | null }>
+  afterHashes: Array<{ file: string; hash: string | null; bytes?: number }>
+  /** Selected files precede automatically discovered dependencies in afterHashes. */
+  dependencyScope?: DependencyScope
+  missingCandidates?: string[]
   /** Complete source/config discovery set, present on a formal bridge check. */
   traceFiles?: string[]
   checks: CheckResult[]
@@ -203,6 +284,30 @@ export function readRevision(store: StorePaths): { revision: number; records: nu
 
 export function sha256Bytes(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
+}
+
+function sameCanonicalPath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/** Fail closed on unreadable or redirected inputs. Absence is evidence too. */
+export function matchesInput(root:string, input:VerificationRecord['afterHashes'][number], memo?:Map<string,string>): boolean {
+  try {
+    const canonicalRoot = canonicalTarget(path.resolve(root))
+    const target = path.resolve(canonicalRoot, input.file)
+    if (!within(canonicalRoot, target)) return false
+    const canonical = canonicalTarget(target)
+    if (!within(canonicalRoot, canonical) || !sameCanonicalPath(canonical, target)) return false
+    const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical
+    const cached = memo?.get(key)
+    if (cached !== undefined) return cached === input.hash
+    const info = statSync(canonical, { throwIfNoEntry: false })
+    if (input.hash === null) return !info?.isFile()
+    if (!info?.isFile() || (input.bytes !== undefined && info.size !== input.bytes)) return false
+    const hash = sha256Bytes(readBoundedFile(canonical, Math.min(input.bytes ?? Infinity, 8 * 1024 * 1024)))
+    memo?.set(key, hash)
+    return hash === input.hash
+  } catch { return false }
 }
 
 /** Hash one workspace-relative file, or `null` when it no longer exists. */
@@ -376,14 +481,18 @@ export function aggregateChecks(required: readonly string[], results: readonly C
  * restores the timestamp would otherwise let an old pass survive, and that is
  * precisely the case M1.5 forbids.
  */
-export function applicabilityOf(record: VerificationRecord, workspace: string): RecordApplicability {
+export function applicabilityOf(record: VerificationRecord, workspace: string, memo?:Map<string,string>): RecordApplicability {
   const verdict = aggregateChecks(record.requiredChecks, record.checks, record.provenance)
   if (record.schema !== VERIFICATION_SCHEMA) {
     return { record, applicable: false, drifted: [], verdict, effective: 'stale', reason: 'evidence_schema' }
   }
   const drifted: string[] = []
   for (const entry of record.afterHashes) {
-    if (hashWorkspaceFile(workspace, entry.file) !== entry.hash) drifted.push(entry.file)
+    const matches = record.dependencyScope ? matchesInput(workspace,entry,memo) : hashWorkspaceFile(workspace,entry.file)===entry.hash
+    if (!matches) drifted.push(entry.file)
+  }
+  for (const file of record.missingCandidates ?? []) {
+    if (!matchesInput(workspace,{file,hash:null},memo)) drifted.push(file)
   }
   if (record.traceFiles !== undefined) {
     for (const file of candidateSetDrift(workspace, record.traceFiles)) if (!drifted.includes(file)) drifted.push(file)

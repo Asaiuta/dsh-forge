@@ -1,7 +1,7 @@
 /**
- * The settings page's bridge to the host: two JSON routes on the host web server.
+ * Host routes for settings, the ledger, operations and Git.
  *
- * This is a *separate cordis row* (`dsh-forge-http`) rather than part of the main
+ * This is a *separate cordis row* (`dsh-forge-ng-http`) rather than part of the main
  * plugin, for the same reason `dsh-blackhole` splits its routes out: the main row
  * injects `tools`/`commands`/`fs`/`systemPrompt` and has to keep loading in
  * headless and SDK profiles, which serve no web server. A row that injects
@@ -10,13 +10,9 @@
  *
  * ## Why `configEditor.edit()` and not `dsh-settings`
  *
- * The page changes `surface`, which decides which tools register. `dsh-settings`'
- * volatile form commits a change into the *running* fiber
- * instead of remounting it, so the names would change on the page and not in the
- * registry. `configEditor.edit()` takes the other path on purpose — it validates
- * the candidate config, writes it to the current profile's patch, and hands it to
- * the Loader's normal lifecycle, which remounts this row and re-registers the
- * surface. That is the whole reason that service exists.
+ * Built-in tool visibility and status command registration depend on the
+ * Forge plugin lifecycle. `configEditor.edit()` validates the configuration,
+ * writes the profile patch and lets the Loader remount the main row.
  *
  * ## What it does not do
  *
@@ -35,23 +31,21 @@ import {
   CONFIG_PATH,
   ConfigEditError,
   FORGE_ROW_ID,
-  HARNESSMM_ROW_ID,
   nextConfig,
-  nextHarnessConfig,
   readSettings,
-  readHarnessSettings,
 } from './config-api.ts'
-import { ledgerBatchDetail, ledgerList, ledgerNodeSnapshot, LedgerApiError } from './ledger-api.ts'
+import { ledgerBatchDetail, ledgerList, ledgerNodeSnapshot, LedgerApiError, type LedgerBatchView, type LedgerSymbolChange } from './ledger-api.ts'
+import { isProjectWrite, PROJECT_READS, Sidecar, SidecarCallError } from './sidecar.ts'
 import { createLedgerRollbackService, type LedgerRollbackOptions } from './ledger-rollback.ts'
-import { createExecutionGuard, type ForgeFileSystem, type ForgePolicyService } from './execution.ts'
-import { cancelOperation, inspectOperation, listOperationRecords, runOperation } from './operations.ts'
+import { createExecutionGuard, type ForgeFileSystem, type ForgePolicyService } from '../src-ng/execution.ts'
+import { cancelOperation, inspectOperation, listOperationRecords } from './operations.ts'
 import { GitReadError, readGitDiff, readGitStatus } from './git-reader.ts'
 import { readGitReview } from './git-review.ts'
 import { createGitRun, DIFF_SIDE_MAX_BYTES, readWorktreeText, type SubprocessLike } from './git-subprocess.ts'
 import { dshSessionScope, type DshSessionScope } from './dsh-identity.ts'
 import { canonicalWorkspace } from './fs-paths.ts'
 
-export const name = 'dsh-forge-http'
+export const name = 'dsh-forge-ng-http'
 
 /**
  * Both services are required, not probed: without `webServer` there is no page to
@@ -116,6 +110,7 @@ interface HttpHostContext {
   webServer: WebServerService
   configEditor: ConfigEditorService
   get?(name: string): unknown
+  on?(event: string, listener: () => void): (() => void) | void
   effect(setup: () => Generator<unknown>, label?: string): unknown
   logger?: { warn(message: string): void }
 }
@@ -215,7 +210,7 @@ function findEntry(editor: ConfigEditorService): ProfileEntryLike {
  * @param editor - reads the host's config editor from the live context.
  * @returns the request handler.
  */
-export function createConfigHandler(editor: () => ConfigEditorService | undefined, harnessActive: () => boolean = () => false) {
+export function createConfigHandler(editor: () => ConfigEditorService | undefined) {
   return async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const current = editor()
@@ -224,9 +219,7 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
         return
       }
       if (request.method === 'GET') {
-        const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge-ng/harnessmm')
-        send(response, 200, { ok: true, state: { ...readSettings(findEntry(current).options.config),
-          ...readHarnessSettings(harness?.options.config, harness !== undefined, harnessActive()) } })
+        send(response, 200, { ok: true, state: readSettings(findEntry(current).options.config) })
         return
       }
       if (request.method !== 'POST') {
@@ -236,25 +229,166 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
 
       const body = await readJson(request)
       const entry = findEntry(current)
-      const harness = current.entries().find(row => row.options.id === HARNESSMM_ROW_ID && row.options.name === 'dsh-forge-ng/harnessmm')
-      const schedulerEdit = body !== null && typeof body === 'object'
-        && (Object.hasOwn(body, 'harnessmmEnabled') || Object.hasOwn(body, 'harnessmmSelector'))
-      if (schedulerEdit && !harness) throw new ConfigEditError('请先更新并重新加载 Forge 插件，缺少 HarnessMM 配置条目')
       let written: Record<string, unknown> = {}
-      await current.edit(schedulerEdit ? harness! : entry, (config) => {
-        written = schedulerEdit ? nextHarnessConfig(config, body) : nextConfig(config, body)
+      await current.edit(entry, (config) => {
+        written = nextConfig(config, body)
         return written
       })
       // The write remounts this row; the new state is read back from what was
       // persisted rather than from the editor, so the page and the file agree
       // even if the remount is still in flight.
-      send(response, 200, { ok: true, state: { ...readSettings(schedulerEdit ? entry.options.config : written),
-        ...readHarnessSettings(schedulerEdit ? written : harness?.options.config, harness !== undefined, harnessActive()) } })
+      send(response, 200, { ok: true, state: readSettings(written) })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       // A rejected value is the user's to fix; anything else is ours.
       send(response, error instanceof ConfigEditError ? 400 : 500, { ok: false, error: message })
     }
+  }
+}
+
+/** Idle TTL before a warm ledger sidecar is disposed. */
+const DEFAULT_SIDECAR_IDLE_MS = 45_000
+
+const activeLedgerEngines = new Set<() => void>()
+let ledgerEngineExitHookRegistered = false
+
+function registerLedgerEngineCleanup(dispose: () => void): () => void {
+  if (!ledgerEngineExitHookRegistered) {
+    ledgerEngineExitHookRegistered = true
+    process.on('exit', () => {
+      for (const cleanup of [...activeLedgerEngines]) cleanup()
+    })
+  }
+  activeLedgerEngines.add(dispose)
+  return () => { activeLedgerEngines.delete(dispose) }
+}
+
+interface SidecarLike {
+  run(request: Record<string, unknown> & { method: string }): Promise<{ rendered: string; value: Record<string, unknown> }>
+  dispose(): void
+  setIdle?(idle: boolean): void
+}
+
+interface LedgerEngineEntry {
+  sidecar: SidecarLike
+  binary: string
+  pending: number
+  timer?: ReturnType<typeof setTimeout>
+  disposed: boolean
+  unregisterExit: () => void
+}
+
+// Keep HTTP RPCs off the tool execution queue. Start the engine lazily,
+// keep it warm across sequential requests until idle TTL expires or the
+// plugin disposes, and drop broken instances so the next call respawns cleanly.
+function ledgerEngine(options: {
+  binary?: () => string | undefined
+  idleTimeoutMs?: number
+  createSidecar?: (binaryPath: string) => SidecarLike
+} = {}) {
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_SIDECAR_IDLE_MS
+  const createSidecar = options.createSidecar ?? ((binaryPath: string) => new Sidecar(binaryPath))
+  let current: LedgerEngineEntry | undefined
+  const entries = new Set<LedgerEngineEntry>()
+
+  function disposeEntry(entry: LedgerEngineEntry | undefined): void {
+    if (!entry) return
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    if (current === entry) current = undefined
+    entries.delete(entry)
+    if (entry.disposed) return
+    entry.disposed = true
+    entry.unregisterExit()
+    try { entry.sidecar.dispose() } catch { /* best-effort teardown */ }
+  }
+
+  function scheduleIdle(entry: LedgerEngineEntry): void {
+    if (entry.disposed || current !== entry || entry.pending > 0) return
+    if (idleTimeoutMs <= 0) {
+      disposeEntry(entry)
+      return
+    }
+    entry.sidecar.setIdle?.(true)
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      if (entry.pending === 0) disposeEntry(entry)
+    }, idleTimeoutMs)
+    entry.timer.unref?.()
+  }
+
+  const call = async (request: Record<string, unknown> & { method: string }) => {
+    const binary = options.binary?.() || Sidecar.defaultBinary()
+    if (current && (current.disposed || current.binary !== binary)) {
+      const stale = current
+      current = undefined
+      if (stale.pending === 0) disposeEntry(stale)
+    }
+    let entry = current
+    if (!entry) {
+      const sidecar = createSidecar(binary)
+      const created: LedgerEngineEntry = {
+        sidecar,
+        binary,
+        pending: 0,
+        disposed: false,
+        unregisterExit: () => {},
+      }
+      created.unregisterExit = registerLedgerEngineCleanup(() => disposeEntry(created))
+      entries.add(created)
+      current = created
+      entry = created
+    }
+    if (entry.timer !== undefined) {
+      clearTimeout(entry.timer)
+      entry.timer = undefined
+    }
+    entry.pending++
+    entry.sidecar.setIdle?.(false)
+    let transportError = false
+    try {
+      return await entry.sidecar.run(request)
+    } catch (error) {
+      if (!(error instanceof SidecarCallError)) {
+        transportError = true
+        disposeEntry(entry)
+      }
+      throw error
+    } finally {
+      entry.pending--
+      if (entry.pending === 0) {
+        if (transportError || entry.disposed || current !== entry) {
+          disposeEntry(entry)
+        } else {
+          scheduleIdle(entry)
+        }
+      }
+    }
+  }
+
+  const dispose = () => {
+    for (const entry of [...entries]) disposeEntry(entry)
+  }
+
+  return { call, dispose }
+}
+
+function attachSymbolChanges(detail: LedgerBatchView, result: Record<string, unknown>) {
+  if (result.view !== 'symbols' || !Array.isArray(result.symbols) || !Array.isArray(result.skipped)) {
+    detail.symbolStatus = 'unavailable'
+    return
+  }
+  detail.symbolStatus = result.complete === true ? 'complete' : 'partial'
+  const byAddress = new Map(detail.nodes.map(node => [node.node, node]))
+  for (const change of result.symbols as LedgerSymbolChange[]) {
+    const node = byAddress.get(change.node)
+    if (node && node.file === change.path) (node.symbols ??= []).push(change)
+  }
+  for (const row of result.skipped) {
+    const node = byAddress.get(row.node)
+    if (node && node.file === row.path) node.symbolSkipped = row.reason
   }
 }
 
@@ -269,9 +403,48 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
  *
  * @returns the request handler.
  */
-export function createLedgerHandler(options: LedgerRollbackOptions & { resolveSessionScope?: SessionScopeResolver } = {}) {
-  const rollback = createLedgerRollbackService(options)
-  return async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+export type LedgerHandler = ((request: IncomingMessage, response: ServerResponse) => Promise<void>) & {
+  dispose(): void
+}
+
+export function createLedgerHandler(options: LedgerRollbackOptions & {
+  resolveSessionScope?: SessionScopeResolver
+  sidecarPath?: () => string | undefined
+  idleTimeoutMs?: number
+  createSidecar?: (binaryPath: string) => SidecarLike
+} = {}): LedgerHandler {
+  const engine = ledgerEngine({
+    binary: options.sidecarPath,
+    idleTimeoutMs: options.idleTimeoutMs,
+    createSidecar: options.createSidecar,
+  })
+  const call = engine.call
+  const rollback = createLedgerRollbackService(options, call)
+  async function plan(input: Record<string,unknown>, scope: DshSessionScope, writing:boolean) {
+    const { project:action, sessionId, workspace, ...args } = input
+    if (!options.guard) throw new LedgerApiError('DSH filesystem execution guard is unavailable',503)
+    if (sessionId !== scope.sessionId || typeof workspace !== 'string' || !path.isAbsolute(workspace) || canonicalWorkspace(workspace) !== scope.workspace) {
+      throw new LedgerApiError('workspace does not match the current session')
+    }
+    if (!(writing ? isProjectWrite(action) : PROJECT_READS.some(name=>name===action && name!=='report'))) throw new LedgerApiError('工程操作或请求方法不匹配')
+    const allowed=writing ? ['projectId','text','revision','todoId','status','name','prefix'] : ['projectId','offset','text']
+    if (Object.keys(args).some(key=>!allowed.includes(key))) throw new LedgerApiError('未知的工程参数')
+    if (!writing && args.offset !== undefined) {
+      if (!/^\d{1,5}$/.test(String(args.offset))) throw new LedgerApiError('工程分页参数无效')
+      args.offset=Number(args.offset)
+    }
+    const {agent,agentId,agentName,rootSessionId}=scope
+    await options.guard({agent,cwd:scope.workspace}, {}, 'forge_project')
+    try {
+      const result=await call({method:'project',root:scope.workspace,rootSessionId,action,...args,
+        ...(writing?{dsh:{sessionId,agentId,agentName,rootSessionId}}:{})})
+      return {ok:true,...result.value}
+    } catch(error) {
+      if(error instanceof SidecarCallError) throw new LedgerApiError(error.message,error.detail.code==='EREV'?409:400)
+      throw error
+    }
+  }
+  const handle = async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (request.method !== 'GET' && request.method !== 'POST') {
       send(response, 405, { ok: false, error: '只支持 GET 与 POST' })
       return
@@ -283,13 +456,41 @@ export function createLedgerHandler(options: LedgerRollbackOptions & { resolveSe
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new LedgerApiError('请求体必须是 JSON 对象')
         if (!options.resolveSessionScope) throw new LedgerApiError('session-scoped rollback service is unavailable', 503)
         const scope = options.resolveSessionScope(body.sessionId)
+        if (Object.hasOwn(body,'project')) {
+          send(response,200,await plan(body,scope,true))
+          return
+        }
         send(response, 200, { ok: true, ...await rollback(body, scope) })
         return
       }
       const url = new URL(request.url ?? '/', 'http://localhost')
       const scope = resolveRequestScope(url, options.resolveSessionScope)
       const workspace = scope.workspace
+      if (url.searchParams.has('project')) {
+        send(response,200,await plan(Object.fromEntries(url.searchParams),scope,false))
+        return
+      }
       const address = url.searchParams.get('node')
+      if (url.searchParams.has('action')) {
+        const allowed = new Set(['action','sessionId','workspace','fromBatch','toBatch','includePatch'])
+        if (url.searchParams.get('action') !== 'export' || [...url.searchParams.keys()].some(k => !allowed.has(k))) {
+          throw new LedgerApiError('导出只接受会话、批次范围和 includePatch')
+        }
+        const range: Record<string, number> = {}
+        for (const key of ['fromBatch','toBatch']) {
+          if (!url.searchParams.has(key)) continue
+          const id = Number(url.searchParams.get(key))
+          if (!Number.isSafeInteger(id) || id < 1) throw new LedgerApiError('批次必须是正整数')
+          range[key] = id
+        }
+        const patch = url.searchParams.get('includePatch') ?? '0'
+        if (!['0','1'].includes(patch) || range.fromBatch > range.toBatch) throw new LedgerApiError('导出选项或批次范围无效')
+        const report = await call({ method: 'report', root: workspace, rootSessionId: scope.rootSessionId, ...range, includePatch: patch === '1' })
+        send(response, 200, { ok: true, markdown: report.rendered, ...report.value })
+        return
+      }
+      const symbols = url.searchParams.get('symbols')
+      if (symbols !== null && (symbols !== '1' || !url.searchParams.has('batch'))) throw new LedgerApiError('symbols=1 requires a batch')
       if (address !== null) {
         if (url.searchParams.has('batch')) throw new LedgerApiError('node snapshot and batch detail are exclusive')
         const side = url.searchParams.get('side')
@@ -313,6 +514,14 @@ export function createLedgerHandler(options: LedgerRollbackOptions & { resolveSe
           send(response, 404, { ok: false, error: `没有批次 #${id}` })
           return
         }
+        if (symbols === '1') {
+          try {
+            attachSymbolChanges(detail, (await call({ method: 'history', root: workspace, rootSessionId: scope.rootSessionId, batch: id, view: 'symbols' })).value)
+          } catch {
+            // Snapshot review remains available when the engine is offline.
+            detail.symbolStatus = 'unavailable'
+          }
+        }
         send(response, 200, { ok: true, ...detail })
         return
       }
@@ -324,6 +533,7 @@ export function createLedgerHandler(options: LedgerRollbackOptions & { resolveSe
       send(response, error instanceof LedgerApiError ? error.status : error instanceof ConfigEditError ? 400 : 503, { ok: false, error: error instanceof Error ? error.message : String(error) })
     }
   }
+  return Object.assign(handle, { dispose: engine.dispose })
 }
 
 
@@ -413,17 +623,25 @@ export function apply(ctx: Context): void {
     yield host.webServer.register({
       kind: 'exact',
       path: CONFIG_PATH,
-      handler: createConfigHandler(() => host.configEditor, () => optionalHostService<{ active: boolean }>(host, 'forgeHarnessmm')?.active === true),
+      handler: createConfigHandler(() => host.configEditor),
     })
+    const ledgerHandler = createLedgerHandler({ resolveSessionScope, sidecarPath: () => {
+      const config = host.configEditor?.entries().find(row => row.options.name === 'dsh-forge-ng')?.options.config as { sidecarPath?: string } | undefined
+      return config?.sidecarPath
+    }, guard: async (exec, args, tool) => {
+      const provider = optionalHostService<ForgeFileSystem>(host, 'fs')
+      if (!provider) throw new LedgerApiError('宿主没有提供 DSH 文件系统', 503)
+      const policy = optionalHostService<ForgePolicyService>(host, 'sandboxPolicy')
+      return createExecutionGuard(provider, {}, policy)(exec, args, tool)
+    } })
+    const disposeLedger = () => ledgerHandler.dispose()
+    yield disposeLedger
+    const offDispose = host.on?.('dispose', disposeLedger)
+    if (typeof offDispose === 'function') yield offDispose
     yield host.webServer.register({
       kind: 'exact',
       path: LEDGER_PATH,
-      handler: createLedgerHandler({ resolveSessionScope, guard: async (exec, args, tool) => {
-        const provider = optionalHostService<ForgeFileSystem>(host, 'fs')
-        if (!provider) throw new LedgerApiError('宿主没有提供 DSH 文件系统', 503)
-        const policy = optionalHostService<ForgePolicyService>(host, 'sandboxPolicy')
-        return createExecutionGuard(provider, {}, policy)(exec, args, tool)
-      } }),
+      handler: ledgerHandler,
     })
     yield host.webServer.register({ kind: 'exact', path: '/forge-operations', handler: createOperationsHandler(resolveSessionScope) })
     yield host.webServer.register({ kind: 'exact', path: GIT_PATH, handler: createGitHandler(() => optionalHostService<SubprocessLike>(host, 'subprocess')) })

@@ -37,7 +37,6 @@ import path from 'node:path'
 import { dataDir } from './data-dir.ts'
 import { withNativeWrite, type ForgeExec } from './write-gates.ts'
 import { operationFor, type OperationIdentity } from './operation-context.ts'
-import { markWritten } from './overlay.ts'
 import { isSymbolicLink } from './fs-paths.ts'
 
 /** Replace one file via a flushed sibling; the original survives failed writes. */
@@ -137,11 +136,13 @@ export function putBlob(store: StorePaths, raw: Buffer): { id: string; bytes: nu
   return { id, bytes: raw.length }
 }
 
-export function getBlob(store: StorePaths, id: string): Buffer | null {
+export function getBlob(store: StorePaths, id: string, maxOutputLength?: number): Buffer | null {
+  if (!/^[a-f0-9]{64}$/.test(id)) return null
   const target = path.join(store.blobsDir, `${id}.gz`)
   if (!existsSync(target)) return null
   try {
-    const bytes = gunzipSync(readFileSync(target))
+    if (maxOutputLength && statSync(target).size > maxOutputLength + 4096) return null
+    const bytes = gunzipSync(readFileSync(target), { maxOutputLength })
     return createHash('sha256').update(bytes).digest('hex') === id ? bytes : null
   } catch {
     return null
@@ -601,10 +602,6 @@ export function recoverStore(store: StorePaths): void {
     if (diskHash(plan.file) !== plan.expected) throw new Error(`transaction recovery file changed: ${plan.file}; recovery journal retained`)
     if (plan.bytes === null) rmSync(plan.file, { force: true })
     else atomicWrite(plan.file, plan.bytes)
-    // Recovery writes files the index has also not seen yet; same reason as
-    // commitFiles. A rollback that leaves search answering from the pre-rollback
-    // content is the exact failure this overlay exists to prevent.
-    markWritten(plan.file, plan.bytes)
   }
   rmSync(journalFile)
 }
@@ -636,11 +633,6 @@ export function commitFiles(store: StorePaths, batch: Omit<LedgerBatch, 't' | 'i
       if (diskHash(change.file) !== expected) throw new Error(`file changed at commit: ${change.file}`)
       if (change.after === null) rmSync(change.file, { force: true })
       else atomicWrite(change.file, change.after)
-      // The index will not know about this write for 2.3-4.3 s (measured), so
-      // record it here: search answers for this file come from these bytes until
-      // the overlay expires. Marked after the write, so a failed write can never
-      // shadow the file it did not change.
-      markWritten(change.file, change.after)
     }
     const committed = recordBatch(store, { ...batch, transaction: journal.transaction })
     try { rmSync(journalFile) } catch { /* next access completes cleanup */ }

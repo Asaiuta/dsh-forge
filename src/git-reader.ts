@@ -147,7 +147,7 @@ export function parsePorcelainV2(text: string): { branch: GitBranch; entries: Gi
  *
  * @returns path to counts, with `null` for binary.
  */
-export function parseNumstat(text: string): Map<string, { added: number; removed: number } | null> {
+export function parseNumstat(text: string, renames?: Map<string, string>): Map<string, { added: number; removed: number } | null> {
   const counts = new Map<string, { added: number; removed: number } | null>()
   const records = String(text ?? '').split('\0')
   for (let i = 0; i < records.length; i++) {
@@ -158,7 +158,11 @@ export function parseNumstat(text: string): Map<string, { added: number; removed
     if (first === -1 || second === -1) continue
     const added = record.slice(0, first), removed = record.slice(first + 1, second)
     let file = record.slice(second + 1)
-    if (!file && i + 2 < records.length) { file = records[i + 2]!; i += 2 }
+    if (!file && i + 2 < records.length) {
+      file = records[i + 2]!
+      if (file && records[i + 1]) renames?.set(file, records[i + 1]!)
+      i += 2
+    }
     if (!file) continue
     counts.set(file, added === '-' || removed === '-' ? null : { added: Number(added), removed: Number(removed) })
   }

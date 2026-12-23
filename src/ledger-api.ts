@@ -10,7 +10,7 @@
  *
  * Diffs are rendered per batch and only when asked for: `snapshotDiff` previews
  * complete local hunks under an 8 KiB budget. Oversized hunks are explicit;
- * ff_history can retrieve the complete patch in fragments. Both surfaces use
+ * the snapshot viewer can retrieve complete text in fragments. Both surfaces use
  * the same snapshot patch generator, independent of current workspace bytes.
  *
  * @module dsh-forge/ledger-api
@@ -60,6 +60,10 @@ export interface LedgerFileRow {
  * word would let an old pass read as a current pass.
  */
 export interface LedgerCheckRow {
+  kind: string
+  files: string[]
+  checks: number
+  dependencyScope?: import('./verification.ts').DependencyScope
   id: string
   recorded: string
   effective: string
@@ -93,6 +97,8 @@ export interface LedgerDetailNode {
   truncated: boolean
   /** Set when a snapshot blob is missing or corrupt; `diff` then carries the reason. */
   unreadable?: true
+  symbols?: LedgerSymbolChange[]
+  symbolSkipped?: string
 }
 
 export interface LedgerListView {
@@ -109,9 +115,21 @@ export interface LedgerListView {
   signers: Array<{ sessionId: string; agentId: string; agentName: string; parentAgentName?: string }>
 }
 
+export interface LedgerSymbolChange {
+  node: string
+  path: string
+  change: 'added' | 'modified' | 'removed'
+  qualifiedName: string
+  kind: string
+  ambiguousIdentity?: boolean
+  before?: [number, number]
+  after?: [number, number]
+}
+
 export interface LedgerBatchView {
   batch: LedgerBatchRow
   nodes: LedgerDetailNode[]
+  symbolStatus?: 'complete' | 'partial' | 'unavailable'
 }
 
 function toRow(batch: LedgerBatch, check: LedgerCheckRow | undefined): LedgerBatchRow {
@@ -129,22 +147,36 @@ function toRow(batch: LedgerBatch, check: LedgerCheckRow | undefined): LedgerBat
   }
 }
 
-/**
- * The newest archived verdict per batch.
- *
- * A batch can be verified more than once; the tab shows one badge, so the last
- * record by `finishedAt` wins. Applicability is recomputed here against the
- * current files — a stored record never gets to claim it still applies.
- */
+/** Rerunning the same recipe on the same selection supersedes it. A different
+ * command or input set cannot retire a failure. Show the most consequential
+ * result, preferring test evidence over a successful process exit. */
 function checksByBatch(store: StorePaths, ids: readonly number[]): Map<number, LedgerCheckRow> {
   const result = new Map<number, LedgerCheckRow>()
   if (ids.length === 0) return result
   const wanted = new Set(ids)
   const { records } = listRecords(store, { batchIds: [...wanted] })
-  const ordered = [...records].sort((left, right) => left.finishedAt.localeCompare(right.finishedAt))
-  for (const record of ordered) {
-    const view = applicabilityOf(record, store.root)
+  const seen = new Set<string>()
+  // Shared only by the checks displayed on this read. Never reuse hashes across refreshes.
+  const hashes = new Map<string,string>()
+  const rank = (row: LedgerCheckRow) => row.effective === 'failed' ? 5 : row.effective === 'stale' ? 4
+    : row.effective !== 'passed' ? 3 : row.kind === 'process' ? 1 : 2
+  for (const record of records) { // listRecords is newest first
+    const tracked = (record.afterHashes ?? []).map(f => f.file)
+    // Discovered files may change on rerun. Only the caller's selection identifies the recipe.
+    const selection = tracked.slice(0, record.dependencyScope?.selected).sort()
+    const files = tracked.sort()
+    const kind = record.checks.length === 1 ? record.checks[0]!.kind : 'combined'
+    const fresh = record.batchIds.filter(batch => {
+      const key = JSON.stringify([batch, kind, record.provenance, record.recipeId ?? record.id, selection])
+      if (!wanted.has(batch) || seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    if (!fresh.length) continue
+    const view = applicabilityOf(record, store.root, hashes)
     const row: LedgerCheckRow = {
+      kind, files, checks: 1,
+      ...(record.dependencyScope ? {dependencyScope:record.dependencyScope} : {}),
       id: record.id,
       recorded: view.verdict.status,
       effective: view.effective,
@@ -152,7 +184,11 @@ function checksByBatch(store: StorePaths, ids: readonly number[]): Map<number, L
       drifted: view.drifted,
       finishedAt: record.finishedAt,
     }
-    for (const batch of record.batchIds) if (wanted.has(batch)) result.set(batch, row)
+    for (const batch of fresh) {
+      const current = result.get(batch)
+      const selected = current && rank(current) >= rank(row) ? current : row
+      result.set(batch, { ...selected, checks: (current?.checks ?? 0) + 1 })
+    }
   }
   return result
 }
