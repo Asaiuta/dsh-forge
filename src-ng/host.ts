@@ -14,6 +14,8 @@
 import { defineTool, ToolArgsError, type ParameterSchemaSpec, type ValueSchemaSpec, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
 import { normalizeToolArgs, type ArgHygiene } from './param-hygiene.ts'
+import { isSingleReadQuery } from './query-dsl.ts'
+import { modelContent } from './model-content.ts'
 import type { ForgeFileSystem, ForgeFsEvents } from './execution.ts'
 import { compactionEvidence, type EvidenceValue } from './compaction-evidence.ts'
 
@@ -76,8 +78,11 @@ export function defineForgeTool<V, O extends ValueSchemaSpec>(factory: Factory<V
         typeof (value as Record<string, unknown>)?.workspace === 'string' ? (value as Record<string, string>).workspace
           : workdirOf(guarded))
       const content = factory.output.render(args, value as V)
+      if (content.length === 1 && content[0]?.type === 'text' && value && typeof value === 'object') {
+        content[0] = { type: 'text', text: modelContent(factory.name, args, value as Record<string, unknown>, guarded, content[0].text) }
+      }
       const result = resultEvidence ? { ...(value as Record<string, Json>), workspace: resultEvidence.workspace as string }
-        : factory.name === 'forge_read' ? { ...(value as Record<string, Json>), workspace: workdirOf(guarded) } : value
+        : factory.name === 'forge_query' && isSingleReadQuery(args) ? { ...(value as Record<string, Json>), workspace: workdirOf(guarded) } : value
       const key = JSON.stringify(result)
       const rendered = projections.get(input) ?? new Map<string, Array<{ type: 'text'; text: string }>>()
       rendered.set(key, content)

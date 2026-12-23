@@ -1,5 +1,6 @@
 /** Native read projection backed by exact evidence in the current provider request. */
 import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { isSingleReadQuery, parseQueryDsl } from './query-dsl.ts'
 
 type Data = Record<string, any>
 type Agent = { session: { id?: string; surface?: { contentGeneration?: unknown } } }
@@ -14,6 +15,14 @@ const encoded = (value: unknown): string => Array.isArray(value) ? `[${value.map
   : data(value) ? `{${Object.keys(value as object).sort().map(key => `${JSON.stringify(key)}:${encoded((value as Data)[key])}`).join(',')}}`
     : JSON.stringify(value) ?? 'undefined'
 const textContent = (body: string) => [{ type: 'text' as const, text: body }]
+function canonicalQueryArgs(value: unknown): Data | undefined {
+  const raw = data(value)
+  if (!raw || typeof raw.query !== 'string') return
+  const out: Data = { query: raw.query }
+  if (typeof raw.reason === 'string' && raw.reason.trim() !== '') out.reason = raw.reason
+  if (typeof raw.teamTaskId === 'string' && raw.teamTaskId.trim() !== '') out.teamTaskId = raw.teamTaskId
+  return out
+}
 function generation(agent: Agent): number | undefined {
   try {
     const value = agent.session?.surface?.contentGeneration
@@ -40,17 +49,19 @@ function visible(options: Data, state: State): Map<Entry, string> {
     const calls = messages.flatMap((message, index) => message?.role === 'assistant' && Array.isArray(message.content)
       ? message.content.filter((block: Data) => block?.type === 'tool-call' && block.id === entry.callId)
         .map((call: Data) => ({ call, index, model: message.source?.kind === 'model' })) : [])
-    if (calls.length !== 1 || !calls[0].model || calls[0].index >= position || calls[0].call.name !== 'forge_read') continue
+    if (calls.length !== 1 || !calls[0].model || calls[0].index >= position || calls[0].call.name !== 'forge_query') continue
     try {
-      if (encoded(JSON.parse(calls[0].call.arguments)) === entry.args) proof.set(entry, entry.messageId)
+      const parsed = canonicalQueryArgs(JSON.parse(calls[0].call.arguments))
+      if (parsed && encoded(parsed) === entry.args) proof.set(entry, entry.messageId)
     } catch { /* Unparseable provider arguments do not establish identity. */ }
   }
   return proof
 }
 
 const COORDINATES = ['workspace', 'path', 'revision', 'snapshot', 'format', 'bytes', 'total', 'complete', 'successComplete', 'failed',
+  'fileLines', 'eof', 'displayTruncated', 'pageComplete',
   'nextCursor', 'nextOffset', 'nextCharOffset', 'index', 'startLine', 'endLine', 'capped', 'symbol', 'offset', 'end', 'view',
-  'row', 'lineStart', 'lineEnd', 'block', 'type', 'table', 'cell', 'page', 'charOffset', 'charEnd', 'recordComplete', 'recordEncoding']
+  'sheet', 'row', 'lineStart', 'lineEnd', 'block', 'type', 'table', 'cell', 'page', 'charOffset', 'charEnd', 'recordComplete', 'recordEncoding']
 function coordinates(value: Data): Data {
   return Object.fromEntries(COORDINATES.filter(key => ['string', 'number', 'boolean'].includes(typeof value[key])).map(key => [key, value[key]]))
 }
@@ -60,11 +71,18 @@ function compact(value: Data, entry: Entry, messageId: string): string {
   return `[Unchanged read; full body is present in this model request: call=${JSON.stringify(entry.callId)} message=${JSON.stringify(messageId)}. Fresh I/O completed.]\n${JSON.stringify(receipt)}`
 }
 function harmless(exec: Readonly<ToolExecution>): boolean {
-  if (['forge_read', 'forge_search', 'forge_symbols', 'forge_history', 'forge_trace', 'ops_inspect_local_file', 'ops_read_files',
+  if (exec.name === 'forge_query') {
+    const query = canonicalQueryArgs(exec.arguments)
+    if (!query || query.reason !== undefined) return false
+    try {
+      return !parseQueryDsl(query.query).some(step => step.op === 'stageEdit')
+    } catch { return false }
+  }
+  if (['forge_history', 'ops_inspect_local_file', 'ops_read_files',
     'ops_read_pdf', 'ops_read_docx', 'ops_read_table', 'ops_glob', 'ops_grep', 'ops_stat', 'ops_diff', 'ops_status', 'ops_discover_tools'].includes(exec.name)) return true
   const args = data(exec.arguments)
   return exec.name === 'forge_file' && args?.action === 'stat'
-    || ['forge_edit', 'forge_edit_lines', 'forge_edit_symbol'].includes(exec.name) && args?.dryRun === true
+    || exec.name === 'forge_edit' && args?.dryRun === true
     || exec.name === 'forge_rollback' && args?.rollbackMode === 'preview'
 }
 
@@ -154,12 +172,14 @@ export function createReadDedup(host: ReadDedupHost) {
   }
   return {
     wrap<T extends ToolDefinition>(tool: T): T {
-      if (tool.name !== 'forge_read' || !host.on) return tool
+      if (tool.name !== 'forge_query' || !host.on) return tool
       return { ...tool, finalizeContent(exec, result) {
         const inherited = tool.finalizeContent?.(exec, result)
         try {
           if (stopped || exec.parent || exec.signal?.aborted || result.isError || !exec.agent || !exec.token
             || typeof exec.callId !== 'string' || !exec.callId || exec.callId.length > 256) return inherited
+          const query = canonicalQueryArgs(exec.arguments)
+          if (!query || query.reason !== undefined || !isSingleReadQuery(query)) return inherited
           const value = data(result.value), body = bodyOf(result.content)
           if (!value || !body || value.error || Number(value.failed ?? 0) !== 0
             || typeof value.workspace !== 'string' || !value.workspace || !Array.isArray(value.items)
@@ -169,7 +189,7 @@ export function createReadDedup(host: ReadDedupHost) {
             || inherited !== undefined && bodyOf(inherited) !== body) return inherited
           const state = current(exec.agent as unknown as Agent)
           if (!state) return inherited
-          const args = encoded(exec.arguments)
+          const args = encoded(query)
           for (const [entry, messageId] of state.proof) {
             if (entry.args !== args || entry.workspace !== value.workspace || entry.body !== body) continue
             const short = compact(value, entry, messageId)

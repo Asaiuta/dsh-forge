@@ -1,53 +1,112 @@
-import type { ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { workdirOf, type ForgeExec } from './exec.ts'
-import type { Sidecar } from './sidecar.ts'
+import type { Sidecar } from '../src/sidecar.ts'
 import { runRequest } from './requests.ts'
 import type { DshLedgerServices } from './ledger-origin.ts'
 
-// Each tool has one targeting language. The deployed provider's strict schema
-// converter rejects object unions, so a discriminated union is not portable.
-const EDIT_OPTIONS: ParameterSchemaSpec = {
-  reason: { type: 'string', description: 'Required on commit; omitted for dryRun.' },
-  dryRun: { type: 'boolean', description: 'Preview without writing files, ledger or tickets. Default false.' },
-  teamTaskId: { type: 'string', description: 'Optional active Team task ID; auto-selected when unique.' },
-  receipt: { type: 'string', enum: ['summary', 'diff'], description: 'summary by default; diff appends hunks.' },
-  allowSyntaxErrors: { type: 'boolean', description: 'Allow syntax errors. Default false.' },
+// The host strict converter rejects object unions. One closed step schema
+// keeps mutually exclusive targeting modes explicit in nativeStep.
+const EDIT_PARAMETERS: ParameterSchemaSpec = {
+  files: { type: 'array', items: {
+    type: 'object', additionalProperties: false, properties: {
+      path: { type: 'string', required: true },
+      revision: { type: 'string' },
+      steps: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: {
+        find: { type: 'string' }, text: { type: 'string' },
+        target: { type: 'string', description: 'lines:M[-N], before:M, after:eof, before/after:symbol:Name.' },
+        expect: { type: 'string' }, drift: { type: 'integer' },
+        symbol: { type: 'string' },
+        operation: { type: 'string', enum: ['none', 'replace', 'delete', 'insert_before', 'insert_after'] },
+        scope: { type: 'string', enum: ['full', 'body'] },
+        nearLine: { type: 'integer' },
+      } } },
+    },
+  } },
+  match: { type: 'string', enum: ['block', 'literal', 'inline'] },
+  replace: { type: 'object', additionalProperties: false, properties: {
+    path: { type: 'string', required: true }, pattern: { type: 'string', required: true }, replacement: { type: 'string', required: true },
+    glob: { type: 'array', items: { type: 'string' } }, maxReplacements: { type: 'integer' }, maxFiles: { type: 'integer' },
+  } },
+  reason: { type: 'string' },
+  capsuleId: { type: 'string' },
+  dryRun: { type: 'boolean' },
+  teamTaskId: { type: 'string' },
+  receipt: { type: 'string', enum: ['summary', 'diff'] },
+  allowSyntaxErrors: { type: 'boolean' },
 }
 
-function editFiles(steps: ValueSchemaSpec): ParameterSchemaSpec {
-  return {
-    files: { type: 'array', required: true, description: '1-10 files, 1-50 steps each; atomic, using original snapshots.', items: {
-      type: 'object', additionalProperties: false, properties: {
-        path: { type: 'string', required: true, description: 'Absolute or workspace-relative file.' },
-        steps: { type: 'array', required: true, items: steps },
-        revision: { type: 'string', description: 'Optional SHA-256 from forge_read; mismatch aborts the batch.' },
-      },
-    } },
+type Data = Record<string, unknown>
+
+function normalizeEditStep(input: Data): Data {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input
+  const step: Data = { ...input }
+  for (const key of ['find', 'target', 'symbol', 'expect']) {
+    if (step[key] === '') delete step[key]
   }
+  if (step.nearLine === 0) delete step.nearLine
+  if (step.operation === 'none') delete step.operation
+  // scope only applies to symbol replace; drop enum placeholders in other modes.
+  if (step.operation !== 'replace') delete step.scope
+  // drift only applies to line targets with expect; drop integer placeholders otherwise.
+  if (step.target === undefined || step.expect === undefined) delete step.drift
+  return step
 }
 
-const TEXT_STEP: ValueSchemaSpec = { type: 'object', additionalProperties: false, properties: {
-  find: { type: 'string', required: true, description: 'Existing text from forge_read; include enough context to identify one match.' },
-  text: { type: 'string', required: true, description: 'Replacement text; empty deletes the match.' },
-} }
-
-const LINE_STEP: ValueSchemaSpec = { type: 'object', additionalProperties: false, properties: {
-  target: { type: 'string', required: true, description: 'Absolute selector: lines:10-20, lines:10, or before:10. Ranges are inclusive; before inserts at a boundary.' },
-  text: { type: 'string', required: true, description: 'Replacement or inserted text; empty deletes ranges, not insertions.' },
-  expect: { type: 'string', description: 'Expected first line or insertion anchor; re-anchor within 20 lines if moved.' },
-} }
+function normalizeEditArgs(input: Data): Data {
+  const args: Data = { ...input }
+  if (args.replace && typeof args.replace === 'object' && !Array.isArray(args.replace)) {
+    const replace: Data = { ...(args.replace as Data) }
+    if (Array.isArray(replace.glob) && replace.glob.length === 0) delete replace.glob
+    if (replace.maxReplacements === 0) delete replace.maxReplacements
+    if (replace.maxFiles === 0) delete replace.maxFiles
+    if (replace.path === '' && replace.pattern === '' && replace.replacement === '' && replace.glob === undefined) {
+      delete args.replace
+    } else {
+      args.replace = replace
+    }
+  }
+  if (Array.isArray(args.files)) {
+    const normalizedFiles = args.files.map((file: unknown) => {
+      if (!file || typeof file !== 'object' || Array.isArray(file)) return file
+      const entry: Data = { ...(file as Data) }
+      if (typeof entry.revision === 'string' && !entry.revision.trim()) delete entry.revision
+      if (Array.isArray(entry.steps)) entry.steps = entry.steps.map(step => normalizeEditStep(step as Data))
+      return entry
+    })
+    args.files = normalizedFiles
+    const steps = normalizedFiles.flatMap(file =>
+      file && typeof file === 'object' && !Array.isArray(file) && Array.isArray((file as Data).steps)
+        ? (file as Data).steps as Data[]
+        : [],
+    )
+    // Only find steps use literal/inline matching. When a batch has no find steps
+    // (pure target/symbol steps), drop padded match fillers so it defaults to block.
+    if (steps.length > 0 && steps.every(step => step.find === undefined)) {
+      delete args.match
+    }
+  } else {
+    delete args.match
+  }
+  if (args.allowSyntaxErrors === false) delete args.allowSyntaxErrors
+  if (typeof args.capsuleId === 'string' && args.dryRun === false) delete args.dryRun
+  return args
+}
 
 export const EDIT_OUTPUT_SCHEMA = {
   type: 'object', additionalProperties: false,
   properties: {
     status: { type: 'string', required: true },
+    written: { type: 'boolean' },
     batch: { type: 'integer' }, applied: { type: 'integer' }, dryRun: { type: 'boolean' },
     wouldApply: { type: 'integer' }, planRevision: { type: 'string' }, matched: { type: 'integer' },
     filesMatched: { type: 'integer' }, skipped: { type: 'integer' },
     files: { type: 'array', items: { type: 'object', additionalProperties: true } },
     ticket: { type: 'string' }, file: { type: 'string' },
     reports: { type: 'array', items: { type: 'object', additionalProperties: true } },
-    reason: { type: 'string' }, candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    diagnostics: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    reason: { type: 'string' }, capsuleId: { type: 'string' }, staged: { type: 'object', additionalProperties: true },
+    ambiguities: { type: 'array', items: { type: 'object', additionalProperties: true } },
+    candidates: { type: 'array', items: { type: 'object', additionalProperties: true } },
     diff: { type: 'object', additionalProperties: true }, notes: { type: 'array', items: { type: 'string' } },
   },
 } as const
@@ -55,115 +114,125 @@ export const EDIT_OUTPUT_SCHEMA = {
 function editOptions(args: Record<string, unknown>): Record<string, unknown> {
   return {
     ...(args.reason !== undefined ? { reason: args.reason } : {}),
-    ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
+    ...(args.dryRun === true ? { dryRun: true } : {}),
     ...(args.teamTaskId !== undefined ? { teamTaskId: args.teamTaskId } : {}),
-    ...(args.receipt !== undefined ? { receipt: args.receipt } : {}),
+    ...(args.receipt === 'diff' ? { receipt: 'diff' } : {}),
     ...(args.allowSyntaxErrors === true ? { revertOnSyntaxError: false } : {}),
   }
 }
 
-function nativeFiles(args: Record<string, unknown>, step: (value: Record<string, unknown>, location: string) => Record<string, unknown>) {
-  if (!Array.isArray(args.files) || args.files.length < 1 || args.files.length > 10) throw new Error('files must contain 1-10 entries; use [{path, steps:[...]}] even for one file')
-  return args.files.map((file, i) => {
-    if (typeof file.path !== 'string' || !file.path.trim()) throw new Error(`files[${i}].path must name a file`)
-    if (!Array.isArray(file.steps) || file.steps.length < 1 || file.steps.length > 50) throw new Error(`files[${i}].steps must contain 1-50 edits`)
-    return { path: file.path, steps: file.steps.map((value: Record<string, unknown>, j: number) => step(value, `files[${i}].steps[${j}]`)),
-      ...(typeof file.revision === 'string' && file.revision.trim() ? { revision: file.revision } : {}) }
-  })
+function nativeStep(step: Data, location: string, match: string): Data {
+  const { find, symbol, operation, nearLine, text } = step
+  const modes = [find, step.target, operation].filter(value => value !== undefined)
+  if (modes.length !== 1) throw new Error(location + ' requires exactly one of find, target, or symbol with operation')
+  if (symbol !== undefined && (typeof symbol !== 'string' || !symbol.trim())) throw new Error(location + '.symbol must be an exact qualified name')
+  if (nearLine !== undefined && (typeof nearLine !== 'number' || !Number.isSafeInteger(nearLine) || nearLine < 1 || nearLine > 0xFFFFFFFF)) {
+    throw new Error(location + '.nearLine must be a positive 1-based line number')
+  }
+  if (step.target === undefined && (step.expect !== undefined || step.drift !== undefined)) throw new Error(location + ' uses expect/drift without a line target')
+  if (operation === undefined && step.scope !== undefined) throw new Error(location + ' uses scope without a symbol operation')
+  if (find !== undefined) {
+    if (typeof find !== 'string' || !find.trim()) throw new Error(location + '.find must contain existing text from Query read')
+    if (typeof text !== 'string') throw new Error(location + '.text is required. Use an empty string to delete the match')
+    if (match === 'literal' && nearLine !== undefined) throw new Error(location + '.nearLine requires block or inline matching')
+    if (match !== 'block' && symbol !== undefined) throw new Error(location + '.symbol requires match=block')
+    if (match === 'inline' && /[\r\n]/.test(find)) throw new Error(location + '.find must be one line for match=inline')
+    return { find, replaceWith: text, ...(typeof symbol === 'string' ? { symbol: symbol.trim() } : {}),
+      ...(nearLine !== undefined ? { nearLine } : {}), ...(match === 'inline' ? { inline: true } : {}) }
+  }
+  if (match !== 'block') throw new Error(location + ' requires match=block')
+  if (operation !== undefined) {
+    if (typeof symbol !== 'string') throw new Error(location + '.symbol is required for a symbol operation')
+    if (step.scope === 'body' && operation !== 'replace') throw new Error('scope=body requires operation=replace')
+    if (operation === 'delete') {
+      if (text !== undefined && text !== '') throw new Error('operation=delete takes no text')
+    } else if (typeof text !== 'string' || !text.trim()) throw new Error('replace/insert require nonempty text. Use operation=delete to remove a symbol')
+    return { symbol: symbol.trim(), operation, ...(nearLine !== undefined ? { nearLine } : {}),
+      ...(step.scope !== undefined ? { scope: step.scope } : {}), ...(operation !== 'delete' ? { text } : {}) }
+  }
+  if (symbol !== undefined) throw new Error(location + ' cannot mix symbol with target. Use before:symbol:Name or after:symbol:Name')
+  const target = typeof step.target === 'string' ? step.target.trim() : ''
+  const range = /^lines:([1-9]\d*)(?:-([1-9]\d*))?$/.exec(target)
+  const insertion = /^before:([1-9]\d*)$/.exec(target)
+  const anchor = /^(before|after):symbol:(.+)$/.exec(target)
+  if (anchor) {
+    if (!anchor[2].trim() || typeof step.text !== 'string' || !step.text.length || step.expect !== undefined || step.drift !== undefined) throw new Error(location + ' requires a fixed symbol name and insertion text without expect or drift')
+    return { [anchor[1] + 'Symbol']: anchor[2].trim(), text: step.text, ...(step.nearLine !== undefined ? { nearLine: step.nearLine } : {}) }
+  }
+  if (step.nearLine !== undefined) throw new Error(location + '.nearLine requires a symbol anchor')
+  if (step.drift !== undefined && (!Number.isInteger(step.drift) || Number(step.drift) < 0 || Number(step.drift) > 200 || !step.expect)) throw new Error(location + '.drift requires expect and an integer from 0 to 200')
+  const append = target === 'after:eof'
+  const start = Number(range?.[1] ?? insertion?.[1]), end = Number(range?.[2] ?? range?.[1])
+  if ((!range && !insertion && !append) || (!append && (!Number.isSafeInteger(start) || range && (!Number.isSafeInteger(end) || end < start)))) {
+    throw new Error(`${location}.target=${JSON.stringify(target)} must be lines:<first>-<last>, lines:<line>, before:<line>, or after:eof; absolute line numbers start at 1 and last must be >= first. Re-read the intended range; a line count is not an end line.`)
+  }
+  if (typeof step.text !== 'string' || (insertion || append) && !step.text.length) throw new Error(`${location}.text is required; only lines: ranges accept empty text for deletion`)
+  if (append && typeof step.expect === 'string' && step.expect.length) throw new Error(`${location}.expect cannot be combined with after:eof`)
+  return { ...(append ? { append: true } : range ? { start, end } : { after: start - 1 }), text: step.text,
+    ...(step.drift !== undefined ? { drift: step.drift } : {}),
+    ...(typeof step.expect === 'string' && step.expect.length ? { expect: step.expect } : {}) }
 }
 
-function editFactory(sidecar: Sidecar, ledgerServices: DshLedgerServices | undefined, spec: {
-  name: string; description: string; parameters: ParameterSchemaSpec; argumentHelp: string
-  request(args: Record<string, unknown>): Record<string, unknown>
-}) {
-  const { request, ...surface } = spec
+function plan(args: Data): Data {
+  const { capsuleId, files, replace } = args
+  if ([capsuleId, files, replace].filter(v => v !== undefined).length !== 1) {
+    throw new Error('forge_edit requires exactly one of files, replace or capsuleId. A capsuleId commit accepts no file selectors or edit steps')
+  }
+  if (args.reason !== undefined && (typeof args.reason !== 'string' || !args.reason.trim())) {
+    throw new Error('reason must be a nonempty string when supplied. Omit it to stage a capsule')
+  }
+  if (typeof capsuleId === 'string') {
+    if (!args.reason) throw new Error('reason is required to commit an edit capsule')
+    if (args.match !== undefined || args.allowSyntaxErrors || args.dryRun) throw new Error('capsuleId commit accepts no match, dryRun or syntax override')
+    return { capsuleId: capsuleId.trim() }
+  }
+  if (replace) {
+    const spec = replace as Data
+    if (args.match !== undefined) throw new Error('replace uses literal matching. Omit match')
+    if (typeof spec.path !== 'string' || !spec.path.trim()) throw new Error('replace.path is required')
+    if (typeof spec.pattern !== 'string' || !spec.pattern.length) throw new Error('replace.pattern must be nonempty')
+    if (typeof spec.replacement !== 'string') throw new Error('replacement is required and may be empty')
+    return { path: spec.path, pattern: spec.pattern, replacement: spec.replacement,
+      ...(spec.glob !== undefined ? { glob: spec.glob } : {}),
+      ...(spec.maxReplacements ? { maxReplacements: spec.maxReplacements } : {}),
+      ...(spec.maxFiles ? { maxFiles: spec.maxFiles } : {}) }
+  }
+  if (!Array.isArray(files) || files.length < 1 || files.length > 64) throw new Error('files must contain 1-64 entries')
+  const match = String(args.match ?? 'block')
+  return { match: match === 'inline' ? 'block' : match, files: files.map((file, i) => {
+    if (typeof file.path !== 'string' || !file.path.trim()) throw new Error('files[' + i + '].path must name a file')
+    if (!Array.isArray(file.steps) || file.steps.length < 1 || file.steps.length > 100) throw new Error('files[' + i + '].steps must contain 1-100 edits')
+    if (file.revision === 'absent' && file.steps.length === 1 && file.steps[0].target === 'before:1' && file.steps[0].text === '') {
+      throw new Error(`files[${i}].steps[0].text is required. For an empty file use forge_file with action="create" and content="" (file_ops).`)
+    }
+    return { path: file.path, steps: file.steps.map((step: Data, j: number) => nativeStep(step, 'files[' + i + '].steps[' + j + ']', match)),
+      ...(typeof file.revision === 'string' && file.revision.trim() ? { revision: file.revision } : {}) }
+  }) }
+}
+
+export function createEditTool(sidecar: Sidecar, _execProps: unknown, ledgerServices?: DshLedgerServices) {
   const rendered = new WeakMap<object, string>()
   return {
-    ...surface,
-    hygiene: { keepEmpty: ['text'] },
-    output: { schema: EDIT_OUTPUT_SCHEMA, render: (_args: unknown, value: Record<string, unknown>) =>
+    name: 'forge_edit',
+    description: 'Disjoint edits, literal replace or capsuleId. Default block. Empty text deletes. Omit reason to stage. Use read revision or SHA-256. Create with revision="absent", target="before:1", nonempty text. Example: {"files":[{"path":"a.ts","steps":[{"find":"x","text":"y"}]}],"reason":"rename"}.',
+    parameters: EDIT_PARAMETERS,
+    argumentHelp: [
+      'forge_edit uses files with steps {find,text}, {target,text} or {symbol,operation,text?}. Literal/inline require find. Only symbol replace accepts scope="body".',
+      'Create with {"files":[{"path":"new.ts","revision":"absent","steps":[{"target":"before:1","text":"export {}"}]}],"reason":"add module"}. Use forge_file create for empty files.',
+      'Alternatively use replace (20 files by default, max 64) or commit a 15-minute capsule with capsuleId and reason. dryRun only previews.',
+    ].join(' '),
+    hygiene: { normalize: normalizeEditArgs, keepEmptyWhen: (args: Data) => args.reason === '' ? [] : ['reason'] },
+    output: { schema: EDIT_OUTPUT_SCHEMA, render: (_args: unknown, value: Data) =>
       [{ type: 'text' as const, text: rendered.get(value) ?? JSON.stringify(value) }] },
-    isConcurrencySafe: (args?: Record<string, unknown>) => args?.dryRun === true,
-    async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
+    isConcurrencySafe: (args?: Data) => args?.dryRun === true,
+    async execute(args: Data, exec: ForgeExec | undefined) {
       try {
-        if (args.dryRun !== true && (typeof args.reason !== 'string' || !args.reason.trim())) {
-          throw new Error(`reason is required when committing ${spec.name}; add a short explanation, or set dryRun:true to preview without writing`)
-        }
-        const target = request(args)
         const response = await runRequest(sidecar, {
-          method: 'edit', root: workdirOf(exec), ...target, ...editOptions(args),
+          method: 'edit', root: workdirOf(exec), ...plan(args), ...editOptions(args),
         }, exec, ledgerServices)
         rendered.set(response.value, response.rendered)
         return response.value
       } catch (error) { return { error: error instanceof Error ? error.message : String(error) } }
     },
   }
-}
-
-export function createEditTool(sidecar: Sidecar, _execProps: unknown, ledgerServices?: DshLedgerServices) {
-  return editFactory(sidecar, ledgerServices, {
-    name: 'forge_edit',
-    description: 'Atomically replace known text in 1-10 files. Example: {"files":[{"path":"a.ts","steps":[{"find":"old","text":"new"}]}],"reason":"rename"}. Empty text deletes; use forge_edit_lines for absolute lines. Ambiguous matches return a ticket.',
-    parameters: {
-      ...editFiles(TEXT_STEP),
-      match: { type: 'string', enum: ['block', 'literal', 'inline'], description: 'block (default) matches whole lines with indent tolerance; literal is exact; inline matches within one line.' },
-      ...EDIT_OPTIONS,
-    },
-    argumentHelp: 'forge_edit uses {files:[{path,steps:[{find,text}],revision?}],match?:"block"|"literal"|"inline",reason?}. Use text:"" to delete. For numbered lines use forge_edit_lines; for a symbol use forge_edit_symbol. Remove old path/steps/edit/content/sourceSymbol top-level fields and step start/end/inline/replaceWith fields.',
-    request: args => ({
-      match: args.match === 'inline' ? 'block' : args.match ?? 'block',
-      files: nativeFiles(args, (step, location) => {
-        if (typeof step.find !== 'string' || !step.find.trim()) throw new Error(`${location}.find must contain existing text from forge_read`)
-        if (typeof step.text !== 'string') throw new Error(`${location}.text is required; use an empty string to delete the match`)
-        if (args.match === 'inline' && /[\r\n]/.test(step.find)) throw new Error(`${location}.find must be one line for match=inline; use block for whole lines or literal for exact multiline text`)
-        return { find: step.find, replaceWith: step.text, ...(args.match === 'inline' ? { inline: true } : {}) }
-      }),
-    }),
-  })
-}
-
-export function createEditLinesTool(sidecar: Sidecar, ledgerServices?: DshLedgerServices) {
-  return editFactory(sidecar, ledgerServices, {
-    name: 'forge_edit_lines',
-    description: 'Atomically edit absolute line ranges. Example: {"files":[{"path":"a.ts","steps":[{"target":"lines:10-20","text":"new"}]}],"reason":"update"}. Coordinates use the original snapshot; use forge_edit for text matches.',
-    parameters: { ...editFiles(LINE_STEP), ...EDIT_OPTIONS },
-    argumentHelp: 'forge_edit_lines uses {files:[{path,steps:[{target:"lines:10-20"|"lines:10"|"before:10",text,expect?}],revision?}],reason?}. text:"" deletes a range. Text matching uses forge_edit; symbol operations use forge_edit_symbol.',
-    request: args => ({ files: nativeFiles(args, (step, location) => {
-      const target = typeof step.target === 'string' ? step.target.trim() : ''
-      const range = /^lines:([1-9]\d*)(?:-([1-9]\d*))?$/.exec(target)
-      const insertion = /^before:([1-9]\d*)$/.exec(target)
-      const start = Number(range?.[1] ?? insertion?.[1]), end = Number(range?.[2] ?? range?.[1])
-      if ((!range && !insertion) || !Number.isSafeInteger(start) || range && (!Number.isSafeInteger(end) || end < start)) {
-        throw new Error(`${location}.target=${JSON.stringify(target)} must be lines:<first>-<last>, lines:<line>, or before:<line>; absolute line numbers start at 1 and last must be >= first. Re-read the intended range; a line count is not an end line.`)
-      }
-      if (typeof step.text !== 'string' || insertion && !step.text.length) throw new Error(`${location}.text is required; only lines: ranges accept empty text for deletion`)
-      return { ...(range ? { start, end } : { after: start - 1 }), text: step.text,
-        ...(typeof step.expect === 'string' && step.expect.length ? { expect: step.expect } : {}) }
-    }) }),
-  })
-}
-
-export function createEditSymbolTool(sidecar: Sidecar, ledgerServices?: DshLedgerServices) {
-  return editFactory(sidecar, ledgerServices, {
-    name: 'forge_edit_symbol',
-    description: 'Replace/delete one exact qualified symbol, or insert before/after its definition. Get the qualified name with forge_symbols. Example: {"path":"a.ts","symbol":"helper","operation":"replace","text":"function helper() {}","reason":"update helper"}. Delete uses operation:"delete" and omits text.',
-    parameters: {
-      path: { type: 'string', required: true, description: 'File containing the definition.' },
-      symbol: { type: 'string', required: true, description: 'Exact qualified name from forge_symbols, including enclosing type when needed.' },
-      operation: { type: 'string', required: true, enum: ['replace', 'delete', 'insert_before', 'insert_after'] },
-      text: { type: 'string', description: 'New definition or inserted text. Required and nonempty except for delete, which omits it.' },
-      revision: { type: 'string', description: 'Optional SHA-256 from forge_read; mismatch refuses the edit.' },
-      ...EDIT_OPTIONS,
-    },
-    argumentHelp: 'forge_edit_symbol uses {path,symbol,operation:"replace"|"delete"|"insert_before"|"insert_after",text?,revision?,reason?}. Replace/insert require nonempty text; delete omits text. Steps and file batches use forge_edit or forge_edit_lines.',
-    request: args => {
-      if (typeof args.path !== 'string' || !args.path.trim() || typeof args.symbol !== 'string' || !args.symbol.trim()) throw new Error('path and an exact qualified symbol are required; obtain the name with forge_symbols')
-      if (args.operation === 'delete') {
-        if (args.text !== undefined && args.text !== '') throw new Error('operation=delete takes no text; use replace to supply a new definition')
-      } else if (typeof args.text !== 'string' || !args.text.trim()) throw new Error('replace/insert require nonempty text; use operation=delete to remove a symbol')
-      return { path: args.path, sourceSymbol: args.symbol, edit: args.operation,
-        ...(args.operation !== 'delete' ? { content: args.text } : {}),
-        ...(args.revision !== undefined ? { revision: args.revision } : {}) }
-    },
-  })
 }

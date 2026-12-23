@@ -9,6 +9,7 @@ type Agent = NonNullable<ForgeExec['agent']>
 type Definition = { parameters?: { properties?: Record<string, unknown> } }
 type ScopedView = { visible: Map<string, Definition>; restrictable: Set<string> }
 interface Registry {
+  getAll?(scope: unknown): Array<Definition & {name: string}>
   // 0.3 scoped registry (visible/names) with the 0.2 view() shape kept for older hosts.
   visible?(scope: unknown): Map<string, Definition> | undefined
   names?(scope: unknown): { restrictable?: Set<string> } | undefined
@@ -30,7 +31,9 @@ function scopedView(tools: Registry, scope: unknown): ScopedView | undefined {
   return view && view.visible instanceof Map && view.restrictableNames instanceof Set
     ? { visible: view.visible, restrictable: view.restrictableNames } : undefined
 }
-const replacements = { edit: 'forge_edit', write: 'forge_file', read: 'forge_read', glob: 'forge_search', grep: 'forge_search', pwsh: 'forge_bash' } as const
+const builtins = { edit: 'forge_edit', write: 'forge_file', apply_patch: 'forge_edit', read: 'forge_query', glob: 'forge_query', grep: 'forge_query' } as const
+const overlap = { ops_read_files: 'forge_query', ops_inspect_local_file: 'forge_query' } as const
+const replacements = { ...builtins, ...overlap, pwsh: 'forge_bash' } as const
 type Name = keyof typeof replacements
 interface Mask { lift: () => void }
 interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string>; engineUnavailable?: boolean }
@@ -61,7 +64,10 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
   let stopped = false, reconciling = false
   // Shell replacement is automatic whenever forge_bash is available in the
   // agent's registry, independently of the optional file-tool hiding policy.
-  const maskedNames = (): Name[] => config.hideBuiltinTools ? Object.keys(replacements) as Name[] : ['pwsh']
+  const maskedNames = (): Name[] => [
+    ...(config.hideBuiltinTools ? Object.keys(builtins) : []),
+    ...(config.preferForgeTools ? Object.keys(overlap) : []), 'pwsh',
+  ] as Name[]
   const enabled = config.hideBuiltinTools || config.preferForgeTools || owned.has('forge_bash')
   const release = (entry: Entry, name: Name) => {
     const mask = entry.masks.get(name)
@@ -77,11 +83,19 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
     try {
       const scoped = agent.ctx.get('tools') as Registry | undefined
       const common = new Map<Name, string | undefined>()
-      for (const name of Object.keys(replacements) as Name[]) {
-        // Bash applies its own subprocess sandbox policy; file-provider and
-        // sidecar fallback rules do not control shell visibility.
-        if (name === 'pwsh') continue
-        try { common.set(name, providerReason(agent, name === 'edit' || name === 'write')) } catch { common.set(name, 'filesystem readiness unavailable') }
+      for (const mutates of [false, true]) {
+        let reason: string | undefined
+        try { reason = providerReason(agent, mutates) } catch { reason = 'filesystem readiness unavailable' }
+        for (const name of (mutates ? ['edit', 'write', 'apply_patch'] : ['read', 'glob', 'grep', ...Object.keys(overlap)]) as Name[]) common.set(name, reason)
+      }
+      // Restrict only in a native root that actually declares our reader. A
+      // program root can expose different entries from the registered tools.
+      let native: Set<unknown> | undefined
+      if (config.preferForgeTools) {
+        try {
+          const definitions = host.tools.getAll?.(agent)
+          if (definitions && !definitions.some(tool => tool.name === 'run_code')) native = new Set(definitions)
+        } catch { /* Retain OPS when the root is unknown or switching. */ }
       }
       for (const name of maskedNames()) {
         let reason = name !== 'pwsh' && entry.engineUnavailable ? 'Forge engine unavailable; fallback retained' : common.get(name)
@@ -90,6 +104,10 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
           const replacement = replacements[name]
           if (!view || !scoped?.restrict) reason = 'scoped restriction API unavailable'
           else if (!owned.has(replacement) || view.visible.get(replacement) !== owned.get(replacement)) reason = `${replacement} unavailable or conditional`
+          // A patch can also add, move and delete files. Require both live
+          // replacements and the same write policy used for edit and write.
+          else if (name === 'apply_patch' && (!owned.has('forge_file') || view.visible.get('forge_file') !== owned.get('forge_file'))) reason = 'file operations unavailable'
+          else if (Object.hasOwn(overlap, name) && (!native?.has(owned.get('forge_query')) || (!entry.masks.has(name) && !native.has(view.visible.get(name))))) reason = 'native overlap unconfirmed'
           else if (!view.restrictable.has(name)) reason = view.visible.has(name) ? 'own-scope tool cannot be hidden' : 'built-in absent'
           if (reason) { release(entry, name); entry.reasons.set(name, reason); continue }
           // A visible shadow means the existing mask no longer hides this name.

@@ -1,7 +1,7 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { ForgeExec } from './exec.ts'
 
-const PACKS = ['documents', 'symbol_edit', 'file_ops', 'governance'] as const
+const PACKS = ['file_ops', 'governance', 'project', 'resolve', 'verify'] as const
 export type ForgePack = typeof PACKS[number]
 type Agent = NonNullable<ForgeExec['agent']>
 /** Add one pack tool to an agent's scope; false keeps it out of the result. */
@@ -14,15 +14,18 @@ export function createDiscovery(activate: ActivateTool) {
     isEnabled(agent: Agent, pack: ForgePack): boolean {
       return enabled.get(agent)?.has(pack) === true
     },
+    forget(agent: Agent): void {
+      enabled.delete(agent)
+    },
     declare(pack: ForgePack, name: string): void {
       names.set(pack, [...names.get(pack) ?? [], name])
     },
     tool: {
       name: 'forge_discover',
-      description: 'Load optional Forge tools for this agent on the next step.',
+      description: 'Load until turn end.',
       parameters: {
         packs: { type: 'array', required: true, items: { type: 'string', enum: [...PACKS] },
-          description: 'documents: CSV/TSV/DOCX/PDF; symbol_edit: edit definitions; file_ops: create/move/copy/remove; governance: history/rollback/trace.' },
+          description: 'File operations (including empty files), history/rollback, plans, tickets, JS/Python functions or Rust test.' },
       } satisfies ParameterSchemaSpec,
       output: {
         schema: { type: 'object', additionalProperties: false, properties: {

@@ -6,12 +6,15 @@
  * @module dsh-forge-ng/config
  */
 import z from '@deepseek-ai/schemastery'
+import path from 'node:path'
 
 export interface NgConfig {
   /** Sidecar binary override; default resolves to rust_indexer/target/release. */
   sidecarPath?: string
   /** Explicit Bash executable; otherwise the host installation is detected. */
   bashPath?: string
+  /** Exact trusted workspace for running its lint configuration through DSH. */
+  diagnosticsRoot?: string
   /** Hide built-in read/glob/grep/edit/write where forge_* owns the capability. Default true. */
   hideBuiltinTools: boolean
   /** Prefer Forge's source/hex reader over overlapping platform entry points. */
@@ -25,6 +28,7 @@ export interface NgConfig {
 export const Config: ReturnType<typeof z.object> = z.object({
   sidecarPath: z.string(),
   bashPath: z.string(),
+  diagnosticsRoot: z.string(),
   hideBuiltinTools: z.boolean().default(true),
   preferForgeTools: z.boolean().default(true),
   deduplicateReads: z.boolean().default(true),
@@ -48,7 +52,12 @@ export function resolveConfig(raw: unknown): NgConfig {
   if (bashPath !== undefined && typeof bashPath !== 'string') {
     throw new TypeError('dsh-forge-ng: config.bashPath must be a string')
   }
+  const diagnosticsRoot = source.diagnosticsRoot
+  if (diagnosticsRoot != null && diagnosticsRoot !== '' && (typeof diagnosticsRoot !== 'string' || !path.isAbsolute(diagnosticsRoot))) {
+    throw new TypeError('dsh-forge-ng: config.diagnosticsRoot must be an absolute workspace path')
+  }
   return {
+    ...(typeof diagnosticsRoot === 'string' && diagnosticsRoot ? { diagnosticsRoot: path.resolve(diagnosticsRoot) } : {}),
     ...(sidecarPath !== undefined && sidecarPath !== '' ? { sidecarPath } : {}),
     ...(typeof bashPath === 'string' && bashPath.trim() ? { bashPath: bashPath.trim() } : {}),
     hideBuiltinTools: flag('hideBuiltinTools'),

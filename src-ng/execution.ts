@@ -41,7 +41,7 @@ export interface ForgeFsEvents {
   emit?(event: 'fs/observed', target: FsTarget, observation: unknown, actor: unknown): unknown
 }
 export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, events: ForgeFsEvents = {}, hostPolicy?: ForgePolicyService, workingDirectories?: WorkingDirectories) {
-  return async (exec: ForgeExec | undefined, args: Record<string, unknown>, tool: string): Promise<ForgeExec> => {
+  return async (exec: ForgeExec | undefined, args: Record<string, unknown>, _tool: string): Promise<ForgeExec> => {
     exec?.signal?.throwIfAborted()
     const provider = exec?.agent?.ctx ? exec.agent.ctx.get('fs') as ForgeFileSystem | undefined : hostProvider
     const policyService = exec?.agent?.ctx ? exec.agent.ctx.get('sandboxPolicy') as ForgePolicyService | undefined : hostPolicy
@@ -66,7 +66,7 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
     await authorizeNativePaths([cwd])
     for (const key of ['path', 'destination', 'root']) {
       if (typeof args[key] !== 'string' || !String(args[key]).trim()) continue
-      const raw = tool === 'forge_read' && key === 'path' ? String(args[key]).split('#')[0] : String(args[key])
+      const raw = String(args[key])
       // A glob queries its static directory prefix; never feed wildcards to fs.
       const wildcard = raw.search(/[?*{[]/)
       const prefix = wildcard < 0 ? raw : raw.slice(0, wildcard).replace(/[^\\/]*$/, '') || '.'

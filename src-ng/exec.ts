@@ -14,6 +14,8 @@ export interface WorkingDirectories {
 
 /** Structural slice of the DSH tool-execution context this shell reads. */
 export interface ForgeExec {
+  verificationIndexer?: Pick<import('../src/sidecar.ts').Sidecar, 'run'>
+  projectDiagnostics?: import('./project-diagnostics.ts').ProjectDiagnostics
   /** Resolved once for this invocation through the host's live directory service. */
   cwd?: string
   agent?: {

@@ -1,6 +1,6 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import type { ForgeExec } from './exec.ts'
-import { Sidecar } from './sidecar.ts'
+import { Sidecar } from '../src/sidecar.ts'
 import { runRequest } from './requests.ts'
 import type { ArgHygiene } from './param-hygiene.ts'
 import type { DshLedgerServices } from './ledger-origin.ts'
@@ -40,7 +40,8 @@ function renderGovern(_args: unknown, value: { rendered?: string }) {
 }
 
 const HISTORY_PARAMETERS: ParameterSchemaSpec = {
-  batch: { type: 'integer', description: 'Return this ledger batch with snapshot diff hunks. Use alone; omit limit and all listing filters.' },
+  batch: { type: 'integer', description: 'Read one recorded batch. Omit listing filters and limit.' },
+  view: { type: 'string', enum: ['lines', 'symbols', 'both'], description: 'Batch only. Compare recorded snapshots. Defaults to lines.' },
   pathContains: { type: 'string', description: 'List batches touching paths containing this substring.' },
   keyword: { type: 'string', description: 'List batches whose reason matches this keyword.' },
   teamId: { type: 'string', description: 'Filter by DSH Team root Agent ID.' },
@@ -59,21 +60,32 @@ const ROLLBACK_PARAMETERS: ParameterSchemaSpec = {
   teamTaskId: { type: 'string', description: 'Attribute the new rollback batch to this in-progress task owned by the current Agent.' },
 }
 
-const TRACE_PARAMETERS: ParameterSchemaSpec = {
-  files: { type: 'array', required: true, items: { type: 'string' }, description: 'Files to analyze (absolute or workspace-relative).' },
+function normalizeHistoryArguments(input: Record<string, unknown>): Record<string, unknown> {
+  const args = { ...input }
+  // view is meaningful only for a batch diff; limit is meaningful only for listings.
+  const hasBatch = typeof args.batch === 'number' && Number.isSafeInteger(args.batch) && args.batch > 0
+  if (!hasBatch) {
+    delete args.view
+  } else {
+    delete args.limit
+  }
+  return args
+}
+
+function normalizeRollbackArguments(input: Record<string, unknown>): Record<string, unknown> {
+  const args = { ...input }
+  if (args.rollbackMode === 'preview') delete args.planRevision
+  return args
 }
 
 export function createGovernanceTools(sidecar: Sidecar, ledgerServices?: DshLedgerServices) {
   const packs: Array<{ name: string; description: string; parameters: ParameterSchemaSpec; method: string; hygiene?: ArgHygiene }> = [
     { name: 'forge_history', method: 'history',
       description: 'Ledger query: filter batches by pathContains, keyword or DSH attribution; batch=N returns snapshot diff hunks.',
-      parameters: HISTORY_PARAMETERS, hygiene: { zeroMeansAbsent: ['batch', 'limit'] } },
+      parameters: HISTORY_PARAMETERS, hygiene: { zeroMeansAbsent: ['batch', 'limit'], normalize: normalizeHistoryArguments } },
     { name: 'forge_rollback', method: 'rollback',
       description: 'Restore recorded ledger batches. Provide rollbackMode, target and reason; apply requires the matching preview planRevision.',
-      parameters: ROLLBACK_PARAMETERS },
-    { name: 'forge_trace', method: 'trace',
-      description: 'Static dependency view over workspace files (imports/requires resolved to files).',
-      parameters: TRACE_PARAMETERS },
+      parameters: ROLLBACK_PARAMETERS, hygiene: { normalize: normalizeRollbackArguments } },
   ]
   return packs.map(({ method, ...factory }) => ({
     ...factory,
