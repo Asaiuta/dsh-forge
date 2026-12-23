@@ -6,6 +6,7 @@ import { createReadDedup } from '../src-ng/read-dedup.ts'
 const text = body => [{ type: 'text', text: body }]
 const revision = 'a'.repeat(64)
 const body = `[revision=${revision}]\n` + 'a long source line for the current model to inspect\n'.repeat(40)
+const readArgs = (query = 'read("file.ts", limit=40)', extra = {}) => ({ query, ...extra })
 const value = (workspace = 'D:/repo') => ({ workspace, snapshot: revision, complete: false, total: 100, nextOffset: 41,
   items: [{ path: 'file.ts', revision, startLine: 1, endLine: 40, total: 100, complete: false, text: body }] })
 
@@ -19,15 +20,15 @@ function fixture() {
   const sdk = Object.create(ToolRuntime.prototype)
   sdk.contentFinalizers = new WeakMap()
   let calls = 0
-  const definition = { name: 'forge_read', output: { render: (_args, result) => text(result.items[0].text) },
+  const definition = { name: 'forge_query', output: { render: (_args, result) => text(result.items[0].text) },
     async execute() { calls++; return value() } }
   const tool = dedup.wrap(definition)
   const agent = { session: { id: 'session-1', surface: { contentGeneration: 0 } } }
   const dispatch = (event, ...args) => handlers.get('internal/dispatch')?.('emit', event, args)
-  function invoke({ actor = agent, args = { path: 'file.ts', limit: 40 }, readValue = value(), callId = `call-${++calls}`,
+  function invoke({ actor = agent, args = readArgs(), readValue = value(), callId = `call-${++calls}`,
     content = text(readValue.items[0].text), parent, aborted = false, isError = false, definition = tool } = {}) {
     const controller = new AbortController(); if (aborted) controller.abort()
-    const exec = { name: 'forge_read', token: Symbol(callId), callId, agent: actor, arguments: args, signal: controller.signal, parent }
+    const exec = { name: 'forge_query', token: Symbol(callId), callId, agent: actor, arguments: args, signal: controller.signal, parent }
     const result = { isError, content, value: readValue }
     sdk.contentFinalizers.set(exec, definition.finalizeContent)
     const final = sdk.applyFinalContent(exec, result)
@@ -40,7 +41,7 @@ function fixture() {
       content: read.result.content, isError: read.result.isError }
     dispatch('session/event', read.exec.agent.session, { type: 'tool/result', data: { message: result } })
     return [{ role: 'assistant', id: `model-${read.exec.callId}`, source: { kind: 'model' },
-      content: [{ type: 'tool-call', id: read.exec.callId, name: 'forge_read', arguments: JSON.stringify(read.exec.arguments) }] }, result]
+      content: [{ type: 'tool-call', id: read.exec.callId, name: 'forge_query', arguments: JSON.stringify(read.exec.arguments) }] }, result]
   }
   async function request(messages, { sessionId = agent.session.id, mutate, reason = 'tool-calls', fail = false, purpose, signal } = {}) {
     const options = { sessionId, messages, purpose, signal }
@@ -81,6 +82,22 @@ test('exact visible request proof compresses Native content through the real SDK
   f.dedup.dispose()
 })
 
+test('read dedup remains active under forced-zero and strict-null placeholder padding', async () => {
+  const f = fixture()
+  const paddedFirst = f.invoke({ args: readArgs('read("file.ts", limit=40)', { reason: '', teamTaskId: '' }) })
+  assert.equal(isCompact(paddedFirst), false)
+  const messages = f.publish(paddedFirst)
+  await f.request(messages)
+  // Another read with empty-string padding, null padding, or sparse args must all hit the same proof.
+  assert.equal(isCompact(f.invoke({ args: readArgs('read("file.ts", limit=40)', { reason: '', teamTaskId: '' }) })), true)
+  assert.equal(isCompact(f.invoke({ args: readArgs('read("file.ts", limit=40)', { reason: null, teamTaskId: null }) })), true)
+  assert.equal(isCompact(f.invoke({ args: readArgs('read("file.ts", limit=40)') })), true)
+  // A harmless padded search in between must not invalidate the read proof.
+  f.dispatch('tools/result', { agent: f.agent, name: 'forge_query', arguments: { query: 'search("needle")', reason: '', teamTaskId: '' } }, { isError: false })
+  assert.equal(isCompact(f.invoke({ args: readArgs('read("file.ts", limit=40)', { reason: '', teamTaskId: '' }) })), true)
+  f.dedup.dispose()
+})
+
 test('history alone, compaction and missing body restore the full text', async () => {
   const f = fixture(), first = f.invoke(), messages = f.publish(first)
   assert.equal(isCompact(f.invoke()), false, 'publication alone is not provider visibility')
@@ -101,10 +118,10 @@ test('cwd, agent, arguments and changed content cannot share a read receipt', as
   await f.request(messages)
   assert.equal(isCompact(f.invoke({ readValue: value('D:/other') })), false)
   assert.equal(isCompact(f.invoke({ actor: { session: { id: 'other', surface: { contentGeneration: 0 } } } })), false)
-  assert.equal(isCompact(f.invoke({ args: { path: 'file.ts', limit: 39 } })), false)
+  assert.equal(isCompact(f.invoke({ args: readArgs('read("file.ts", limit=39)') })), false)
   const changed = value(); changed.items[0].text = body.replace('inspect', 'changed')
   assert.equal(isCompact(f.invoke({ readValue: changed })), false)
-  assert.equal(isCompact(f.invoke({ args: { limit: 40, path: 'file.ts' } })), true, 'key order is not semantic')
+  assert.equal(isCompact(f.invoke({ args: { reason: '', query: 'read("file.ts", limit=40)' } })), true, 'key order and empty placeholders are not semantic')
   f.dedup.dispose()
 })
 
@@ -142,6 +159,8 @@ test('proof requires unique identities, authentic model call and exact before/af
   assert.equal(isCompact(f.invoke()), false)
   await f.request(messages, { signal: AbortSignal.abort() })
   assert.equal(isCompact(f.invoke()), false)
+  await f.request(messages, { mutate: () => f.dispatch('tools/result', { agent: f.agent, name: 'forge_query', arguments: { query: 'stageEdit("a.ts", target="x", replace="y")', reason: 'change' } }, { isError: false }) })
+  assert.equal(isCompact(f.invoke()), false, 'Query mutations also invalidate the proof epoch')
   await f.request(messages, { mutate: () => f.dispatch('tools/result', { agent: f.agent, name: 'forge_edit' }, { isError: false }) })
   assert.equal(isCompact(f.invoke()), false, 'a mid-request mutation invalidates the proof epoch')
   await assert.rejects(f.request(messages, { fail: true }), /provider failed/)
@@ -175,7 +194,7 @@ test('final publication and existing finalizers remain authoritative', async () 
   const changed = { ...first, result: { ...first.result, content: text('policy changed after publication') } }
   f.publish(changed)
   const messages = [{ role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: first.exec.callId,
-    name: 'forge_read', arguments: JSON.stringify(first.exec.arguments) }] }, { role: 'tool', id: `message-${first.exec.callId}`,
+    name: 'forge_query', arguments: JSON.stringify(first.exec.arguments) }] }, { role: 'tool', id: `message-${first.exec.callId}`,
     source: { kind: 'tool', callId: first.exec.callId }, toolCallId: first.exec.callId, content: text(body) }]
   await f.request(messages)
   assert.equal(isCompact(f.invoke()), false)

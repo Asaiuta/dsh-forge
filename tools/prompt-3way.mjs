@@ -9,20 +9,48 @@
  */
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { homedir } from 'node:os'
 import { getEncoding } from 'js-tiktoken'
 import { existsSync, readFileSync } from 'node:fs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const NG_ROOT = path.resolve(ROOT, '..')
-const OPS_LIB = 'C:/Users/Yukina Asaka/.dsh/profiles/desktop/node_modules/dsh-ops/lib'
+const OPS_LIB = process.env.DSH_OPS_LIB ?? path.join(homedir(), '.dsh/profiles/desktop/node_modules/dsh-ops/lib')
 
 const tokenizer = getEncoding('o200k_base')
 const tokens = (s) => tokenizer.encode(String(s)).length
 const bytes = (s) => Buffer.byteLength(String(s), 'utf8')
 
-// The SDK projector resolves @deepseek-ai/dsh-tools from the mother repo's deps.
-const { promptSdk } = await import(pathToFileURL(path.join('D:/AI/dsh-plugins/dsh-forge', 'scripts', 'prompt-surface.mjs')).href)
+// Measure the current SDK schema separately from the local strict wire projection.
+const { promptSdk } = await import(pathToFileURL(path.join(NG_ROOT, 'scripts', 'prompt-surface.mjs')).href)
 const sdk = await promptSdk()
+
+const strictAdapter = process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER
+  ? await import(pathToFileURL(path.resolve(process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER)).href) : undefined
+
+function padded(schema, input) {
+  if (input === undefined || input === null) return null
+  if (schema.anyOf) return padded(schema.anyOf.find(variant => variant.type !== 'null'), input)
+  if (Array.isArray(input)) return input.map(item => padded(schema.items, item))
+  if (typeof input !== 'object') return input
+  return Object.fromEntries(Object.entries(schema.properties).map(([key, field]) => [key, padded(field, input[key])]))
+}
+
+function measureStrict(definitions, guidanceTokens) {
+  if (!strictAdapter) return
+  const wire = strictAdapter.convertResponsesTools?.(definitions, { strict: true })
+    ?? definitions.map(({ name, description, parameters }) =>
+      ({ type: 'function', name, description, parameters: strictAdapter.makeStrictJsonSchema(parameters), strict: true }))
+  const query = wire.find(tool => tool.name === 'forge_query')
+  if (!query) return
+  const schemaTokens = tokens(JSON.stringify(wire))
+  console.log('Forge strict local projection: ' + (schemaTokens + guidanceTokens) + ' tok (' + schemaTokens + ' schema + ' + guidanceTokens + ' guidance)')
+  for (const [label, queryText] of [['search', 'search("TODO")'], ['read', 'read("a.ts:1-30")']]) {
+    const args = { query: queryText }
+    const minimal = tokens(JSON.stringify(args)), paddedCost = tokens(JSON.stringify(padded(query.parameters, args)))
+    console.log('  ' + label + ' arguments: ' + minimal + ' compact, ' + paddedCost + ' null-filled tok')
+  }
+}
 
 function measure(definitions, sections) {
   const schemas = definitions.map((definition) => sdk.project(definition))
@@ -30,6 +58,7 @@ function measure(definitions, sections) {
   const guidance = sections.map((section) => typeof section?.text === 'string' ? section.text : '').filter(Boolean).join('\n\n')
   return {
     tools: schemas.map((schema) => schema.name),
+    perToolTokens: schemas.map((schema) => ({ name: schema.name, tokens: tokens(JSON.stringify(schema)) })),
     schemaTokens: tokens(serialized),
     guidanceTokens: tokens(guidance),
     schemaBytes: bytes(serialized),
@@ -80,11 +109,15 @@ async function mountForge({ dynamic }) {
   return {
     ...registry,
     sections,
-    admitted: () => [...registry.visibleFor(registry.agent).values()],
+    // Measure the schemas this plugin registers. The host's inherited `read`
+    // and `pwsh` entries are not Forge definitions and lack Forge's lossless
+    // JSON schema shape, so projecting the entire visible registry both
+    // over-counts the plugin face and fails strict schema projection.
+    admitted: () => [...registry.definitions.values(), ...registry.agentDefinitions.values()],
     async discover() {
       const tool = registry.definitions.get('forge_discover')
       if (!tool) return undefined
-      return tool.execute({ packs: ['documents', 'symbol_edit', 'file_ops', 'governance'] }, {
+      return tool.execute({ packs: ['file_ops', 'governance', 'project'] }, {
         name: 'forge_discover', agent: registry.agent, cwd: NG_ROOT,
         signal: new AbortController().signal, token: Symbol('prompt-meter-discovery'),
       })
@@ -98,9 +131,11 @@ async function mountForge({ dynamic }) {
   const dynamic = await mountForge({ dynamic: true })
   try {
     const initial = measure(dynamic.admitted(), dynamic.sections)
+    measureStrict(dynamic.admitted(), initial.guidanceTokens)
     const discoveryResult = await dynamic.discover()
     const loaded = measure(dynamic.admitted(), dynamic.sections)
     console.log(`Forge initial: ${initial.totalTokens} tok (schema ${initial.schemaTokens} + guidance ${initial.guidanceTokens}), ${initial.tools.length} tools`)
+    console.log(`Forge per-tool schemas: ${initial.perToolTokens.map(({ name, tokens: count }) => `${name}=${count}`).join(', ')}`)
     console.log(`Forge loaded: ${loaded.totalTokens} tok (schema ${loaded.schemaTokens} + guidance ${loaded.guidanceTokens}), ${loaded.tools.length} tools`)
     console.log(`Forge discovery: ${discoveryResult?.tools?.length ?? 0} tools (${(discoveryResult?.tools ?? []).join(', ')}); ${dynamic.agentDefinitions.size} agent-scoped tools admitted`)
   } finally {
@@ -118,6 +153,7 @@ async function mountForge({ dynamic }) {
 
 // --- dsh-ops 0.5.0 native face (from its own catalogue) -----------------------------------------------------------
 {
+  if (!existsSync(path.join(OPS_LIB, 'capabilities/registry.js'))) process.exit(0)
   const { FILE_CAPABILITIES, DISCOVERY_CAPABILITIES } = await import(pathToFileURL(path.join(OPS_LIB, 'capabilities/registry.js')).href)
   const { NATIVE_RESULT_PARAMETERS, NATIVE_RESULT_DESCRIPTION } = await import(pathToFileURL(path.join(OPS_LIB, 'capabilities/result.js')).href)
   const { bashOperationDescription } = await import(pathToFileURL(path.join(OPS_LIB, 'shells/prompt.js')).href)
@@ -173,7 +209,7 @@ async function mountForge({ dynamic }) {
   // schema (base above, before the ops overlay) is the comparable quantity.
   const hostBashTokens = tokens(JSON.stringify(sdk.project(hostBashBase)))
   console.log('=== dsh-ops 0.5.0 native face (catalogue-assembled) ===')
-  console.log(`resident  : ${m.residentTokens} tok (native ${m.nativeTokens} + guidance ${m.guidanceTokens}) — ${m.tools.join(', ')}`)
+  console.log(`resident  : ${m.totalTokens} tok (schema ${m.schemaTokens} + guidance ${m.guidanceTokens}) — ${m.tools.join(', ')}`)
   console.log(`note      : host builtin bash alone = ${hostBashTokens} tok (ng/old world keep it; ops replaces it with ops_bash)`)
   const ladderPath = 'C:/Users/Yukina Asaka/AppData/Local/Temp/ng-cmd-probe/ops-ladder.json'
   if (existsSync(ladderPath)) {

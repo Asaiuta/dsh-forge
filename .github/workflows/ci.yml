@@ -25,9 +25,6 @@ jobs:
 
       - run: pnpm run typecheck
 
-      # The controller contracts are platform independent and require no DSH installation.
-      - run: pnpm run test:harnessmm
-
       - run: pnpm run test:settings
 
       # NG ships a Rust engine; validate its real SDK boundary as well as TS.

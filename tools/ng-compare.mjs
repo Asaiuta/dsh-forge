@@ -516,21 +516,21 @@ scenario('07', '单文件读整读/续读（90 KiB 文件）',
 scenario('08', '符号读（path#Symbol + ff_symbols）',
   async (st) => {
     const exec = execAt(NG_ROOT)
-    const byHash = await callTool(st, OLD.read, { path: 'src-ng/tools.ts#createSearchTool' }, exec)
+    const byHash = await callTool(st, OLD.read, { path: 'src-ng/tools.ts#createQueryTool' }, exec)
     check(!byHash.value.error, `#Symbol read error: ${byHash.value.error}`)
-    check(byHash.value.symbol === 'createSearchTool', `symbol resolved: ${byHash.value.symbol}`)
-    check(byHash.value.items[0].text.includes('export function createSearchTool'), 'symbol text must carry the definition')
-    const defs = await callTool(st, OLD.symbols, { view: 'definitions', path: 'src-ng', symbol: 'createSearchTool' }, exec)
+    check(byHash.value.symbol === 'createQueryTool', `symbol resolved: ${byHash.value.symbol}`)
+    check(byHash.value.items[0].text.includes('export function createQueryTool'), 'symbol text must carry the definition')
+    const defs = await callTool(st, OLD.symbols, { view: 'definitions', path: 'src-ng', symbol: 'createQueryTool' }, exec)
     check(!defs.value.error, `definitions error: ${defs.value.error}`)
-    check(defs.value.items?.some((i) => i.qualifiedName === 'createSearchTool'), 'definitions view must locate the symbol')
+    check(defs.value.items?.some((i) => i.qualifiedName === 'createQueryTool'), 'definitions view must locate the symbol')
     st.detail.symbolLines = `${byHash.value.items[0].startLine}-${byHash.value.items[0].endLine}`
   },
   async (st, client) => {
-    const byHash = await callNew(client, 'read', { path: path.join(NG_ROOT, 'src-ng', 'tools.ts'), '#': 'createSearchTool' })
+    const byHash = await callNew(client, 'read', { path: path.join(NG_ROOT, 'src-ng', 'tools.ts'), '#': 'createQueryTool' })
     const item = byHash.value?.items?.[0]
-    check(item && /createSearchTool/.test(item.text ?? byHash.rendered ?? ''), 'symbol read must carry the definition')
+    check(item && /createQueryTool/.test(item.text ?? byHash.rendered ?? ''), 'symbol read must carry the definition')
     check(item?.revision, 'symbol read must carry a revision for CAS')
-    st.detail.symbol = byHash.value?.symbol ?? 'createSearchTool'
+    st.detail.symbol = byHash.value?.symbol ?? 'createQueryTool'
   })
 
 // --- 9. batch read -------------------------------------------------------------------
@@ -542,7 +542,7 @@ scenario('09', '批读（1-20 文件）',
         { path: 'README.md', startLine: 1, endLine: 8 },
         { path: 'LICENSE', startLine: 1, endLine: 4 },
         { path: 'docs/DESIGN.md', startLine: 1, endLine: 8 },
-        { path: 'src-ng/tools.ts', symbol: 'createSearchTool' },
+        { path: 'src-ng/tools.ts', symbol: 'createQueryTool' },
       ],
     }, exec)
     check(!batch.value.error, `batch error: ${batch.value.error}`)
@@ -559,7 +559,7 @@ scenario('09', '批读（1-20 文件）',
         { path: path.join(NG_ROOT, 'README.md'), startLine: 1, endLine: 8 },
         { path: path.join(NG_ROOT, 'LICENSE'), startLine: 1, endLine: 4 },
         { path: path.join(NG_ROOT, 'docs', 'DESIGN.md'), startLine: 1, endLine: 8 },
-        { path: path.join(NG_ROOT, 'src-ng', 'tools.ts'), symbol: 'createSearchTool' },
+        { path: path.join(NG_ROOT, 'src-ng', 'tools.ts'), symbol: 'createQueryTool' },
       ],
     })
     check((batch.value?.items?.length ?? 0) === 4, `4 selections answered: ${batch.value?.items?.length}`)
@@ -1022,7 +1022,7 @@ async function ngPromptSurface(dynamic) {
     initial: measure(admitted()),
     async discover() {
       const tool = definitions.get('forge_discover')
-      return tool?.execute({ packs: ['documents', 'symbol_edit', 'file_ops', 'governance'] }, {
+      return tool?.execute({ packs: ['file_ops', 'governance', 'project'] }, {
         name: 'forge_discover', agent, cwd: NG_ROOT, signal: AbortSignal.timeout(60_000), token: Symbol('prompt-discovery'),
       })
     },

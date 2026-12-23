@@ -1,19 +1,18 @@
 /**
- * ESM host build for dsh-forge.
+ * ESM host build for dsh-forge-ng.
  *
- * Same shape as dsh-blackhole's build: plain ESM bundle for the Node host,
- * externalizing the @deepseek-ai/dsh-* profile packages (the profile's
- * node_modules provides them at load time). @ff-labs/fff-node stays external
- * too — it loads the libfff_c native library and the ffi-rs NAPI addon at
- * runtime from node_modules, neither of which can be bundled.
+ * Plain ESM bundle for the Node host, externalizing the `@deepseek-ai/*`
+ * profile packages supplied by the host at load time.
  */
 import { build } from 'esbuild'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 mkdirSync('lib', { recursive: true })
-for (const worker of ['eval-worker.cjs', 'eval-worker.py']) copyFileSync(join('src', worker), join('lib', worker))
+for (const retired of ['eval-worker.cjs', 'eval-worker.py']) {
+  const stale = join('lib', retired)
+  if (existsSync(stale)) unlinkSync(stale)
+}
 
 // Chunks are pruned AFTER the build, against esbuild's own output list. Deleting
 // every chunk up front looks equivalent but is not: a delete loop is a pile of
@@ -22,19 +21,9 @@ for (const worker of ['eval-worker.cjs', 'eval-worker.py']) copyFileSync(join('s
 // points at a chunk that no longer exists. Pruning against the metafile touches
 // only genuinely stale chunks, which is normally zero to a handful.
 const result = await build({
-  // `src/absence.ts` is an entry (not just an import of tools.ts) so the
-  // empty-page diagnosis can be unit-tested against a synthetic `canList`
-  // without standing up the native finder. `src/overlay.ts` is an entry for the
-  // same reason: its TTL and matching rules have to be testable without a
-  // finder, and they are the part that can silently disagree with the engine.
-  // Cutover: the ng shell is the main entry; http (ledger/settings channel)
-  // and harnessmm keep their own bundles. The old per-module entries existed
-  // so the old test suite could import lib/<module>.js directly — superseded
-  // by tools/ng-compare.mjs and the forge-core Rust tests.
   entryPoints: [
     'src-ng/index.ts',
     'src/http-plugin.ts',
-    'src/harnessmm-plugin.ts',
   ],
   outdir: 'lib',
   // Entries live in two directories (src-ng, src); flatten so src-ng/index.ts
@@ -47,7 +36,7 @@ const result = await build({
   platform: 'node',
   target: ['node22'],
   sourcemap: true,
-  external: ['@deepseek-ai/*', '@ff-labs/*', 'ffi-rs', 'web-tree-sitter'],
+  external: ['@deepseek-ai/*'],
   logLevel: 'info',
   metafile: true,
 })
@@ -112,7 +101,7 @@ for (const marker of [
   '__ModuleLoader__',
   'settings.section',
   'plugins.row.config',
-  'dsh-forge#dsh-forge',
+  `${CLIENT_ID}#${CLIENT_ID}`,
   '/forge-config',
 ]) {
   if (!clientBundle.includes(marker)) {
@@ -176,26 +165,3 @@ if (dangling > 0) {
 } else if (pruned > 0) {
   console.log(`pruned ${pruned} stale build output(s)`)
 }
-// The package exports `types` entries under lib/types/*.d.ts; esbuild cannot
-// emit declarations, so run tsc's declaration-only pass after bundling.
-// `tsc` leaves declarations behind when a source module is deleted. Prune
-// those only after a successful emit, leaving cleanup skipped on compilation failure.
-function pruneDeclarations(dir, sourceDir) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const file = join(dir, entry.name)
-    if (entry.isDirectory()) { pruneDeclarations(file, join(sourceDir, entry.name)); continue }
-    if (!entry.isFile() || !entry.name.endsWith('.d.ts')) continue
-    if (!existsSync(join(sourceDir, entry.name.slice(0, -5) + '.ts'))) unlinkSync(file)
-  }
-}
-const tsc = spawn(process.execPath, [
-  join('node_modules', 'typescript', 'bin', 'tsc'),
-  '-p', 'tsconfig.json',
-  '--emitDeclarationOnly',
-], { stdio: 'inherit' })
-tsc.on('exit', (code) => {
-  if (code !== 0) {
-    console.error(`declaration emit failed (exit ${code})`)
-    process.exitCode = code ?? 1
-  } else pruneDeclarations('lib/types', 'src')
-})

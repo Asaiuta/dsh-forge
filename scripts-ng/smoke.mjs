@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { Sidecar } from '../src-ng/sidecar.ts'
+import { Sidecar } from '../src/sidecar.ts'
 
 const root = mkdtempSync(path.join(tmpdir(), 'forge-ng-smoke-'))
 const previousData = process.env.DSH_FORGE_DATA_DIR

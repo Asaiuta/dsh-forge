@@ -101,7 +101,7 @@ function makePromptService() {
  * @param {{modules?: string, root?: string}} options
  * @returns {Promise<{definitions: object[], callableTools: string[], project: (definition: object) => object, guidance: (scope?: unknown) => string, call: (name: string, args: object) => Promise<{text: string, value: unknown}>, close: () => Promise<void>, modules: string, root: string, surface: object, pwsh: {status: 'available', path: string} | {status: 'missing'}}>}
  */
-export async function createNativeParityHost({ modules, root } = {}) {
+export async function createNativeParityHost({ modules, root, nativeMode = PWSH_SCHEMA_MODE } = {}) {
   const modulesRoot = resolveHostModules(modules)
   const ownsRoot = root === undefined
   const workspace = path.resolve(root ?? mkdtempSync(path.join(os.tmpdir(), 'dsh-native-parity-')))
@@ -125,13 +125,13 @@ export async function createNativeParityHost({ modules, root } = {}) {
   })
   const blockedShellOperation = () => { throw new Error('pwsh execution is disabled in the native parity host.') }
   context.provide('shell', {
-    sandboxMode: PWSH_SCHEMA_MODE,
+    sandboxMode: nativeMode,
     resolve: blockedShellOperation,
     execute: blockedShellOperation,
   })
   context.provide('sandboxPolicy', {
-    defaultMode: PWSH_SCHEMA_MODE,
-    resolve: () => ({ mode: PWSH_SCHEMA_MODE, workspaceRoot: workspace }),
+    defaultMode: nativeMode,
+    resolve: () => ({ mode: nativeMode, workspaceRoot: workspace }),
   })
   context.provide('shellEnv', { collect: blockedShellOperation })
   context.provide('jobs', Object.freeze({}))
@@ -149,6 +149,9 @@ export async function createNativeParityHost({ modules, root } = {}) {
 
   try {
     forks.push(context.plugin(toolsSdk.ToolsService))
+    if (existsSync(packageEntry(modulesRoot, '@deepseek-ai/dsh-tool-registry-native'))) {
+      forks.push(context.plugin(await importPackage(modulesRoot, '@deepseek-ai/dsh-tool-registry-native')))
+    }
     forks.push(context.plugin(fsSandbox.SandboxedFileSystem, { cwd: workspace }))
     forks.push(context.plugin(subprocessLocal.LocalSubprocessRuntime))
     await new Promise(resolve => setImmediate(resolve))
@@ -172,7 +175,7 @@ export async function createNativeParityHost({ modules, root } = {}) {
       : typeof toolsSdk.ToolRuntime?.prototype?.schemaOf === 'function'
         ? definition => toolsSdk.ToolRuntime.prototype.schemaOf.call(registry, definition)
         : () => { throw new Error('Installed DSH SDK has no supported tool schema projector.') }
-    const registeredTools = [...registry.view().visible.keys()].sort()
+    const registeredTools = [...(registry.visible?.() ?? registry.view().visible).keys()].sort()
     const pwshDefinition = definitions.find(definition => definition.name === 'pwsh')
     const backgroundSchemaField = Boolean(pwshDefinition?.parameters?.properties?.run_in_background)
     const surface = {
@@ -196,8 +199,8 @@ export async function createNativeParityHost({ modules, root } = {}) {
         backgroundEnabled: PWSH_SCHEMA_CONFIG.enableRunInBackground,
         backgroundSchemaField,
         jobsProvider: 'schema-only stub to capture the jobs-enabled definition',
-        sandboxMode: PWSH_SCHEMA_MODE,
-        sandboxModeSource: 'explicit DSH session policy fixture; current session uses danger-full-access',
+        sandboxMode: nativeMode,
+        sandboxModeSource: 'explicit DSH session policy fixture',
       },
     }
     const guidanceSections = prompt.sections.filter(section =>
@@ -216,10 +219,10 @@ export async function createNativeParityHost({ modules, root } = {}) {
       const agent = {
         session: {
           header: { cwd: workspace, id: 'native-parity-host' },
-          mode: 'danger-full-access',
+          mode: nativeMode,
         },
       }
-      const value = await definition.execute(args, {
+      const value = await definition.execute(args, { name, token: Symbol(name),
         agent,
         signal: controller.signal,
         callId: `native-parity-${++invocation}`,
@@ -238,6 +241,7 @@ export async function createNativeParityHost({ modules, root } = {}) {
       .join('\n\n')
 
     return {
+      context, prompt, registry, forks,
       definitions,
       callableTools: [...NATIVE_TOOLS],
       project,

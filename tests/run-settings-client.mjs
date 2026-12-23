@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
+import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
-// Execute the real page and event handlers with deterministic hooks, HTTP and timers.
+// Execute the real page and event handlers with deterministic hooks and HTTP.
 // This covers interaction/state; it makes no browser layout claim.
 let active, passed = 0
 const ok = label => console.log(`  ok ${++passed} - ${label}`)
@@ -15,7 +16,6 @@ const React = {
     if (!(i in h.state)) h.state[i] = typeof initial === 'function' ? initial() : initial
     return [h.state[i], next => { h.state[i] = typeof next === 'function' ? next(h.state[i]) : next; h.dirty = true }]
   },
-  useRef(initial) { const h = active, i = h.i++; return h.state[i] ??= { current: initial } },
   useEffect(fn, deps) {
     const h = active, i = h.i++
     if (!same(h.state[i]?.deps, deps)) h.effects.push(() => {
@@ -30,8 +30,7 @@ const React = {
   },
   useCallback(fn, deps) { return React.useMemo(() => fn, deps) },
 }
-const pending = [], timers = new Map()
-let timerId = 0
+const pending = []
 const fetch = (url, options = {}) => new Promise((resolve, reject) => pending.push({
   url, options, reject,
   resolve: body => resolve({ ok: body.ok !== false, status: body.ok === false ? 500 : 200, text: async () => JSON.stringify(body) }),
@@ -46,13 +45,28 @@ const output = await build({
       : "module.exports = { Button:'button', Input:'input', SegmentedControl:'segmented', SegmentedTabs:'tabs', Tooltip:'tooltip', IconInfoOutlineRegular:'info-icon' }" }))
   } }],
 })
-const context = { module: { exports: {} }, __React: React, React, fetch, URL, console,
-  setTimeout: fn => { timers.set(++timerId, fn); return timerId }, clearTimeout: id => timers.delete(id) }
+const context = { module: { exports: {} }, __React: React, React, fetch, URL, console }
 context.exports = context.module.exports
 vm.runInNewContext(output.outputFiles[0].text, context)
-const { ForgeSettingsPage } = context.module.exports
-function mount() {
-  const h = { state: [], effects: [], dirty: true, props: { t: key => key } }
+const { apply, ForgeSettingsPage } = context.module.exports
+const { name } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const slots = []
+apply({
+  locale: { bind: () => key => key, register() {} },
+  effect: setup => setup(),
+  slots: {
+    inject: (_name, setup) => setup(),
+    register: (options, page) => slots.push({ ...options, page }),
+  },
+  inject() {},
+})
+assert.deepEqual(slots.map(slot => slot.name), ['settings.section', 'plugins.row.config'])
+assert.equal(slots[1].key, `${name}#${name}`)
+assert.ok(slots.every(slot => slot.page === ForgeSettingsPage))
+ok('settings navigation and the main plugin row open the same page')
+
+function mount(view) {
+  const h = { state: [], effects: [], dirty: true, props: { view, t: key => key } }
   h.render = () => { active = h; h.i = 0; h.dirty = false; h.tree = ForgeSettingsPage(h.props); h.effects.splice(0).forEach(fn => fn()) }
   h.unmount = () => h.state.forEach(s => s?.cleanup?.())
   h.render()
@@ -73,135 +87,83 @@ function take(method = 'GET') {
   assert.equal(r.options.method ?? 'GET', method)
   return r
 }
-function tick() { assert.equal(timers.size, 1); const [id, fn] = timers.entries().next().value; timers.delete(id); fn() }
-const off = { hideBuiltinTools: false, statusCommand: true, harnessmmAvailable: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmActive: false }
-const on = { ...off, harnessmmEnabled: true, harnessmmActive: true }
+const initial = { hideBuiltinTools: false, statusCommand: true }
+const changed = { hideBuiltinTools: true, statusCommand: false }
 const respond = (r, state) => r.resolve({ ok: true, state })
-async function start(state = off) { const h = mount(); respond(take(), state); await flush(h); return h }
+async function start(state) {
+  const h = mount()
+  assert.match(text(h), /loading/)
+  respond(take(), state)
+  await flush(h)
+  return h
+}
+function assertForm(h, state, dirty = false, busy = false) {
+  assert.equal(find(h, 'dfg-hide-tools').checked, state.hideBuiltinTools)
+  assert.equal(find(h, 'dfg-status-command').checked, state.statusCommand)
+  for (const id of ['dfg-hide-tools', 'dfg-status-command']) assert.equal(find(h, id).disabled, busy)
+  for (const id of ['save', 'discard']) assert.equal(find(h, id).disabled, busy || !dirty)
+}
+async function change(h, id, checked) {
+  find(h, id).onChange({ target: { checked } })
+  await flush(h)
+  assert.equal(pending.length, 0, 'changes stay local until Save')
+}
 
-const h = await start()
-assert.equal(find(h, 'dfg-harnessmm').role, 'switch')
-assert.equal(find(h, 'dfg-harnessmm').checked, false)
-assert.equal(find(h, 'dfg-harnessmm').disabled, false)
-assert.match(text(h), /harnessmmOff/)
-ok('switch loads persisted state and actual runtime status')
+const summary = mount('summary')
+assert.equal(text(summary), 'summary')
+assert.equal(pending.length, 0)
+summary.unmount()
+ok('plugin summary makes no HTTP request')
 
-find(h, 'dfg-hide-tools').onChange({ target: { checked: true } }); await flush(h)
-const toggle = find(h, 'dfg-harnessmm').onChange
-toggle({ target: { checked: true } }); toggle({ target: { checked: true } })
+const h = await start(initial)
+const controls = nodes(h.tree).filter(n => ['input', 'select', 'button'].includes(n.type))
+assert.deepEqual(controls.map(n => n.props.id ?? n.props.children[0]), ['dfg-hide-tools', 'dfg-status-command', 'save', 'discard'])
+for (const input of controls.filter(n => n.type === 'input')) {
+  assert.equal(input.props.type, 'checkbox')
+  assert.ok(nodes(h.tree).some(n => n.type === 'label' && n.props.htmlFor === input.props.id))
+}
+assertForm(h, initial)
+ok('the page loads both labeled switches and starts with a clean draft')
+
+await change(h, 'dfg-status-command', false)
+assertForm(h, { ...initial, statusCommand: false }, true)
+find(h, 'discard').onClick()
 await flush(h)
-assert.equal(find(h, 'dfg-harnessmm').disabled, true)
-assert.equal(find(h, 'save').disabled, true)
-let r = take('POST')
-assert.deepEqual(JSON.parse(r.options.body), { harnessmmEnabled: true })
-respond(r, on); await flush(h)
-assert.equal(find(h, 'dfg-harnessmm').checked, true)
-assert.equal(find(h, 'dfg-hide-tools').checked, true)
-assert.equal(find(h, 'save').disabled, false)
-ok('rapid double toggle writes once and preserves both unsaved tool settings')
+assertForm(h, initial)
+assert.equal(pending.length, 0)
+ok('discard restores the last saved values locally')
 
-find(h, 'dfg-harnessmm').onChange({ target: { checked: false } }); await flush(h)
-take('POST').resolve({ ok: false, error: 'reload failed' }); await flush(h)
-assert.equal(find(h, 'dfg-harnessmm').checked, true)
-assert.equal(find(h, 'dfg-hide-tools').checked, true)
+await change(h, 'dfg-hide-tools', true)
+assertForm(h, { ...initial, hideBuiltinTools: true }, true)
+await change(h, 'dfg-status-command', false)
+find(h, 'save').onClick()
+await flush(h)
+assertForm(h, changed, true, true)
+const failed = take('POST')
+assert.deepEqual(JSON.parse(failed.options.body), changed)
+failed.resolve({ ok: false, error: 'reload failed' })
+await flush(h)
+assertForm(h, changed, true)
 assert.match(text(h), /reload failed/)
-ok('failed write preserves the switch and drafts with a visible error')
+assert.ok(nodes(h.tree).some(n => n.props.role === 'alert'))
+ok('a failed save keeps the draft and allows retry')
 
-find(h, 'save').onClick(); await flush(h)
-r = take('POST')
-assert.deepEqual(JSON.parse(r.options.body), { hideBuiltinTools: true, statusCommand: true })
-respond(r, { ...on, hideBuiltinTools: true }); await flush(h)
-assert.equal(find(h, 'save').disabled, true)
-assert.equal(find(h, 'dfg-harnessmm').checked, true)
-ok('ordinary Save does not include or reset HarnessMM')
-
-find(h, 'dfg-harnessmm').onChange({ target: { checked: false } }); await flush(h)
-r = take('POST'); assert.deepEqual(JSON.parse(r.options.body), { harnessmmEnabled: false })
-respond(r, { ...off, hideBuiltinTools: true }); await flush(h)
-assert.match(text(h), /harnessmmOff/)
+find(h, 'save').onClick()
+await flush(h)
+const retry = take('POST')
+assert.equal(retry.options.headers['content-type'], 'application/json')
+assert.deepEqual(JSON.parse(retry.options.body), changed)
+respond(retry, changed)
+await flush(h)
+assertForm(h, changed)
+assert.doesNotMatch(text(h), /reload failed/)
+assert.match(text(h), /saved/)
+assert.ok(nodes(h.tree).some(n => n.props.role === 'status'))
 h.unmount()
-const reloaded = await start({ ...off, hideBuiltinTools: true })
-assert.equal(find(reloaded, 'dfg-harnessmm').checked, false)
-reloaded.unmount()
-ok('disable takes effect and re-opening reads persisted state')
-
-const absent = await start({ ...off, harnessmmAvailable: false })
-assert.equal(find(absent, 'dfg-harnessmm').disabled, true)
-assert.equal(find(absent, 'dfg-harnessmm-selector').disabled, true)
-assert.match(text(absent), /harnessmmUnavailable/)
-find(absent, 'dfg-harnessmm').onChange({ target: { checked: true } }); await flush(absent)
-find(absent, 'dfg-harnessmm-selector').onChange({ target: { value: 'model' } }); await flush(absent)
+const reopened = await start(changed)
+assertForm(reopened, changed)
+reopened.unmount()
 assert.equal(pending.length, 0)
-absent.unmount()
-ok('old bundles cannot submit an unavailable toggle')
-
-const waiting = await start({ ...on, harnessmmActive: false })
-assert.match(text(waiting), /harnessmmPending/)
-assert.doesNotMatch(text(waiting), /harnessmmOn/)
-tick(); respond(take(), on); await flush(waiting)
-assert.match(text(waiting), /harnessmmOn/)
-assert.equal(timers.size, 0)
-waiting.unmount()
-ok('pending activation polls locally and retains unsaved tool settings')
-
-const timeout = await start({ ...on, harnessmmActive: false })
-for (let i = 0; i < 10; i++) { tick(); respond(take(), { ...on, harnessmmActive: false }); await flush(timeout) }
-assert.equal(timers.size, 0)
-assert.match(text(timeout), /harnessmmPendingError/)
-timeout.unmount()
-const disposed = await start({ ...on, harnessmmActive: false })
-tick(); r = take(); disposed.unmount(); respond(r, on); await flush(disposed)
-assert.match(text(disposed), /harnessmmPending/)
-assert.equal(timers.size, 0)
-assert.equal(pending.length, 0)
-ok('polling is bounded and late responses after unmount are ignored')
-
-const policy = await start({ ...off, harnessmmSelector: 'model' })
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'model')
-assert.equal(find(policy, 'dfg-harnessmm-selector').disabled, false, 'policy remains editable while disabled')
-assert.equal(find(policy, 'dfg-harnessmm-status').className, 'dfg-sr-only')
-assert.equal(find(policy, 'dfg-harnessmm-status').role, 'status')
-const policyLabel = nodes(policy.tree).find(n => n.type === 'label' && n.props.htmlFor === 'dfg-harnessmm-selector')
-assert.ok(policyLabel, 'selector has an associated visible label')
-const hints = nodes(policy.tree).filter(n => n.type === 'tooltip')
-assert.equal(hints.length, 2)
-assert.ok(hints.every(n => n.props.openOnClick && n.props.portal))
-assert.ok(nodes(policy.tree).filter(n => n.type === 'button' && n.props.className === 'dfg-info').every(n => n.props['aria-label']))
-ok('persisted policy is editable while off; secondary copy lives in accessible info tooltips')
-
-find(policy, 'dfg-hide-tools').onChange({ target: { checked: true } }); await flush(policy)
-const changePolicy = find(policy, 'dfg-harnessmm-selector').onChange
-changePolicy({ target: { value: 'abstain' } })
-changePolicy({ target: { value: 'model' } })
-await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').disabled, true)
-assert.equal(find(policy, 'dfg-harnessmm').disabled, true)
-r = take('POST')
-assert.deepEqual(JSON.parse(r.options.body), { harnessmmSelector: 'abstain' })
-respond(r, off); await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'abstain')
-assert.equal(find(policy, 'dfg-harnessmm').checked, false)
-assert.equal(find(policy, 'dfg-hide-tools').checked, true)
-assert.equal(find(policy, 'save').disabled, false)
-ok('policy change is single-flight and saves only its field, preserving the switch and tool drafts')
-
-find(policy, 'dfg-harnessmm-selector').onChange({ target: { value: 'model' } }); await flush(policy)
-take('POST').resolve({ ok: false, error: 'selector reload failed' }); await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'abstain')
-assert.match(text(policy), /selector reload failed/)
-find(policy, 'dfg-harnessmm-selector').onChange({ target: { value: 'model' } }); await flush(policy)
-respond(take('POST'), { ...off, harnessmmSelector: 'model' }); await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'model')
-find(policy, 'discard').onClick(); await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'model')
-assert.equal(find(policy, 'save').disabled, true)
-find(policy, 'dfg-harnessmm').onChange({ target: { checked: true } }); await flush(policy)
-respond(take('POST'), { ...on, harnessmmSelector: 'model' }); await flush(policy)
-assert.equal(find(policy, 'dfg-harnessmm-selector').value, 'model')
-policy.unmount()
-const persistedPolicy = await start({ ...on, harnessmmSelector: 'model' })
-assert.equal(find(persistedPolicy, 'dfg-harnessmm-selector').value, 'model')
-persistedPolicy.unmount()
-ok('failed policy save can retry; discard, toggle and reopening preserve the persisted policy')
+ok('Save persists just the two switches and reopening reads the saved values')
 
 console.log(`\n${passed} settings behavior scenarios passed; no DOM/layout claims`)

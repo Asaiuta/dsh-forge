@@ -57,27 +57,28 @@ async function admittedNames(scopeAgent = agent) {
   return [...visible.keys()].sort()
 }
 const names = await admittedNames()
-const baseNames = ['forge_edit', 'forge_edit_lines', 'forge_edit_choice', 'forge_read', 'forge_replace', 'forge_search', 'forge_symbols', ...(resolveBashPath() ? ['forge_bash'] : [])]
+const baseNames = ['forge_edit', 'forge_query', ...(resolveBashPath() ? ['forge_bash'] : [])]
 if (dynamicDiscovery) {
   assert.deepEqual(names, [...baseNames, 'forge_discover'].sort())
   const discover = tools.get('forge_discover', agent)
-  const loaded = await discover.execute({ packs: ['documents', 'symbol_edit', 'file_ops', 'governance'] }, exec)
+  const loaded = await discover.execute({ packs: ['file_ops', 'governance', 'project'] }, exec)
   assert.ok(loaded.tools.includes('forge_file'))
   assert.ok(loaded.tools.includes('forge_history'))
-  assert.ok(loaded.tools.includes('forge_read_document'))
+  assert.deepEqual(loaded.tools.slice().sort(), ['forge_file','forge_history','forge_project','forge_rollback'])
   assert.ok((await admittedNames()).includes('forge_file'), 'loaded tools are admitted on the next step')
 } else {
-  const extensions = ['forge_edit_symbol', 'forge_file', 'forge_history', 'forge_read_document', 'forge_rollback', 'forge_trace']
+  const extensions = ['forge_file', 'forge_history', 'forge_project', 'forge_rollback', 'forge_resolve']
+  if (resolveBashPath()) extensions.push('forge_bash_output', 'forge_verify')
   assert.deepEqual(names, [...baseNames, ...extensions].sort())
 }
 const history = await tools.get('forge_history', agent).execute({ batch: 0, limit: null }, exec)
 assert.ok(Array.isArray(history.items))
+const project = await tools.get('forge_project', agent).execute({ action: 'info' }, exec)
+assert.match(project.projectId, /^p-[a-f0-9]{24}$/)
 assert.equal(sections.length, 1, 'guidance section registered')
-assert.match(sections[0].text, /forge_search name\/path\/content/)
-assert.match(sections[0].text, /patterns OR for 2-16 literals/)
-assert.match(sections[0].text, /batch independent searches\/reads in one response/)
-assert.match(sections[0].text, /sequence dependent work/)
-assert.match(sections[0].text, /revisions are optional, useful for shared\/delayed edits/)
+assert.match(sections[0].text, /forge_query batch/)
+assert.match(sections[0].text, /Chain dependent steps with \|/)
+assert.match(sections[0].text, /commits need reason/i)
 assert.match(sections[0].text, /bound output/)
 assert.equal(sections[0].text.includes('forge_bash'), Boolean(resolveBashPath()))
 assert.equal(commands.length, 1, 'status command registered')
@@ -95,21 +96,33 @@ assert.match(statusResult.text, /sidecar: connected/)
 console.log('status command ok:', statusResult.text.split('\n')[0])
 
 // one real engine round-trip through the built bundle
-const search = tools.get('forge_search')
-const result = await search.execute({ what: 'name', pattern: 'mount-check', limit: 5 }, exec)
-assert.ok(!result.error, `search error: ${result.error}`)
+const query = tools.get('forge_query')
+for (const text of [query.description]) {
+  assert.ok(text.includes('read(["a.ts:1-30","b.ts#render"])'))
+  assert.ok(text.includes('diff("worktree", paths=["a.ts","b.ts"], includePatch=true)'))
+}
+const batchArgs = { query: 'read(["mount-check.mjs:1-2","discovery.mjs:1-2"])', reason: '', teamTaskId: '' }
+assert.equal(query.isConcurrencySafe(batchArgs), true)
+const batchResult = await query.execute(batchArgs, exec)
+assert.equal(batchResult.successComplete, true)
+assert.deepEqual(batchResult.items.map(row => row.path), ['mount-check.mjs', 'discovery.mjs'])
+const result = await query.execute({ query: 'files("mount-check.mjs")' }, exec)
+assert.ok(!result.error, `query error: ${result.error}`)
+assert.ok((result.items ?? []).length > 0, 'Query returns a workspace file')
 console.log('engine round-trip ok:', (result.items ?? []).length, 'hits')
 
 if (process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER) {
-  const { convertResponsesTools } = await import(pathToFileURL(process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER).href)
-  const definitions = [...(typeof tools.visible === 'function' ? tools.visible() : tools.view().visible).values()]
-  const strict = convertResponsesTools(definitions, { strict: true })
+  const { convertResponsesTools, makeStrictJsonSchema } = await import(pathToFileURL(process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER).href)
+  const definitions = [...(typeof tools.visible === 'function' ? tools.visible(agent) : tools.view(agent).visible).values()]
+  const strict = convertResponsesTools ? convertResponsesTools(definitions, { strict: true })
+    : definitions.map(definition => ({ name: definition.name, strict: true, parameters: makeStrictJsonSchema(definition.parameters) }))
   assert.equal(strict.length, definitions.length)
   function checkObject(schema) {
     assert.equal(schema.additionalProperties, false)
     assert.deepEqual(schema.required, Object.keys(schema.properties))
     for (const field of Object.values(schema.properties)) {
       const member = field.anyOf?.[0] ?? field
+      if (member.type === 'object') checkObject(member)
       if (member.items?.type === 'object') checkObject(member.items)
     }
   }
@@ -117,12 +130,65 @@ if (process.env.DSH_FORGE_TEST_RESPONSES_ADAPTER) {
     assert.equal(tool.strict, true)
     checkObject(tool.parameters)
   }
-  const read = await tools.get('forge_read').execute({
-    path: null, symbol: null, format: null, offset: null, limit: null, cursor: null,
-    files: [{ path: 'mount-check.mjs', symbol: null, startLine: null, endLine: null }],
-  }, exec)
+  function fill(schema, given) {
+    if (given === undefined) {
+      assert.ok(schema.anyOf?.some(s => s.type === 'null'), 'missing required input field')
+      return null
+    }
+    const current = schema.anyOf?.[0] ?? schema
+    if (current.type === 'array') return given.map(item => fill(current.items, item))
+    if (current.type !== 'object') return given
+    return Object.fromEntries(current.required.map(key => [key, fill(current.properties[key], given[key])]))
+  }
+  function member(schema) {
+    return schema.anyOf?.find(value => value.type !== 'null') ?? schema
+  }
+  function placeholder(schema) {
+    const current = member(schema)
+    if (current.enum) return current.enum[0]
+    if (current.type === 'string') return ''
+    if (current.type === 'integer' || current.type === 'number') return 0
+    if (current.type === 'boolean') return false
+    if (current.type === 'array') return []
+    if (current.type === 'object') return padEmpty(current, {})
+    return null
+  }
+  function padEmpty(schema, given) {
+    const current = member(schema)
+    if (given === undefined) return placeholder(current)
+    if (given === null) return null
+    if (current.type === 'array') return given.map(item => padEmpty(current.items, item))
+    if (current.type !== 'object') return given
+    return Object.fromEntries(Object.keys(current.properties ?? {}).map(key =>
+      [key, padEmpty(current.properties[key], given[key])]))
+  }
+  const pad = (name, args) => fill(strict.find(tool => tool.name === name).parameters, args)
+  const padTypes = (name, args) => padEmpty(strict.find(tool => tool.name === name).parameters, args)
+  const read = await query.execute(pad('forge_query', { query: 'read(["mount-check.mjs:1-2"])' }), exec)
   assert.equal(read.items[0].path, 'mount-check.mjs')
-  console.log(`Responses strict conversion and nested nullable read passed for ${strict.length} schemas`)
+  const search = await query.execute(pad('forge_query', {
+    query: 'search(patterns=["mount-check", "strict"], glob="*.mjs", limit=4) | project(path, line)',
+  }), exec)
+  assert.equal(search.items.length, 4)
+  const dry = await tools.get('forge_edit', agent).execute(pad('forge_edit', {
+    files: [{ path: 'mount-check.mjs', steps: [{ find: "import assert from 'node:assert/strict'", text: '' }] }],
+    dryRun: true,
+  }), exec)
+  assert.equal(dry.status, 'preview')
+  assert.equal(dry.wouldApply, 1)
+  const typedRead = await query.execute(padTypes('forge_query', { query: 'read("mount-check.mjs:1-2")' }), exec)
+  assert.equal(typedRead.items[0].path, 'mount-check.mjs')
+  const typedSearch = await query.execute(padTypes('forge_query', {
+    query: 'search("strict", glob="*.mjs", limit=4)',
+  }), exec)
+  assert.ok(typedSearch.items.length > 0)
+  const typedDry = await tools.get('forge_edit', agent).execute(padTypes('forge_edit', {
+    files: [{ path: 'mount-check.mjs', steps: [{ find: "import assert from 'node:assert/strict'", text: '' }] }],
+    dryRun: true,
+  }), exec)
+  assert.equal(typedDry.status, 'preview')
+  assert.equal(typedDry.wouldApply, 1)
+  console.log(`Responses strict conversion, nullable fill and type-placeholder fill passed for ${strict.length} schemas`)
 }
 
 for (const dispose of disposers.reverse()) dispose()

@@ -1,6 +1,7 @@
-/** Optional local sidecar install. The portable npm package uses WASM by default. */
+/** Build and publish the native sidecar used by the local DSH installation. */
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
@@ -24,5 +25,31 @@ const executable = messages.find(message => message.reason === 'compiler-artifac
 if (!executable) throw new Error('Cargo did not report a sidecar executable; nothing was installed')
 const installDir = path.join(root, 'rust_indexer', 'bin')
 mkdirSync(installDir, { recursive: true })
-copyFileSync(executable, path.join(installDir, name))
-console.log(`Installed optional sidecar: ${path.join(installDir, name)}`)
+const installed = path.join(installDir, name)
+const token = randomUUID()
+const pending = installed + '.new-' + token
+const previous = installed + '.old-' + token
+try {
+  // The temporary file and the destination must be on the same volume.
+  copyFileSync(executable, pending)
+  try {
+    renameSync(pending, installed)
+  } catch (error) {
+    // Windows may allow renaming an in-use executable but refuse replacing
+    // it in place. Keep existing sessions alive, including on install failure.
+    if (process.platform !== 'win32' || !['EBUSY', 'EACCES', 'EPERM'].includes(error.code) || !existsSync(installed)) throw error
+    renameSync(installed, previous)
+    try {
+      renameSync(pending, installed)
+    } catch (failure) {
+      if (!existsSync(installed)) renameSync(previous, installed)
+      throw failure
+    }
+    try { rmSync(previous) } catch {
+      console.warn('Running sessions keep their old executable until restart. Retained at', previous)
+    }
+  }
+} finally {
+  rmSync(pending, { force: true })
+}
+console.log('Installed native sidecar:', installed)

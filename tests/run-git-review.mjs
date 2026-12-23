@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { seedGit, runGit } from './lib/git-fixture.mjs'
 import { readGitStatus, parseNumstat } from '../src/git-reader.ts'
 import { readGitReview } from '../src/git-review.ts'
 import { parsePatch, splitRows, rowWindow } from '../src/client/git-view-model.ts'
-await fs.mkdir('.tmp-analysis/git-review', { recursive: true })
-const workspace = await fs.mkdtemp(path.resolve('.tmp-analysis/git-review/repo-'))
+const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-forge-git-review-repo-'))
+try {
 await seedGit(workspace, { large: 10000 })
 const calls = [], run = async (args, options) => { calls.push(args); return runGit(args, options) }
 const start = performance.now(), status = await readGitStatus(workspace, run), statusMs = performance.now() - start
@@ -53,6 +54,8 @@ for (const size of [100, 1000, 10000, 100000]) {
   }
 }
 const report = { workspace, statusEntries: status.total, statusCommands: 5, statusMs, expandedRows: parsed.rows.length, parseMs, collapsedBytes: Buffer.byteLength(small.patch), expandedBytes: Buffer.byteLength(expanded.patch), maximumVisibleDiffRows: 35 }
-await fs.writeFile('.tmp-analysis/git-review/performance.json', JSON.stringify(report, null, 2))
 console.log(JSON.stringify(report, null, 2))
 console.log('PASS Git review: staged/worktree, rename, delete, untracked, binary, literal paths, patch applicability, 10,000 files and 30,000-line context')
+} finally {
+  await fs.rm(workspace, { recursive: true, force: true })
+}

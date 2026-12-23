@@ -5,6 +5,8 @@ import vm from 'node:vm'
 // A deterministic hook renderer runs the real transformed TSX and event handlers.
 // No DOM styling claims: these tests cover component state, requests and controls.
 let active
+const downloads = []
+const document = {baseURI:'http://localhost/',createElement:()=>({click(){downloads.push(this.download)}})}
 const React = {
   createElement(type, props, ...children) { return { type, props: { ...props, children: children.flat(Infinity) } } },
   Fragment: 'fragment',
@@ -17,7 +19,7 @@ const React = {
 const pending = []
 const fetch = (url, options = {}) => new Promise((resolve, reject) => pending.push({ url, options, resolve: body => resolve({ ok: body.ok !== false, status: body.ok === false ? 409 : 200, text: async () => JSON.stringify(body) }), reject }))
 const output = await build({ entryPoints: ['src/client/ledger-tab.tsx','src/client/operations-panel.tsx','src/client/snapshot-compare.tsx'], bundle: true, write: false, outdir: 'unused', format: 'cjs', jsx: 'transform', plugins: [{ name:'react-test', setup(b) { b.onResolve({filter:/^@deepseek-ai\/dsh-client-ui-primitives$/},()=>({path:process.cwd()+'/tests/native-ui-fixture.cjs'})); b.onResolve({filter:/^react$/},()=>({path:'react',namespace:'test'})); b.onLoad({filter:/.*/,namespace:'test'},()=>({contents:'module.exports = globalThis.__React',loader:'js'})) } }] })
-function load(name) { const file = output.outputFiles.find(f => f.path.endsWith(name+'.js')); const context = { module: { exports:{} }, exports: {}, __React: React, React, fetch, AbortController, URLSearchParams, URL, Date, crypto:globalThis.crypto, structuredClone, console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {} }; context.exports = context.module.exports; vm.runInNewContext(file.text, context); return context.module.exports }
+function load(name) { const file = output.outputFiles.find(f => f.path.endsWith(name+'.js')); const context = { module: { exports:{} }, exports: {}, __React: React, React, fetch, document, Blob, AbortController, URLSearchParams, URL, Date, crypto:globalThis.crypto, structuredClone, console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {} }; context.exports = context.module.exports; vm.runInNewContext(file.text, context); return context.module.exports }
 const { LedgerTab } = load('ledger-tab')
 const { OperationsPanel } = load('operations-panel')
 const { SnapshotCompare } = load('snapshot-compare')
@@ -31,6 +33,10 @@ const batch = id => ({ id, ts:1, kind:'edit', actor:'agent', reason:'change '+id
 const h=mount(LedgerTab,{scope:{cwd:'/a',sessionId:'session-a'},visible:true})
 let req=take('/forge-ledger'); assert.match(req.url,/sessionId=session-a/); req.resolve({ok:true,workspace:'/a',batches:[batch(7)],total:23,actors:['agent'],signers:[{sessionId:'agent',agentId:'sub-1',agentName:'parser',parentAgentName:'lead'}],nextCursor:'stable-1'}); await flush(h)
 assert.match(text(h),/23/)
+control(h,'导出整个会话报告').props.onClick(); await flush(h); req=take('/forge-ledger')
+assert.match(req.url,/action=export/); assert.match(req.url,/sessionId=session-a/); assert.doesNotMatch(req.url,/fromBatch/)
+req.resolve({ok:true,markdown:'# Report',complete:true}); await flush(h)
+assert.deepEqual(downloads,['forge-session.md'])
 control(h,'关键词').props.onChange({target:{value:'needle'}}); control(h,'文件路径包含').props.onChange({target:{value:'src/'}}); control(h,'实际署名').props.onChange({target:{value:'agent'}}); control(h,'批次类型').props.onChange({target:{value:'edit'}}); control(h,'DSH Team ID').props.onChange({target:{value:'root-session'}}); control(h,'DSH Team task ID').props.onChange({target:{value:'task-7'}}); control(h,'DSH Agent 名称').props.onChange({target:{value:'parser'}}); control(h,'直接父 Agent 名称').props.onChange({target:{value:'lead'}}); h.render()
 // The form, not a synthetic DOM submit, invokes the exact submit handler.
 const form=nodes(h.tree).find(n=>n.type==='form'&&n.props['aria-label']==='台账筛选'); form.props.onSubmit({preventDefault(){}}); await flush(h)
@@ -38,7 +44,12 @@ req=take('/forge-ledger'); assert.match(req.url,/sessionId=session-a/); assert.m
 control(h,'下一页').props.onClick(); await flush(h); req=take('/forge-ledger'); assert.match(req.url,/cursor=stable-1/); assert.match(req.url,/keyword=needle/); req.resolve({ok:true,workspace:'/a',batches:[batch(6)],total:23,nextCursor:null}); await flush(h)
 control(h,'查看批次 #6').props.onClick(); await flush(h); const old=take('/forge-ledger'); h.props={scope:{cwd:'/b',sessionId:'session-b'},visible:true}; h.render(); await flush(h); assert.equal(old.options.signal.aborted,true); old.resolve({ok:true,batch:batch(6),nodes:[{node:'b6:n0',file:'OLD',diff:'old'}]}); await flush(h); assert.doesNotMatch(text(h),/OLD/)
 req=take('/forge-ledger'); assert.match(req.url,/sessionId=session-b/); req.resolve({ok:true,workspace:'/b',batches:[batch(8)],total:1,nextCursor:null}); await flush(h)
-control(h,'查看批次 #8').props.onClick(); await flush(h); take('/forge-ledger').resolve({ok:true,batch:batch(8),nodes:[{node:'b8:n0',file:'x',op:'edit',diff:'+x'}]}); await flush(h)
+control(h,'查看批次 #8').props.onClick(); await flush(h); req=take('/forge-ledger'); assert.match(req.url,/symbols=1/); req.resolve({ok:true,batch:batch(8),symbolStatus:'partial',nodes:[{node:'b8:n0',file:'x',op:'edit',diff:'+x',symbols:[{change:'modified',qualifiedName:'Box.changed',kind:'method',ambiguousIdentity:true}]}]}); await flush(h)
+assert.match(text(h),/修改.*Box\.changed/); assert.match(text(h),/同名，按位置配对/); assert.match(text(h),/仅覆盖部分变更/)
+control(h,'导出批次报告').props.onClick(); await flush(h); req=take('/forge-ledger')
+assert.match(req.url,/fromBatch=8&toBatch=8/); assert.match(req.url,/sessionId=session-b/)
+req.resolve({ok:true,markdown:'# Report',complete:false,truncated:true});await flush(h)
+assert.deepEqual(downloads,['forge-session.md','forge-b8.md']);assert.match(text(h),/已导出部分报告/)
 control(h,'回退整个批次').props.onClick(); h.render(); assert.equal(control(h,'预览回退').props.disabled,true)
 control(h,'回退理由').props.onChange({target:{value:'repair'}}); h.render(); control(h,'预览回退').props.onClick(); await flush(h); req=take('/forge-ledger'); const body=JSON.parse(req.options.body); assert.equal(body.action,'preview'); assert.equal(body.sessionId,'session-b'); assert.equal(body.selection.batch,8); assert.equal(body.selection.pathContains,undefined,'entire batch must not inherit the active path filter'); assert.equal(body.reason,'repair'); req.resolve({ok:true,token:'t',expiresAt:new Date(Date.now()+60000).toISOString(),preview:{status:'plan',items:[{file:'x',action:'restore',detail:'replace'}]}}); await flush(h)
 control(h,'确认回退').props.onClick(); await flush(h); req=take('/forge-ledger'); assert.equal(JSON.parse(req.options.body).sessionId,'session-b'); assert.equal(JSON.parse(req.options.body).token,'t'); req.resolve({ok:false,error:'token expired'}); await flush(h); assert.match(text(h),/重新预览/); assert.equal(control(h,'确认回退').props.disabled,true)

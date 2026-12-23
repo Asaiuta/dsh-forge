@@ -73,3 +73,6 @@ __pycache__/
 # instead of in a distributed file. Reports are named by date prefix; design
 # documents carry a topic name and put the date at the end.
 /docs/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.md
+
+# Local Playwright layout verification screenshots (tests/verify-project-layout.py).
+/output/

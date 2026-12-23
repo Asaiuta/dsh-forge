@@ -216,6 +216,76 @@ try {
     confirmed = await call(confirmBody(response.body.token), { handler: mounted })
     assert.equal(confirmed.status, 200, confirmed.body.error); assert.equal(readFileSync(file, 'utf8'), 'before\n')
   })
+  await test('a node can restore either snapshot without changing its batch neighbours', async () => {
+    const target = path.join(workspace, 'selected.txt')
+    writeFileSync(target, 'before\n')
+    const neighbours = readFileSync(file)
+    const before = putBlob(store, Buffer.from('before\n')).id
+    const after = putBlob(store, Buffer.from('after\n')).id
+    const { id } = recordBatch(store, { kind: 'edit', reason: 'multiple files', actor: 'alice',
+      dsh: { sessionId: 'alice', agentId: 'a', rootSessionId: 'session-root', agentName: 'alice' },
+      nodes: ['a.txt','selected.txt'].map(file => ({ file, before, after, op: 'update', bytes: 6, eol: 'LF', bom: false })) })
+    for (const version of ['after', 'before']) {
+      const preview = await call({ ...previewBody(), selection: { batch: id, node: `b${id}:n1`, version } })
+      assert.equal(preview.status, 200, preview.body.error)
+      assert.deepEqual(preview.body.preview.items.map(item => item.file), ['selected.txt'])
+      const confirmed = await call(confirmBody(preview.body.token))
+      assert.equal(confirmed.status, 200, confirmed.body.error)
+      assert.equal(readFileSync(target, 'utf8'), version + '\n')
+      assert.deepEqual(readFileSync(file), neighbours)
+    }
+    for (const node of [`b${id}:n2`, 'b1:n0']) {
+      const response = await call({ ...previewBody(), selection: { batch: id, node } })
+      assert.equal(response.status, 409)
+      assert.equal(response.body.token, undefined)
+    }
+  })
+  await test('large rollback plans keep every target and recheck drift before publication', async () => {
+    const boundary = ledgerList(workspace, { limit: 1 }).batches[0].id
+    const paths = Array.from({ length: 160 }, (_, i) => 'module-' + i + '-reviewed-file.txt')
+    const before = putBlob(store, Buffer.from('before')).id
+    const after = putBlob(store, Buffer.from('after')).id
+    for (let i = 0; i < paths.length; i += 10) {
+      recordBatch(store, { kind: 'edit', reason: 'large plan', actor: 'alice',
+        dsh: { sessionId: 'alice', agentId: 'a', rootSessionId: 'session-root', agentName: 'alice' },
+        nodes: paths.slice(i, i + 10).map(file => ({ file, op: 'update', before, after, bytes: 5, eol: 'LF', bom: false })) })
+    }
+    const files = paths.map(name => path.join(workspace, name))
+    for (const target of files) writeFileSync(target, 'after')
+    const locked = [], authorized = []
+    const handler = createLedgerHandler({ ...handlerOptions, guard: async exec => ({ ...exec,
+      authorizeNativePaths: async targets => { authorized.push(...targets) },
+      withNativeWrite: async (targets, commit) => { locked.push([...targets]); return commit() },
+    }) })
+    const preview = async () => {
+      const response = await call({ ...previewBody(), selection: { throughBatch: boundary } }, { handler })
+      assert.equal(response.status, 200, response.body.error)
+      const plan = response.body.preview
+      assert.ok(Buffer.byteLength(JSON.stringify(plan)) > 12 * 1024)
+      assert.deepEqual(plan.items.map(item => item.file).sort(), [...paths].sort())
+      assert.equal(plan.items.every(item => item.action === 'restore'), true)
+      assert.ok(response.body.token)
+      return response.body.token
+    }
+    const history = readFileSync(store.ledgerFile)
+    const token = await preview()
+    assert.deepEqual(authorized.sort(), [...files].sort())
+    writeFileSync(files.at(-1), 'changed after preview')
+    const stale = await call(confirmBody(token), { handler })
+    assert.equal(stale.status, 409, stale.body.error)
+    assert.equal(readFileSync(files.at(-1), 'utf8'), 'changed after preview')
+    assert.equal(readFileSync(files[0], 'utf8'), 'after')
+    assert.deepEqual(readFileSync(store.ledgerFile), history)
+    const result = await call(confirmBody(await preview()), { handler })
+    assert.equal(result.status, 200, result.body.error)
+    assert.equal(result.body.result.items.length, paths.length)
+    assert.deepEqual(locked.at(-1).sort(), [...files].sort())
+    for (const target of files) assert.equal(readFileSync(target, 'utf8'), 'before')
+    const batch = JSON.parse(readFileSync(store.ledgerFile, 'utf8').trim().split('\n').at(-1))
+    assert.equal(batch.nodes.length, paths.length)
+    assert.ok(batch.transaction)
+    assert.ok(readFileSync(path.join(store.dir, 'transaction.lock')).length > 0)
+  })
 } finally {
   rmSync(root, { recursive: true, force: true })
   delete process.env.DSH_FORGE_DATA_DIR

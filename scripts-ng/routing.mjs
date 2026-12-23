@@ -9,7 +9,7 @@ import { installBuiltinWrites } from '../src-ng/builtin-writes.ts'
 import { resolveConfig } from '../src-ng/config.ts'
 
 function fixture(raw = {}, bash = true, forgeFile = true) {
-  const names = ['read', 'glob', 'grep', 'edit', 'write', 'forge_read', 'forge_search', 'forge_edit', ...(forgeFile ? ['forge_file'] : []),
+  const names = ['read', 'glob', 'grep', 'edit', 'write', 'apply_patch', 'forge_query', 'forge_edit', ...(forgeFile ? ['forge_file'] : []),
     'ops_inspect_local_file', 'ops_read_files', 'ops_stat', 'ops_glob', 'ops_grep', 'ops_copy', 'ops_edit_file', 'ops_result',
     'pwsh', ...(bash ? ['forge_bash'] : [])]
   const definitions = new Map(names.map(name => [name, { name }]))
@@ -48,17 +48,44 @@ test('no llm/stream interception: the frozen host request stays untouched', () =
 test('transport failure restores fallbacks and recovery reapplies reversible masks', () => {
   const f = fixture()
   assert.equal(f.denied.has('read'), true)
-  f.dispatch('tools/result', [{ name: 'forge_read', agent: f.agent }, { isError: true, error: { message: 'EPARAM: invalid range' } }])
+  f.dispatch('tools/result', [{ name: 'forge_query', agent: f.agent }, { isError: true, error: { message: 'EPARAM: invalid range' } }])
   assert.equal(f.denied.has('read'), true)
-  f.dispatch('tools/result', [{ name: 'forge_read', agent: f.agent }, { isError: true, error: { message: 'forge-core exited (1); inspect in-flight mutations' } }])
+  f.dispatch('tools/result', [{ name: 'forge_query', agent: f.agent }, { isError: true, error: { message: 'forge-core exited (1); inspect in-flight mutations' } }])
   assert.deepEqual([...f.denied], ['pwsh'], 'sidecar failure does not disable Bash')
   f.dispatch('tools/result', [{ name: 'forge_bash', agent: f.agent }, { isError: false }])
   assert.deepEqual([...f.denied], ['pwsh'], 'Bash success does not establish sidecar recovery')
-  f.dispatch('tools/result', [{ name: 'forge_read', agent: f.agent }, { isError: false }])
+  f.dispatch('tools/result', [{ name: 'forge_query', agent: f.agent }, { isError: false }])
   assert.equal(f.denied.has('ops_inspect_local_file'), false, 'OPS authority remains unchanged after recovery')
   assert.equal(f.denied.has('write'), true)
   f.routing.dispose()
   assert.equal(f.denied.size, 0)
+})
+
+test('OPS read overlap follows native scope, PTC changes, provider readiness and explicit opt-out', () => {
+  for (const preferForgeTools of [true, false]) {
+    const f = fixture({ hideBuiltinTools:false, preferForgeTools })
+    const reads = ['ops_inspect_local_file','ops_read_files']
+    const check = hidden => {
+      f.dispatch('tools/change', [])
+      for (const name of reads) assert.equal(f.denied.has(name), hidden)
+      for (const name of ['ops_stat','ops_glob','ops_grep','ops_copy','ops_edit_file','ops_result','read']) assert.ok(!f.denied.has(name))
+    }
+    check(false)
+    const native = () => [...f.tools.visible().values()]
+    f.tools.getAll = native
+    check(preferForgeTools)
+    f.tools.getAll = () => [{name:'run_code'}]
+    check(false)
+    f.tools.getAll = native
+    check(preferForgeTools)
+    f.suppressed.add('forge_query')
+    check(false)
+    f.suppressed.clear()
+    check(preferForgeTools)
+    f.fs.processPathFromHostPath = () => undefined
+    check(false)
+    f.routing.dispose()
+  }
 })
 
 test('Bash hides pwsh even with both optional tool-routing flags disabled', () => {
@@ -83,6 +110,28 @@ test('core profile without forge_file leaves native write available', () => {
   const f = fixture({}, true, false)
   assert.equal(f.tools.visible().has('write'), true)
   assert.equal(f.denied.has('write'), false)
+  assert.equal(f.tools.visible().has('apply_patch'), true)
+  f.routing.dispose()
+})
+
+test('native patches require both replacements and keep the host grant path in confined sessions', () => {
+  const f = fixture()
+  assert.equal(f.denied.has('apply_patch'), true)
+  for (const name of ['forge_edit', 'forge_file']) {
+    f.suppressed.add(name)
+    f.dispatch('tools/change', [])
+    assert.ok(f.tools.visible().has('apply_patch'))
+    f.suppressed.delete(name)
+    f.dispatch('tools/change', [])
+    assert.equal(f.denied.has('apply_patch'), true)
+  }
+  f.fs.sandboxMode = 'workspace-write'
+  f.fs.checkedTarget = f.fs.withLock = () => {}
+  const previous = f.agent.ctx.get
+  f.agent.ctx.get = key => key === 'sandboxPolicy' ? {resolve: () => ({mode:'workspace-write'})} : previous(key)
+  f.dispatch('tools/change', [])
+  for (const name of ['edit','write','apply_patch']) assert.ok(f.tools.visible().has(name))
+  assert.ok(f.denied.has('read'))
   f.routing.dispose()
 })
 

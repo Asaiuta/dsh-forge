@@ -62,7 +62,7 @@ function reply() {
 
 const routes = []
 const edits = []
-let currentConfig = { hideBuiltinTools: true }
+const currentConfig = { hideBuiltinTools: true }
 let rows = [{ options: { id: 'dsh-forge-ng', name: 'dsh-forge-ng', config: currentConfig } }]
 
 const ctx = new Context()
@@ -78,7 +78,6 @@ ctx.provide('configEditor', {
   async edit(entry, change) {
     const written = change(entry.options.config, {})
     edits.push(written)
-    currentConfig = written
     rows = rows.map(row => row === entry ? { options: { ...row.options, config: written } } : row)
   },
 })
@@ -104,7 +103,7 @@ const handler = configRoute.handler
   const { seen, res } = reply()
   await handler(request('GET'), res)
   assert.equal(seen.status, 200, seen.body)
-  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
+  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true })
   ok('GET answers the row’s own values')
 }
 
@@ -115,7 +114,7 @@ const handler = configRoute.handler
   assert.equal(seen.status, 200, seen.body)
   assert.equal(edits.length, 1, 'the save must go through configEditor.edit')
   assert.deepEqual(edits[0], { hideBuiltinTools: true, statusCommand: true })
-  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'abstain', harnessmmAvailable: false, harnessmmActive: false })
+  assert.deepEqual(JSON.parse(seen.body).state, { hideBuiltinTools: true, statusCommand: true })
   ok('POST persists through the editor and echoes what it wrote')
 }
 
@@ -126,7 +125,7 @@ const handler = configRoute.handler
   assert.equal(seen.status, 400, seen.body)
   assert.match(JSON.parse(seen.body).error, /hideBuiltinTools/)
   assert.equal(edits.length, 1, 'a refused body must not reach the editor')
-  ok('an empty takeover selection is refused with 400')
+  ok('an invalid switch value is refused with 400')
 }
 
 // --- POST: a missing row is named, not swallowed ---------------------------
@@ -206,118 +205,30 @@ const handler = configRoute.handler
   }
 }
 
-// Each UI autosave submits one HarnessMM field, never a combined settings draft.
-async function call(method, body) {
-  const { seen, res } = reply()
-  await handler(request(method, body), res)
-  return { status: seen.status, ...JSON.parse(seen.body) }
-}
-async function refused(body, pattern = /./) {
+// The editor replaces the main row on save. Always use its current instance.
+{
+  const other = { options: { id: 'unrelated', config: { statusCommand: true } } }
+  rows.unshift(other)
   const before = structuredClone(rows)
-  const editCount = edits.length
-  const result = await call('POST', body)
-  assert.equal(result.status, 400, JSON.stringify(result))
-  assert.match(result.error, pattern)
-  assert.deepEqual(rows, before, 'a rejected request must preserve both rows')
-  assert.equal(edits.length, editCount, 'a rejected request must not commit an edit')
-}
-for (const body of [{ harnessmmEnabled: true }, { harnessmmSelector: 'model' }]) await refused(body, /HarnessMM/)
-rows.push({ options: { id: 'dsh-forge-ng-harnessmm', name: 'unrelated-plugin', config: {} } })
-for (const body of [{ harnessmmEnabled: false }, { harnessmmSelector: 'model' }]) await refused(body, /HarnessMM/)
-assert.equal((await call('GET')).state.harnessmmAvailable, false)
-assert.equal((await call('GET')).state.harnessmmSelector, 'abstain')
-rows.pop()
-ok('missing or wrong plugin row cannot be edited through either HarnessMM field')
-
-rows.push({ options: { id: 'dsh-forge-ng-harnessmm', name: 'dsh-forge-ng/harnessmm', config: { enabled: false, extra: { preserve: 7 } } } })
-const mainBefore = rows[0]
-let result = await call('GET')
-assert.equal(result.status, 200)
-assert.equal(result.state.harnessmmSelector, 'abstain')
-assert.equal(result.state.harnessmmAvailable, true)
-assert.deepEqual(rows[1].options.config, { enabled: false, extra: { preserve: 7 } }, 'GET must not persist a default')
-result = await call('POST', { harnessmmSelector: 'model' })
-assert.equal(result.status, 200)
-assert.deepEqual(result.state, { hideBuiltinTools: true, statusCommand: true, harnessmmEnabled: false, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: false })
-assert.equal(rows[0], mainBefore)
-assert.deepEqual(rows[1].options.config, { enabled: false, selector: 'model', extra: { preserve: 7 } })
-assert.equal((await call('GET')).state.harnessmmSelector, 'model')
-ok('selector autosave works while disabled, preserves advanced options and leaves the main row untouched')
-
-result = await call('POST', { harnessmmEnabled: true })
-assert.equal(result.status, 200)
-assert.equal(result.state.harnessmmEnabled, true)
-assert.equal(result.state.harnessmmSelector, 'model')
-assert.equal(result.state.harnessmmActive, false)
-assert.equal(result.state.harnessmmAvailable, true)
-assert.equal(rows[0], mainBefore)
-assert.deepEqual(rows[1].options.config, { enabled: true, selector: 'model', extra: { preserve: 7 } })
-ok('toggle persists only enabled, preserves the chosen selector and does not claim activation')
-
-const unprovide = ctx.provide('forgeHarnessmm', { active: true })
-assert.equal((await call('GET')).state.harnessmmActive, true)
-for (const selector of ['abstain', 'model']) {
-  result = await call('POST', { harnessmmSelector: selector })
-  assert.equal(result.status, 200)
-  assert.equal(result.state.harnessmmSelector, selector)
-  assert.equal(result.state.harnessmmEnabled, true)
-  assert.equal(result.state.harnessmmActive, true)
-  assert.equal(rows[0], mainBefore)
-  assert.deepEqual(rows[1].options.config, { enabled: true, selector, extra: { preserve: 7 } })
-  assert.equal((await call('GET')).state.harnessmmSelector, selector)
-}
-ok('both selector values round-trip through the live Cordis handler without changing enabled')
-
-const schedulerBefore = rows[1]
-result = await call('POST', { governPack: false, hideBuiltinTools: false })
-assert.equal(result.status, 200)
-assert.deepEqual(result.state, { hideBuiltinTools: false, statusCommand: true, harnessmmEnabled: true, harnessmmSelector: 'model', harnessmmAvailable: true, harnessmmActive: true })
-assert.equal(rows[1], schedulerBefore)
-assert.deepEqual(rows[0].options.config, { hideBuiltinTools: false, statusCommand: true })
-ok('ordinary settings save preserves the complete scheduler row and echoes its selector')
-
-for (const value of [null, 0, 'true', [], {}]) await refused({ harnessmmEnabled: value }, /布尔值/)
-for (const value of [null, '', 'MODEL', 'invalid', true, 1, [], {}]) await refused({ harnessmmSelector: value }, /harnessmmSelector|selector/)
-for (const body of [
-  { harnessmmEnabled: false, hideBuiltinTools: true },
-  { harnessmmSelector: 'abstain', hideBuiltinTools: true },
-  { harnessmmEnabled: true, harnessmmSelector: 'model' },
-  { harnessmmEnabled: false, harnessmmSelector: 'abstain' },
-  { harnessmmEnabled: true, selector: 'abstain' },
-  { harnessmmSelector: 'model', extra: 7 },
-]) await refused(body, /单独保存/)
-// Presence, not truthiness, must route malformed HarnessMM requests away from nextConfig.
-await refused({ harnessmmEnabled: null, hideBuiltinTools: true })
-await refused({ harnessmmSelector: '', hideBuiltinTools: true })
-assert.equal(rows[1], schedulerBefore)
-ok('invalid values, mixed edits and extra keys are 400s without changing either row')
-
-const editorBefore = ctx.get('configEditor')
-for (const body of [{ harnessmmSelector: 'abstain' }, { harnessmmEnabled: false }]) {
-  const before = structuredClone(rows)
-  const stateBefore = (await call('GET')).state
-  const editCount = edits.length
-  ctx.set('configEditor', { entries: () => rows, async edit() { throw new Error('reload failed') } })
-  try {
-    result = await call('POST', body)
-    assert.equal(result.status, 500)
-    assert.match(result.error, /reload failed/)
-    assert.deepEqual(rows, before)
-    assert.equal(edits.length, editCount)
-    assert.deepEqual((await call('GET')).state, stateBefore)
-  } finally {
-    ctx.set('configEditor', editorBefore)
+  const count = edits.length
+  for (const body of [{}, { unrelated: true }]) {
+    const { seen, res } = reply()
+    await handler(request('POST', body), res)
+    assert.equal(seen.status, 400, seen.body)
   }
-  result = await call('POST', body)
-  assert.equal(result.status, 200, JSON.stringify(result))
-  assert.equal(result.state.harnessmmActive, true)
-  assert.equal(result.state.harnessmmSelector, 'abstain')
-  assert.equal(result.state.harnessmmEnabled, Object.hasOwn(body, 'harnessmmEnabled') ? false : true)
-  assert.deepEqual(rows[0].options.config, { hideBuiltinTools: false, statusCommand: true })
+  assert.deepEqual(rows, before)
+  assert.equal(edits.length, count)
+  const state = { hideBuiltinTools: false, statusCommand: false }
+  for (const method of ['POST', 'GET']) {
+    const { seen, res } = reply()
+    await handler(request(method, method === 'POST' ? state : undefined), res)
+    assert.equal(seen.status, 200, seen.body)
+    assert.deepEqual(JSON.parse(seen.body), { ok: true, state })
+  }
+  assert.equal(edits.length, count + 1)
+  assert.deepEqual(rows[1].options.config, state)
+  assert.equal(rows[0], other)
+  ok('unsupported saves leave the profile untouched and valid edits target only the main row')
 }
-unprovide()
-assert.equal((await call('GET')).state.harnessmmActive, false)
-assert.deepEqual(rows[1].options.config, { enabled: false, selector: 'abstain', extra: { preserve: 7 } })
-ok('failed selector and toggle saves preserve state, then retry successfully without losing fields')
 
 console.log(`\n${passed} checks passed`)

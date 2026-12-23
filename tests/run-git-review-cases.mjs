@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
@@ -8,7 +9,8 @@ import { readGitReview } from '../src/git-review.ts'
 import { readGitStatus } from '../src/git-reader.ts'
 import { createGitHandler } from '../src/http-plugin.ts'
 import { parsePatch, readReviewResponse } from '../src/client/git-view-model.ts'
-const root=await fs.mkdtemp(path.resolve('.tmp-analysis/git-review/edge-'))
+const root=await fs.mkdtemp(path.join(os.tmpdir(),'dsh-forge-git-review-edge-'))
+try {
 const run=(args,options)=>runGit(args,options)
 const git=async args=>{const r=await runGit(args,{cwd:root});assert.equal(r.exitCode,0,r.stderr);return r}
 await git(['init','-b','main'])
@@ -63,3 +65,6 @@ resolveChild({exitCode:0});await pending
 assert.equal(result.ok,false);assert.match(result.error,/输出超过/)
 assert.equal(req.listenerCount('aborted'),0);assert.equal(res.listenerCount('close'),0)
 console.log('PASS Git edge cases: unborn HEAD, no-final-newline, conflict, HTTP review and client validation, scope validation, cancellation and output cap')
+} finally {
+  await fs.rm(root, { recursive: true, force: true })
+}
