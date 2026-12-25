@@ -84,7 +84,12 @@ interface AgentService { list(): unknown[] }
 
 function resolveRequestScope(url: URL, resolve: SessionScopeResolver | undefined) {
   if (!resolve) throw new LedgerApiError('session-scoped ledger service is unavailable', 503)
-  const scope = resolve(url.searchParams.get('sessionId'))
+  let scope: DshSessionScope
+  try { scope = resolve(url.searchParams.get('sessionId')) }
+  catch (error) {
+    if (error instanceof LedgerApiError) throw error
+    throw new LedgerApiError(error instanceof Error ? error.message : String(error))
+  }
   const requestedWorkspace = url.searchParams.get('workspace')
   if (requestedWorkspace !== null && (!path.isAbsolute(requestedWorkspace) || canonicalWorkspace(requestedWorkspace) !== scope.workspace)) {
     throw new LedgerApiError('workspace does not match the current session')
@@ -226,6 +231,7 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
         send(response, 405, { ok: false, error: '只支持 GET 与 POST' })
         return
       }
+      assertMutationRequest(request)
 
       const body = await readJson(request)
       const entry = findEntry(current)
@@ -241,7 +247,9 @@ export function createConfigHandler(editor: () => ConfigEditorService | undefine
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       // A rejected value is the user's to fix; anything else is ours.
-      send(response, error instanceof ConfigEditError ? 400 : 500, { ok: false, error: message })
+      if (!response.writableEnded && !response.destroyed) {
+        send(response, error instanceof ConfigEditError ? 400 : error instanceof LedgerApiError ? error.status : 500, { ok: false, error: message })
+      }
     }
   }
 }
@@ -545,7 +553,7 @@ export function createLedgerHandler(options: LedgerRollbackOptions & {
  * at call time — a host that offers none answers 503 instead of spawning git
  * outside its sandbox.
  */
-export function createGitHandler(service: () => SubprocessLike | undefined) {
+export function createGitHandler(service: () => SubprocessLike | undefined, resolveSessionScope?: SessionScopeResolver) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const controller = new AbortController()
     const disconnect = () => { if (!response.writableEnded) controller.abort() }
@@ -554,8 +562,8 @@ export function createGitHandler(service: () => SubprocessLike | undefined) {
     try {
       if (request.method !== 'GET') { send(response, 405, { ok: false, error: 'Git 页只读，仅支持 GET' }); return }
       const url = new URL(request.url ?? '/', 'http://localhost')
-      const workspace = url.searchParams.get('workspace') ?? ''
-      if (!path.isAbsolute(workspace)) throw new LedgerApiError('workspace 必须是绝对路径')
+      const scope = resolveRequestScope(url, resolveSessionScope)
+      const workspace = scope.workspace
       const subprocess = service()
       if (!subprocess) throw new LedgerApiError('宿主未提供子进程能力，无法读取 git', 503)
       const run = createGitRun(subprocess, { signal: controller.signal })
@@ -577,7 +585,9 @@ export function createGitHandler(service: () => SubprocessLike | undefined) {
       send(response, 200, { ok: true, repo: status })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      send(response, error instanceof LedgerApiError ? error.status : error instanceof GitReadError ? 400 : 503, { ok: false, error: message })
+      if (!response.writableEnded && !response.destroyed) {
+        send(response, error instanceof LedgerApiError ? error.status : error instanceof GitReadError ? 400 : 503, { ok: false, error: message })
+      }
     } finally {
       request.removeListener?.('aborted', disconnect)
       response.removeListener?.('close', disconnect)
@@ -626,7 +636,7 @@ export function apply(ctx: Context): void {
       handler: createConfigHandler(() => host.configEditor),
     })
     const ledgerHandler = createLedgerHandler({ resolveSessionScope, sidecarPath: () => {
-      const config = host.configEditor?.entries().find(row => row.options.name === 'dsh-forge-ng')?.options.config as { sidecarPath?: string } | undefined
+      const config = host.configEditor?.entries().find(row => row.options.id === FORGE_ROW_ID)?.options.config as { sidecarPath?: string } | undefined
       return config?.sidecarPath
     }, guard: async (exec, args, tool) => {
       const provider = optionalHostService<ForgeFileSystem>(host, 'fs')
@@ -644,6 +654,10 @@ export function apply(ctx: Context): void {
       handler: ledgerHandler,
     })
     yield host.webServer.register({ kind: 'exact', path: '/forge-operations', handler: createOperationsHandler(resolveSessionScope) })
-    yield host.webServer.register({ kind: 'exact', path: GIT_PATH, handler: createGitHandler(() => optionalHostService<SubprocessLike>(host, 'subprocess')) })
+    yield host.webServer.register({
+      kind: 'exact',
+      path: GIT_PATH,
+      handler: createGitHandler(() => optionalHostService<SubprocessLike>(host, 'subprocess'), resolveSessionScope),
+    })
   }, 'dsh-forge: config and ledger routes')
 }

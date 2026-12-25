@@ -1,12 +1,10 @@
 //! Breadth-first walks over the same static edges returned by graph().
 use super::{V2Error, MAX_ROWS};
+use crate::dsl::TraversalKind;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
-pub fn supports(op: &str) -> bool {
-    matches!(op, "dependencies" | "dependents" | "impact" | "pathBetween")
-}
 fn invalid(msg: impl Into<String>) -> V2Error {
     V2Error::eparam(
         msg.into(),
@@ -14,107 +12,75 @@ fn invalid(msg: impl Into<String>) -> V2Error {
     )
 }
 
-pub fn validate(step: &Value, piped: bool) -> Result<(), V2Error> {
-    let op = step["op"].as_str().unwrap();
-    if step
-        .as_object()
-        .unwrap()
-        .iter()
-        .any(|(k, v)| k != "op" && k != "args" && !v.is_null())
-    {
-        return Err(invalid("unexpected traversal operand"));
-    }
-    let args = step["args"]
-        .as_object()
-        .ok_or_else(|| invalid("expected graph traversal arguments"))?;
-    let paths: &[&str] = if op == "pathBetween" {
-        &["from", "to"]
-    } else {
-        &["target"]
-    };
-    if paths.iter().any(|p| {
-        args.get(*p)
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-    }) {
-        return Err(invalid(format!("{op} needs {}", paths.join(" and "))));
-    }
-    for (k, v) in args {
-        let valid = match k.as_str() {
-            "maxDepth" if matches!(op, "impact" | "pathBetween") => {
-                v.as_u64().is_some_and(|n| (1..=64).contains(&n))
-            }
-            "files" if !piped => v
-                .as_array()
-                .is_some_and(|a| !a.is_empty() && a.len() <= 5000),
-            _ => paths.contains(&k.as_str()),
-        };
-        if !valid {
-            return Err(invalid(format!("invalid {op} argument {k}")));
-        }
-    }
-    Ok(())
-}
-
 pub(super) type Walk = (Vec<Value>, Value, bool);
 
-pub(super) fn reverse(step: &Value) -> bool {
-    matches!(step["op"].as_str(), Some("dependents" | "impact"))
+pub(super) fn is_reverse(kind: &TraversalKind) -> bool {
+    matches!(kind, TraversalKind::Dependents | TraversalKind::Impact)
 }
 
 pub fn walk(
-    step: &Value,
+    kind: &TraversalKind,
+    from: &str,
+    to: Option<&str>,
+    max_depth: Option<u64>,
     root: &str,
     graph: &[Value],
-) -> Result<(Vec<Value>, Value, bool), V2Error> {
-    let reverse = reverse(step);
+) -> Result<Walk, V2Error> {
+    let reverse = is_reverse(kind);
     let mut edges = BTreeMap::<&str, BTreeMap<&str, &Value>>::new();
     let mut unresolved = 0usize;
     for row in graph {
-        let Some(from) = row["path"].as_str() else {
+        let Some(src_path) = row["path"].as_str() else {
             continue;
         };
-        edges.entry(from).or_default();
+        edges.entry(src_path).or_default();
         for edge in row["deps"].as_array().into_iter().flatten() {
-            let Some(to) = edge["path"].as_str() else {
+            let Some(dst_path) = edge["path"].as_str() else {
                 unresolved += 1;
                 continue;
             };
-            let (src, dst) = if reverse { (to, from) } else { (from, to) };
+            let (src, dst) = if reverse {
+                (dst_path, src_path)
+            } else {
+                (src_path, dst_path)
+            };
             edges.entry(src).or_default().entry(dst).or_insert(edge);
         }
     }
-    walk_with(step, root, unresolved, |src| edges.remove(src))
+    walk_with(kind, from, to, max_depth, root, unresolved, |src| {
+        edges.remove(src)
+    })
 }
 
 pub(super) fn walk_with<'a>(
-    step: &Value,
+    kind: &TraversalKind,
+    from: &str,
+    to: Option<&str>,
+    max_depth: Option<u64>,
     root: &str,
     unresolved: usize,
     mut adjacent: impl FnMut(&str) -> Option<BTreeMap<&'a str, &'a Value>>,
 ) -> Result<Walk, V2Error> {
-    let op = step["op"].as_str().unwrap();
-    let args = &step["args"];
+    let op = kind.as_str();
     let root = Path::new(root).canonicalize()?;
-    let path = |key: &str| -> Result<String, V2Error> {
-        let file =
-            crate::static_query::canonical_file_for_query(&root, args[key].as_str().unwrap())?;
+    let resolve_rel = |raw: &str| -> Result<String, V2Error> {
+        let file = crate::static_query::canonical_file_for_query(&root, raw)?;
         Ok(file
             .strip_prefix(&root)
             .map_err(|_| invalid("outside workspace"))?
             .to_string_lossy()
             .replace('\\', "/"))
     };
-    let route = op == "pathBetween";
-    let start = path(if route { "from" } else { "target" })?;
-    let end = route.then(|| path("to")).transpose()?;
-    let depth = args["maxDepth"]
-        .as_u64()
-        .unwrap_or(if matches!(op, "impact" | "pathBetween") {
-            64
-        } else {
-            1
-        });
+    let start = resolve_rel(from)?;
+    let end = to.map(resolve_rel).transpose()?;
+    let depth = max_depth.unwrap_or(if matches!(
+        kind,
+        TraversalKind::Impact | TraversalKind::PathBetween
+    ) {
+        64
+    } else {
+        1
+    });
     let mut queue = VecDeque::from([(start.as_str(), 0u64)]);
     let mut seen = HashMap::from([(start.as_str(), (start.as_str(), 0usize))]);
     let mut rows = Vec::new();
@@ -147,7 +113,7 @@ pub(super) fn walk_with<'a>(
             rows.push(
                 json!({"path":dst,"depth":d+1,"via":src,"line":edge["line"],"kind":edge["kind"]}),
             );
-            if depth > 1 || matches!(op, "impact" | "pathBetween") {
+            if depth > 1 || matches!(kind, TraversalKind::Impact | TraversalKind::PathBetween) {
                 queue.push_back((dst, d + 1));
             }
         }
@@ -156,8 +122,12 @@ pub(super) fn walk_with<'a>(
         let mut route_rows = Vec::new();
         if seen.contains_key(dst) {
             while dst != start {
-                let (parent, index) = seen[dst];
-                route_rows.push(rows[index].take());
+                let Some(&(parent, index)) = seen.get(dst) else {
+                    break;
+                };
+                if let Some(row) = rows.get_mut(index) {
+                    route_rows.push(row.take());
+                }
                 dst = parent;
             }
             route_rows.push(json!({"path":start,"depth":0}));

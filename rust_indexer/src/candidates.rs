@@ -324,11 +324,35 @@ fn sequential(
 /// Candidate discovery for one root. The caller sorts: `localeCompare` has no
 /// byte-order equivalent in Rust, and the order is part of the scan signature.
 pub fn collect(root: &str) -> Candidates {
-    let mut out = Candidates::default();
     let base = Path::new(root);
+    collect_from(base, base)
+}
+
+/// Start inside the workspace without rebasing paths or losing root ignore rules.
+pub(crate) fn collect_from(base: &Path, start: &Path) -> Candidates {
+    let mut out = Candidates::default();
+    let Ok(relative) = start.strip_prefix(base) else {
+        out.walk_errors += 1;
+        return out;
+    };
     let rules = matcher(base, &mut out);
+    let mut prefix = String::new();
+    let mut parent = base.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            out.walk_errors += 1;
+            return out;
+        };
+        parent.push(name);
+        let name = name.to_string_lossy();
+        prefix.push_str(&name);
+        if blacklisted(&name, &parent) || rules.matched_path_or_any_parents(&prefix, false).is_ignore() {
+            return out;
+        }
+        prefix.push('/');
+    }
     let mut snapshots: HashMap<PathBuf, Snapshot> = HashMap::new();
-    let mut frontier: Vec<(PathBuf, String)> = vec![(base.to_path_buf(), String::new())];
+    let mut frontier: Vec<(PathBuf, String)> = vec![(start.to_path_buf(), prefix.clone())];
     let mut enumerated = 0usize;
     let mut overflow = false;
 
@@ -379,12 +403,12 @@ pub fn collect(root: &str) -> Candidates {
     if overflow {
         // Too big to enumerate up front: spend the cap in DFS order instead.
         let mut visited = 0;
-        sequential(base, base, "", &rules, &mut out, &mut visited);
+        sequential(base, start, &prefix, &rules, &mut out, &mut visited);
         return out;
     }
 
     let mut visited = 0;
-    replay(&snapshots, base, &mut out, &mut visited);
+    replay(&snapshots, start, &mut out, &mut visited);
     out
 }
 

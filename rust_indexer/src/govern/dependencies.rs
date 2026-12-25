@@ -4,12 +4,12 @@ use super::rel_forward;
 use crate::{
     budget::{json_bytes, V2Error},
     module_resolver::Modules,
-    semantic_index::Batch,
+    semantic_index::QueryBatch,
 };
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -20,7 +20,11 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const PARALLEL_FILES: usize = 8;
 const PARALLEL_BYTES: u64 = 512 * 1024;
 pub(super) const BRIDGE_FACTS_PER_FILE: usize = 128;
-static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
+// Preserve a bounded pool before a query selects its kind and key. This is
+// separate from the public per-file delivery limit shared with raw Trace.
+const MAX_BRIDGE_INPUTS: usize = 2048;
+const MAX_WORKSPACES: usize = 4;
+static LAST: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
 
 pub(super) struct Inputs {
     revision: String,
@@ -28,6 +32,7 @@ pub(super) struct Inputs {
     modules: Vec<Value>,
     links: Vec<Value>,
     bridges: Vec<Value>,
+    bridges_clipped: bool,
     bytes: usize,
 }
 
@@ -92,7 +97,7 @@ impl Inputs {
                 links.push(json!({"kind":"script","line":line,"spec":spec,"blocking":blocking}));
             }
         }
-        let bridges = bridge_inputs(&mut facts);
+        let (bridges, bridges_clipped) = bridge_inputs(&mut facts);
         let bytes = modules
             .iter()
             .chain(&links)
@@ -106,6 +111,7 @@ impl Inputs {
             modules,
             links,
             bridges,
+            bridges_clipped,
             bytes,
         }
     }
@@ -146,11 +152,15 @@ impl Inputs {
         path: &str,
         imports: &[Value],
         remaining: usize,
+        filter: Option<&BridgeFilter>,
     ) -> (Vec<Value>, bool) {
         let limit = remaining.min(BRIDGE_FACTS_PER_FILE);
         let mut selected = Vec::new();
-        let mut truncated = false;
+        let mut truncated = self.bridges_clipped;
         for item in &self.bridges {
+            if filter.is_some_and(|f| !f.accepts(item)) {
+                continue;
+            }
             if selected.len() >= limit {
                 truncated = true;
                 break;
@@ -165,11 +175,18 @@ impl Inputs {
                 };
                 fact["module"] = module["resolved"].clone();
             }
-            if item["factKind"] == "exposes"
-                && (item["partial"] == true
-                    || item["keys"].as_array().is_some_and(|keys| keys.len() > 128))
-            {
-                truncated = true;
+            if item["factKind"] == "exposes" {
+                if let Some(filter) = filter {
+                    let namespace = item["name"].as_str().unwrap_or_default();
+                    if let Some(keys) = fact.get_mut("keys").and_then(Value::as_array_mut) {
+                        keys.retain(|key| {
+                            key.as_str()
+                                .is_some_and(|key| filter.wants_api(namespace, key))
+                        });
+                    }
+                }
+                truncated |= item["partial"] == true
+                    || fact["keys"].as_array().is_some_and(|keys| keys.len() > 128);
             }
             fact["path"] = json!(path);
             selected.push(fact);
@@ -178,9 +195,8 @@ impl Inputs {
     }
 }
 
-fn bridge_inputs(facts: &mut Value) -> Vec<Value> {
+fn bridge_inputs(facts: &mut Value) -> (Vec<Value>, bool) {
     let mut sites = Vec::new();
-    let mut unconditional = 0;
     for key in [
         "ipc",
         "ffi",
@@ -217,17 +233,117 @@ fn bridge_inputs(facts: &mut Value) -> Vec<Value> {
             if !item.is_object() {
                 continue;
             }
+            if sites.len() >= MAX_BRIDGE_INPUTS {
+                return (sites, true);
+            }
             item["factKind"] = json!(key);
             sites.push(item);
-            // One extra guaranteed site proves clipping. Deferred calls may
-            // be unresolved, so they cannot consume this allowance yet.
-            unconditional += usize::from(key != "deferredCalls");
-            if unconditional > BRIDGE_FACTS_PER_FILE {
-                return sites;
-            }
         }
     }
-    sites
+    (sites, false)
+}
+
+/// Only a namespace exposed somewhere in this scan can give a member
+/// access a peer. Keep explicit issue lookups even without a known namespace.
+#[derive(Default)]
+struct BridgeNames {
+    namespaces: HashSet<String>,
+    globals: HashSet<String>,
+    apis: HashMap<String, HashSet<String>>,
+}
+
+pub(crate) struct BridgeFilter<'a> {
+    kind: Option<&'a str>,
+    pub(super) key: Option<&'a str>,
+    issues: bool,
+    names: Option<BridgeNames>,
+}
+
+impl<'a> BridgeFilter<'a> {
+    pub fn new(kind: Option<&'a str>, key: Option<&'a str>, issues: bool) -> Self {
+        Self {
+            kind,
+            key,
+            issues,
+            names: None,
+        }
+    }
+
+    fn has(&self, kind: &str) -> bool {
+        self.kind.is_none_or(|k| k == kind)
+    }
+
+    pub(super) fn binary(&self) -> bool {
+        self.has("ffi") && !self.issues
+    }
+
+    fn ipc_api(&self, namespace: &str, key: &str) -> bool {
+        self.has("ipc")
+            && !self.issues
+            && self.names.as_ref().is_none_or(|names| {
+                names
+                    .apis
+                    .get(namespace)
+                    .is_some_and(|keys| keys.contains(key))
+            })
+    }
+
+    fn wants_api(&self, namespace: &str, key: &str) -> bool {
+        (self.has("preload")
+            && self
+                .key
+                .is_none_or(|value| value.split_once('.') == Some((namespace, key))))
+            || self.ipc_api(namespace, key)
+    }
+
+    fn accepts(&self, site: &Value) -> bool {
+        let key_matches = |value: &Value| self.key.is_none_or(|key| value == key);
+        let name = site["name"].as_str().unwrap_or_default();
+        match site["factKind"].as_str() {
+            Some("ipc" | "deferredCalls") => {
+                self.has("ipc")
+                    && match site["via"].as_str() {
+                        Some("dynamic") => self.issues && key_matches(&site["expr"]),
+                        Some("param") => false,
+                        _ => key_matches(&site["channel"]),
+                    }
+            }
+            Some("wrappers") => self.has("ipc"),
+            Some("ffi") => self.binary() && key_matches(&site["name"]),
+            Some("globalsDefined" | "globalsUsed") => {
+                self.has("global")
+                    && key_matches(&site["name"])
+                    && (!self.issues || site["nested"] != true)
+                    && (site["factKind"] == "globalsUsed"
+                        || self.names.as_ref().is_none_or(|n| n.globals.contains(name)))
+            }
+            Some("exposes") => {
+                let preload = self.has("preload")
+                    && self
+                        .key
+                        .is_none_or(|key| key.split_once('.').is_some_and(|(ns, _)| ns == name));
+                preload
+                    || site["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(|key| self.ipc_api(name, key))
+            }
+            Some("bridge") => {
+                let Some(object) = site["receiver"]["object"].as_str() else {
+                    return false;
+                };
+                self.wants_api(object, name)
+                    && (self.issues && self.key.is_some()
+                        || self
+                            .names
+                            .as_ref()
+                            .is_none_or(|n| n.namespaces.contains(object)))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -238,31 +354,82 @@ struct Snapshot {
 }
 
 pub(crate) fn reset(root: Option<&Path>) {
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if root.is_none()
-        || last
-            .as_ref()
-            .is_some_and(|s| root.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&s.root))
-    {
-        *last = None;
+    let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if root.is_none() {
+        cache.clear();
+    } else if let Some(canon) = root.and_then(|p| p.canonicalize().ok()) {
+        cache.retain(|s| s.root != canon);
     }
 }
 
-pub(super) struct Scan {
+pub(super) struct Scan<'a> {
     pub files: Vec<String>,
     sizes: Vec<u64>,
     ready: Vec<Option<Result<Arc<Inputs>, V2Error>>>,
-    cache: Option<Batch>,
+    cache: &'a mut QueryBatch,
     next: Snapshot,
 }
 
-impl Scan {
-    pub(super) fn new(root: &Path, files: &[String]) -> Result<Self, V2Error> {
-        let previous = LAST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .filter(|s| s.root == root);
+impl<'a> Scan<'a> {
+    /// Look ahead using the same bounded inputs that the resolver consumes.
+    /// If the whole scope does not fit, fall back to kind/key filtering. A
+    /// partial name set would drop valid peers from a later file.
+    pub(super) fn index_names(&mut self, filter: &mut BridgeFilter) {
+        if filter.kind == Some("ffi") || filter.kind == Some("ipc") && filter.issues {
+            return;
+        }
+        let mut names = BridgeNames::default();
+        let mut bytes = 0;
+        for i in 0..self.files.len() {
+            if trace_language(&self.files[i]).is_none() {
+                continue;
+            }
+            self.prepare(i);
+            let Some(Ok(input)) = &self.ready[i] else {
+                continue;
+            };
+            bytes += input.bytes + self.files[i].len();
+            if bytes > MAX_BYTES || i >= MAX_FILES || input.bridges_clipped {
+                return;
+            }
+            for site in &input.bridges {
+                match site["factKind"].as_str() {
+                    Some("exposes") if site["dynamic"] != true => {
+                        if let Some(name) = site["name"].as_str() {
+                            names.namespaces.insert(name.to_owned());
+                        }
+                    }
+                    Some("globalsUsed") => {
+                        if let Some(name) = site["name"].as_str() {
+                            names.globals.insert(name.to_owned());
+                        }
+                    }
+                    Some("ipc" | "deferredCalls") if filter.accepts(site) => {
+                        if let Some((object, key)) =
+                            site["api"].as_str().and_then(|s| s.split_once('.'))
+                        {
+                            names
+                                .apis
+                                .entry(object.to_owned())
+                                .or_default()
+                                .insert(key.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        filter.names = Some(names);
+    }
+
+    pub(super) fn new(root: &Path, files: &[String], cache: &'a mut QueryBatch) -> Result<Self, V2Error> {
+        let previous = {
+            let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .iter()
+                .position(|s| s.root == root)
+                .map(|idx| cache.remove(idx))
+        };
         let probe = |file: &String| {
             let path = Path::new(file).canonicalize()?;
             let meta = path
@@ -302,7 +469,7 @@ impl Scan {
             files,
             sizes,
             ready,
-            cache: None,
+            cache,
             next: Snapshot {
                 root: root.to_owned(),
                 ..Snapshot::default()
@@ -337,9 +504,7 @@ impl Scan {
                 break;
             }
         }
-        let cache = self
-            .cache
-            .get_or_insert_with(|| Batch::new(&self.next.root));
+        let cache = self.cache.get(&self.next.root);
         for (i, loaded) in indices.into_iter().zip(cache.load_facts(&group)) {
             self.ready[i] = Some(loaded.and_then(|(parsed, facts)| {
                 let (facts, partial) =
@@ -369,7 +534,12 @@ impl Scan {
         }
     }
     pub(super) fn finish(self) {
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.next);
+        let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|s| s.root != self.next.root);
+        if cache.len() >= MAX_WORKSPACES {
+            cache.remove(0);
+        }
+        cache.push(self.next);
     }
 }
 

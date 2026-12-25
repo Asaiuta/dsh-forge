@@ -433,7 +433,7 @@ fn check(store: &StorePaths, session: &str) -> Result<Value, V2Error> {
     for (path, expected) in &latest {
         let matches = (|| -> Option<bool> {
             let target =
-                crate::query_contract::workspace_scope(Path::new(&store.root), path).ok()?;
+                crate::paths::workspace_scope(Path::new(&store.root), path).ok()?;
             match target.metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(expected.is_none()),
                 Ok(meta) if meta.is_file() && meta.len() <= remaining => {

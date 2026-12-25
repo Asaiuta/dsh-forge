@@ -555,7 +555,7 @@ pub struct FileSyntax {
 impl FileSyntax {
     pub fn parse(path: &std::path::Path, src: &str, lang: &'static str) -> Option<Self> {
         let (syntax, partial) = crate::sfc::syntax_source(path, src);
-        let tree = parser_for(lang)?.parse(syntax.as_ref(), None)?;
+        let tree = parse_with_tls(syntax.as_ref(), lang)?;
         let incomplete = partial
             || (crate::sfc::is_sfc_path(path) && crate::sfc::crosses_blocks(src, tree.root_node()));
         Some(Self { tree, incomplete })
@@ -1230,9 +1230,8 @@ impl<'a> Collector<'a> {
     }
 }
 
-pub(crate) fn parser_for(lang: &'static str) -> Option<tree_sitter::Parser> {
-    let mut parser = tree_sitter::Parser::new();
-    let language: tree_sitter::Language = match lang {
+fn language_for(lang: &'static str) -> Option<tree_sitter::Language> {
+    Some(match lang {
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "javascript" => tree_sitter_javascript::LANGUAGE.into(),
@@ -1246,7 +1245,38 @@ pub(crate) fn parser_for(lang: &'static str) -> Option<tree_sitter::Parser> {
         "c_sharp" => tree_sitter_c_sharp::LANGUAGE.into(),
         "lua" => tree_sitter_lua::LANGUAGE.into(),
         _ => return None,
-    };
+    })
+}
+
+thread_local! {
+    static TL_PARSER: std::cell::RefCell<(Option<&'static str>, tree_sitter::Parser)> =
+        std::cell::RefCell::new((None, tree_sitter::Parser::new()));
+}
+
+fn parse_with_tls(src: &str, lang: &'static str) -> Option<tree_sitter::Tree> {
+    let language = language_for(lang)?;
+    TL_PARSER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (current_lang, parser) = &mut *guard;
+            if *current_lang != Some(lang) {
+                if parser.set_language(&language).is_err() {
+                    *current_lang = None;
+                    return None;
+                }
+                *current_lang = Some(lang);
+            } else {
+                parser.reset();
+            }
+            parser.parse(src, None)
+        } else {
+            parser_for(lang)?.parse(src, None)
+        }
+    })
+}
+
+pub(crate) fn parser_for(lang: &'static str) -> Option<tree_sitter::Parser> {
+    let mut parser = tree_sitter::Parser::new();
+    let language = language_for(lang)?;
     if parser.set_language(&language).is_err() {
         return None;
     }

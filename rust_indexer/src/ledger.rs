@@ -102,12 +102,7 @@ pub fn store_for_in(base: &Path, workspace_root: &str) -> StorePaths {
 
 /// `workspace.json` records the human-readable root; write once.
 pub fn ensure_workspace_meta(store: &StorePaths) -> Result<(), V2Error> {
-    std::fs::create_dir_all(&store.dir).map_err(|e| {
-        V2Error::eio(
-            format!("create store dir: {e}"),
-            "check DSH_FORGE_DATA_DIR points at a writable directory",
-        )
-    })?;
+    create_store_dir(&store.dir)?;
     let meta = store.dir.join("workspace.json");
     if !meta.exists() {
         atomic_write(&meta, json!({ "root": store.root }).to_string().as_bytes())?;
@@ -405,33 +400,68 @@ impl FileTransaction<'_> {
     }
 }
 
+fn store_error(action: &str, path: &Path, error: std::io::Error) -> V2Error {
+    use std::io::ErrorKind;
+    let message = format!("{action} {}: {error}", path.display());
+    if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+        return V2Error::new("ELOCKBUSY", message, "retry after the other handle closes; do not delete the lock");
+    }
+    if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::AlreadyExists)
+    {
+        return V2Error::new(
+            "ESTOREACCESS",
+            message,
+            "check the sidecar's access to the Forge store, not just workspace access; use one writable DSH_FORGE_DATA_DIR for all instances, preserve history and pending journals, then restart",
+        );
+    }
+    V2Error::eio(message, "check the Forge store path, disk space and filesystem support")
+}
+
+fn create_store_dir(path: &Path) -> Result<(), V2Error> {
+    std::fs::create_dir_all(path).map_err(|e| store_error("create store directory", path, e))
+}
+
+fn open_writer(store: &StorePaths, create: bool) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(&store.transaction_lock)
+}
+
+/// Test the sidecar's own access before planning a commit. A new store must
+/// remain absent on failed plans. Publication still opens and locks afresh.
+pub(crate) fn preflight_edit(store: &StorePaths) -> Result<(), V2Error> {
+    match open_writer(store, false) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(store_error("open transaction lock for writing", &store.transaction_lock, e)),
+    }
+}
+
 /// Only writers and recovery take this lock. Close releases it even on crash.
 /// Never wait indefinitely in the single-threaded RPC loop.
 pub(crate) fn lock_writer(store: &StorePaths) -> Result<File, V2Error> {
-    let unavailable = |error: std::io::Error| {
-        V2Error::eio(
-            format!("open workspace transaction {}: {error}", store.transaction_lock.display()),
-            "check that the Forge data directory is writable",
-        )
-    };
-    std::fs::create_dir_all(&store.dir).map_err(unavailable)?;
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&store.transaction_lock)
-        .map_err(unavailable)?;
+    create_store_dir(&store.dir)?;
+    let file = open_writer(store, true)
+        .map_err(|e| store_error("open transaction lock for writing", &store.transaction_lock, e))?;
+    acquire_writer(file, &store.transaction_lock, Duration::from_secs(10))
+}
+
+fn acquire_writer(file: File, path: &Path, timeout: Duration) -> Result<File, V2Error> {
     let started = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::Error(error)) => return Err(unavailable(error)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(store_error("acquire transaction lock", path, error)),
             Err(std::fs::TryLockError::WouldBlock) => {
-                if started.elapsed() >= Duration::from_secs(10) {
-                    return Err(V2Error::eio(
-                        "workspace transaction is still busy",
-                        "retry after the current write finishes",
+                if started.elapsed() >= timeout {
+                    return Err(V2Error::new(
+                        "ELOCKBUSY",
+                        format!("workspace transaction still busy after {timeout:?}: {}", path.display()),
+                        "retry after the current writer or recovery finishes; do not delete the lock",
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -453,6 +483,13 @@ fn write_transaction_journal(
         ));
     }
     reject_duplicate_paths(nodes.iter().map(|node| node.file.as_path()))?;
+    // A readable ledger may still deny append. Probe under the writer lock,
+    // before any journal, generation advance or workspace publication.
+    if let Err(e) = File::options().append(true).open(&store.ledger_file) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(store_error("open ledger for append", &store.ledger_file, e));
+        }
+    }
     let journal = TransactionJournal {
         version: 1,
         transaction: transaction.to_string(),
@@ -468,7 +505,9 @@ fn write_transaction_journal(
     // One byte per publication attempt gives lock-free readers a monotonic
     // generation even if all writes are rolled back and the ledger is unchanged.
     // Advance it with the journal visible, before touching the first target.
-    writer.set_len(writer.metadata()?.len() + 1)?;
+    let generation = writer.metadata()?.len();
+    writer.set_len(generation + 1).and_then(|()| writer.sync_data())
+        .map_err(|e| store_error("advance transaction generation", &store.transaction_lock, e))?;
     Ok(())
 }
 
@@ -551,12 +590,12 @@ pub(crate) fn commit_locked<T>(
     dsh: Option<&DshLedgerOrigin>,
     operation: impl FnOnce(&mut FileTransaction<'_>) -> Result<(T, Vec<LedgerNode>), V2Error>,
 ) -> Result<(LedgerBatch, T), V2Error> {
-    if let Err(error) = read_ledger(store) {
-        return Err(V2Error::eio(
+    let ledger_tail = scan_ledger_tail(store).map_err(|error| {
+        V2Error::eio(
             format!("ledger unavailable before publication: {}", error.message),
             error.recover,
-        ));
-    }
+        )
+    })?;
     reject_duplicate_paths(changes.iter().map(|change| change.path.as_path()))?;
     for change in changes {
         check_file_state(&change.path, &change.before)?;
@@ -574,7 +613,17 @@ pub(crate) fn commit_locked<T>(
     };
     match operation(&mut transaction) {
         Ok((value, nodes)) => {
-            let batch = match append_transaction_batch(store, kind, reason, actor, reverted, dsh, nodes, &transaction_id) {
+            let batch = match append_batch_record(
+                store,
+                kind,
+                reason,
+                actor,
+                reverted,
+                dsh,
+                Some(&transaction_id),
+                Some(ledger_tail),
+                nodes,
+            ) {
                 Ok(batch) => batch,
                 Err(error) => {
                     match recover_store_with_owned(store, &transaction.owned_created) {
@@ -796,7 +845,7 @@ pub fn copy_file_recorded<T>(
 /// Copy snapshots use streaming gzip so large binary artifacts never become a
 /// Vec proportional to the file size just to enter the ledger.
 pub fn put_file_blob(store: &StorePaths, source: &Path, expected: &str) -> Result<(), V2Error> {
-    std::fs::create_dir_all(&store.blobs_dir)?;
+    create_store_dir(&store.blobs_dir)?;
     let target = store.blobs_dir.join(format!("{expected}.gz"));
     if target.is_file() {
         return Ok(());
@@ -836,12 +885,7 @@ pub fn put_file_blob(store: &StorePaths, source: &Path, expected: &str) -> Resul
 
 pub fn put_blob(store: &StorePaths, raw: &[u8]) -> Result<String, V2Error> {
     let id = sha256_hex(raw);
-    std::fs::create_dir_all(&store.blobs_dir).map_err(|e| {
-        V2Error::eio(
-            format!("create blobs dir: {e}"),
-            "check DSH_FORGE_DATA_DIR points at a writable directory",
-        )
-    })?;
+    create_store_dir(&store.blobs_dir)?;
     let target = store.blobs_dir.join(format!("{id}.gz"));
     if !target.exists() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
@@ -961,7 +1005,8 @@ fn read_transaction_journal(store: &StorePaths) -> Result<Option<TransactionJour
 
 /// Return pending target paths without performing recovery or file writes.
 pub fn recovery_targets(store: &StorePaths) -> Result<Vec<PathBuf>, V2Error> {
-    if !store.transaction_file.try_exists()? {
+    if !store.transaction_file.try_exists()
+        .map_err(|e| store_error("inspect transaction journal", &store.transaction_file, e))? {
         return Ok(Vec::new());
     }
     // A live writer removes its journal before releasing the handle. Recheck
@@ -1182,7 +1227,7 @@ fn publication_generation(store: &StorePaths) -> Result<u64, V2Error> {
     match std::fs::metadata(&store.transaction_lock) {
         Ok(meta) => Ok(meta.len()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(store_error("inspect transaction generation", &store.transaction_lock, error)),
     }
 }
 
@@ -1196,7 +1241,7 @@ pub fn with_consistent_read<T>(
     if store.transaction_file.try_exists()? {
         return Err(V2Error::eio(
             "a Forge transaction is pending",
-            "retry after the write finishes or run forge_file with action=\"recover\" for an interrupted write",
+            "retry after the write finishes or run forge_ops recover() for an interrupted write",
         ));
     }
     let result = operation()?;
@@ -1312,13 +1357,17 @@ pub fn read_ledger(store: &StorePaths) -> Result<Vec<LedgerBatch>, V2Error> {
 
 /// Read sequentially so bounded consumers can discard unrelated sessions
 /// without retaining the ledger or its raw JSON in memory.
-pub fn visit_batches(store: &StorePaths, mut visit:impl FnMut(LedgerBatch))->Result<(),V2Error>{
+fn visit_batches_with_len(
+    store: &StorePaths,
+    mut visit: impl FnMut(LedgerBatch),
+) -> Result<u64, V2Error> {
     use std::io::{BufRead,BufReader};
     let file = match File::open(&store.ledger_file) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(V2Error::eio(format!("cannot read ledger: {error}"), "restore readable ledger access before retrying")),
     };
+    let len = file.metadata()?.len();
     for (index,line) in BufReader::new(file).lines().enumerate() {
         let line=line?;
         if line.trim().is_empty() {
@@ -1344,7 +1393,30 @@ pub fn visit_batches(store: &StorePaths, mut visit:impl FnMut(LedgerBatch))->Res
         }
         visit(batch);
     }
-    Ok(())
+    Ok(len)
+}
+
+pub fn visit_batches(store: &StorePaths, visit: impl FnMut(LedgerBatch)) -> Result<(), V2Error> {
+    visit_batches_with_len(store, visit).map(|_| ())
+}
+
+fn scan_ledger_tail(store: &StorePaths) -> Result<(u64, u64), V2Error> {
+    let mut last_id = 0u64;
+    let len = visit_batches_with_len(store, |batch| {
+        last_id = batch.id;
+    })?;
+    Ok((len, last_id))
+}
+
+fn current_ledger_len(store: &StorePaths) -> Result<u64, V2Error> {
+    match std::fs::metadata(&store.ledger_file) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(V2Error::eio(
+            format!("stat ledger: {error}"),
+            "check the ledger before retrying",
+        )),
+    }
 }
 
 /// The last recorded hash of this file. An absent snapshot means deletion.
@@ -1370,7 +1442,7 @@ pub fn append_batch(
     dsh: Option<&DshLedgerOrigin>,
     nodes: Vec<LedgerNode>,
 ) -> Result<LedgerBatch, V2Error> {
-    append_batch_record(store, kind, reason, actor, reverted, dsh, None, nodes)
+    append_batch_record(store, kind, reason, actor, reverted, dsh, None, None, nodes)
 }
 
 pub fn append_transaction_batch(
@@ -1383,12 +1455,6 @@ pub fn append_transaction_batch(
     nodes: Vec<LedgerNode>,
     transaction: &str,
 ) -> Result<LedgerBatch, V2Error> {
-    if let Some(existing) = read_ledger(store)?
-        .into_iter()
-        .find(|batch| batch.transaction.as_deref() == Some(transaction))
-    {
-        return Ok(existing);
-    }
     append_batch_record(
         store,
         kind,
@@ -1397,10 +1463,12 @@ pub fn append_transaction_batch(
         reverted,
         dsh,
         Some(transaction),
+        None,
         nodes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_batch_record(
     store: &StorePaths,
     kind: &str,
@@ -1409,12 +1477,33 @@ fn append_batch_record(
     reverted: Option<u64>,
     dsh: Option<&DshLedgerOrigin>,
     transaction: Option<&str>,
+    known_tail: Option<(u64, u64)>,
     nodes: Vec<LedgerNode>,
 ) -> Result<LedgerBatch, V2Error> {
-    let existing = read_ledger(store)?;
+    let last_id = match known_tail {
+        Some((expected_len, hinted_last_id)) if current_ledger_len(store)? == expected_len => {
+            hinted_last_id
+        }
+        _ => {
+            let mut last_id = 0u64;
+            let mut existing_tx = None;
+            visit_batches(store, |batch| {
+                last_id = batch.id;
+                if let Some(tx) = transaction {
+                    if existing_tx.is_none() && batch.transaction.as_deref() == Some(tx) {
+                        existing_tx = Some(batch);
+                    }
+                }
+            })?;
+            if let Some(existing) = existing_tx {
+                return Ok(existing);
+            }
+            last_id
+        }
+    };
     let batch = LedgerBatch {
         t: "b".into(),
-        id: existing.last().map(|b| b.id).unwrap_or(0) + 1,
+        id: last_id + 1,
         ts: now_ms(),
         kind: kind.to_string(),
         reason: reason.to_string(),
@@ -1432,12 +1521,7 @@ fn append_batch_record(
         .create(true)
         .append(true)
         .open(&store.ledger_file)
-        .map_err(|e| {
-            V2Error::eio(
-                format!("open ledger: {e}"),
-                "check DSH_FORGE_DATA_DIR points at a writable directory",
-            )
-        })?;
+        .map_err(|e| store_error("open ledger for append", &store.ledger_file, e))?;
     let original_len = file
         .metadata()
         .map_err(|e| {
@@ -1533,6 +1617,7 @@ pub fn matching_history(
     filter: &HistoryFilter,
     eligible: impl Fn(&LedgerBatch) -> bool,
 ) -> Result<Vec<LedgerBatch>, V2Error> {
+    let keyword_lower = filter.keyword.map(str::to_lowercase);
     let mut out = std::collections::VecDeque::new();
     visit_batches(store,|batch|{
         if let Some(root_session_id) = filter.root_session_id {
@@ -1584,12 +1669,8 @@ pub fn matching_history(
                 return;
             }
         }
-        if let Some(keyword) = filter.keyword {
-            if !batch
-                .reason
-                .to_lowercase()
-                .contains(&keyword.to_lowercase())
-            {
+        if let Some(keyword) = keyword_lower.as_deref() {
+            if !batch.reason.to_lowercase().contains(keyword) {
                 return;
             }
         }
@@ -1691,14 +1772,44 @@ pub fn create_edit_capsule(payload: &Value) -> Result<String, V2Error> {
     create_ticket_with_ttl_in(&tickets_dir(), payload, EDIT_CAPSULE_TTL_MS)
 }
 
+fn sweep_expired_tickets_in(dir: &Path, now: u64, skip_id: Option<&str>) {
+    const MAX_SWEEP_SCAN: usize = 64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut scanned = 0usize;
+    for entry in entries.flatten() {
+        if scanned >= MAX_SWEEP_SCAN {
+            break;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !stem.starts_with("forge_t") || skip_id == Some(stem) {
+            continue;
+        }
+        scanned += 1;
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let expired = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v["expiresAt"].as_u64())
+            .is_some_and(|exp| now > exp);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn create_ticket_with_ttl_in(dir: &Path, payload: &Value, ttl_ms: u64) -> Result<String, V2Error> {
-    std::fs::create_dir_all(dir).map_err(|e| {
-        V2Error::eio(
-            format!("create tickets dir: {e}"),
-            "check DSH_FORGE_DATA_DIR points at a writable directory",
-        )
-    })?;
+    create_store_dir(dir)?;
     let now = now_ms();
+    sweep_expired_tickets_in(dir, now, None);
     let id = format!("forge_t{}", &ticket_counter()[..32]);
     let ticket = json!({
         "id": id,
@@ -1735,6 +1846,9 @@ fn read_ticket_in(dir: &Path, id: &str, prune_expired: bool) -> Result<Value, V2
             format!("malformed ticket id \"{id}\""),
             "copy the id from the ticket reply exactly",
         ));
+    }
+    if prune_expired {
+        sweep_expired_tickets_in(dir, now_ms(), Some(id));
     }
     let file = dir.join(format!("{id}.json"));
     let raw = std::fs::read_to_string(&file).map_err(|_| {
@@ -1794,6 +1908,35 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let store = store_for_in(&base, &root.to_string_lossy());
         (store, root)
+    }
+
+    #[test]
+    fn denied_store_and_contended_writer_are_distinct_and_never_reset_generation() {
+        let (store, root) = temp_store("writer-access");
+        preflight_edit(&store).unwrap();
+        assert!(!store.dir.exists());
+        let denied = store_error(
+            "open transaction lock for writing",
+            &store.transaction_lock,
+            std::io::ErrorKind::PermissionDenied.into(),
+        );
+        assert_eq!(denied.code, "ESTOREACCESS");
+        assert!(denied.message.contains("transaction.lock"));
+        assert!(denied.recover.contains("DSH_FORGE_DATA_DIR"));
+
+        let writer = lock_writer(&store).unwrap();
+        writer.set_len(7).unwrap();
+        preflight_edit(&store).unwrap();
+        let competing = open_writer(&store, true).unwrap();
+        let busy = acquire_writer(competing, &store.transaction_lock, Duration::ZERO).unwrap_err();
+        assert_eq!(busy.code, "ELOCKBUSY");
+        assert!(busy.message.contains("transaction.lock"));
+        assert!(!store.transaction_file.exists());
+        drop(writer);
+        let next = lock_writer(&store).unwrap();
+        assert_eq!(next.metadata().unwrap().len(), 7);
+        drop(next);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1917,6 +2060,66 @@ mod tests {
     }
 
     #[test]
+    fn copy_losing_ledger_access_after_publish_removes_its_readonly_target() {
+        let (store, root) = temp_store("late-copy-failure");
+        let source = root.join("source.bin");
+        let destination = root.join("copy.bin");
+        std::fs::write(&source, b"source").unwrap();
+        let mut permissions = source.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&source, permissions).unwrap();
+        let error = copy_file_recorded(
+            &store, &source, &destination, &sha256_hex(b"source"),
+            |_, _, tx| {
+                assert!(destination.metadata().unwrap().permissions().readonly());
+                std::fs::create_dir(&store.ledger_file).unwrap();
+                append_transaction_batch(&store, "copy", "late failure", "test", None, None, vec![], tx)
+            },
+        ).unwrap_err();
+        assert!(error.message.contains("restored newly copied destination"), "{error}");
+        assert!(!destination.exists());
+        assert!(!store.transaction_file.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        metadata::remove_owned(&source).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ledger_becoming_readonly_after_publish_restores_both_targets() {
+        let (store, root) = temp_store("late-append-failure");
+        ensure_workspace_meta(&store).unwrap();
+        std::fs::write(&store.ledger_file, b"").unwrap();
+        let changes = ["first", "second"].map(|name| {
+            let path = root.join(name);
+            std::fs::write(&path, name).unwrap();
+            FileChange { path, before: Some(name.as_bytes().to_vec()), after: Some(b"changed".to_vec()) }
+        });
+        let error = with_file_transaction(
+            &store, &changes, "edit", "late failure", "test", None, None,
+            |transaction| {
+                for (index, change) in changes.iter().enumerate() {
+                    transaction.apply(index)?;
+                    assert_eq!(std::fs::read(&change.path).unwrap(), b"changed");
+                }
+                let mut permissions = store.ledger_file.metadata().unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&store.ledger_file, permissions).unwrap();
+                Ok(((), vec![]))
+            },
+        ).unwrap_err();
+        assert_eq!(error.code, "ESTOREACCESS");
+        assert!(error.message.contains("restored 2"), "{error}");
+        for change in changes {
+            assert_eq!(std::fs::read(change.path).unwrap(), change.before.unwrap());
+        }
+        assert!(!store.transaction_file.exists());
+        assert_eq!(store.ledger_file.metadata().unwrap().len(), 0);
+        metadata::remove_owned(&store.ledger_file).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recovery_rolls_back_a_partially_published_multi_file_transaction() {
         let (store, root) = temp_store("crash-recovery");
         let first = root.join("first.txt");
@@ -2024,7 +2227,9 @@ mod tests {
         assert_eq!(mismatch.code, "EREV");
         assert_eq!(std::fs::read(&file).unwrap(), b"before");
         let read_error = with_consistent_read(&store, || Ok(())).unwrap_err();
-        assert!(read_error.recover.contains("action=\"recover\""));
+        assert!(read_error.recover.contains("forge_ops recover()"));
+        assert!(store.transaction_file.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
         recover_store_report_checked(&store, &[file.clone()]).unwrap();
         assert!(!store.transaction_file.exists());
         let _ = std::fs::remove_dir_all(root);

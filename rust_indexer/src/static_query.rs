@@ -5,23 +5,17 @@
 
 use crate::budget::V2Error;
 use crate::bindings::{self, Bindings, Match, Resolver};
+use crate::dsl::{NodeChange, NodeEdit, NodeSelector, SlicePosition, SliceSpec, UnitCallersSpec};
+use crate::edit_v2::EditStep;
 use crate::lang;
 use crate::symbol::Symbol;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
-const CALLER_FILE_CAP: usize = 5_000;
-const CALLER_RESULT_CAP: usize = 20_000;
+pub(crate) const CALLER_RESULT_CAP: usize = 20_000;
 const UNIT_RESULT_CAP: usize = 256;
-const UNIT_FACT_CAP: usize = 256;
-
-fn arg_string<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
+pub(crate) const UNIT_FACT_CAP: usize = 256;
 
 fn canonical_file(root: &Path, raw: &str) -> Result<PathBuf, V2Error> {
     let base = root.canonicalize().map_err(|error| {
@@ -149,9 +143,9 @@ impl<'a> Snippets<'a> {
     }
 }
 
-fn snippet_context(args: &Value) -> Result<Option<usize>, V2Error> {
-    match args.get("snippet") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+pub(crate) fn snippet_context(value: Option<&Value>) -> Result<Option<usize>, V2Error> {
+    match value {
+        None | Some(Value::Bool(false)) => Ok(None),
         Some(Value::Bool(true)) => Ok(Some(1)),
         Some(Value::Number(value)) => value
             .as_u64()
@@ -310,43 +304,35 @@ pub(crate) fn walk_tree<'tree>(
     max_nodes: usize,
     mut visit: impl FnMut(Node<'tree>) -> Visit,
 ) -> bool {
-    let mut stack = vec![(root, 0usize, false)];
-    let mut visited = 0usize;
-    loop {
-        let Some((node, _, entered)) = stack.last().copied() else {
-            return true;
-        };
-        if !entered {
-            if visited >= max_nodes {
-                return false;
-            }
-            visited += 1;
-            if let Some(frame) = stack.last_mut() {
-                frame.2 = true;
-            }
-            match visit(node) {
-                Visit::Stop => return false,
-                Visit::Prune => {
-                    stack.pop();
-                    continue;
-                }
-                Visit::Continue => {}
-            }
+    walk_tree_with_state(root, max_nodes, |node, _| (visit(node), ()))
+}
+
+/// The cursor visits all children, including punctuation. Only the immediate
+/// parent's state is visible; siblings never inherit each other's state.
+fn walk_tree_with_state<'tree, S: Copy>(
+    root: Node<'tree>,
+    max_nodes: usize,
+    mut visit: impl FnMut(Node<'tree>, Option<S>) -> (Visit, S),
+) -> bool {
+    let mut cursor = root.walk();
+    let mut parents = Vec::new();
+    for _ in 0..max_nodes {
+        let (action, state) = visit(cursor.node(), parents.last().copied());
+        if action == Visit::Stop {
+            return false;
         }
-        let Some((node, next_child, _)) = stack.last().copied() else {
-            return true;
-        };
-        if next_child >= node.child_count() {
-            stack.pop();
+        if action == Visit::Continue && cursor.goto_first_child() {
+            parents.push(state);
             continue;
         }
-        if let Some(frame) = stack.last_mut() {
-            frame.1 += 1;
-        }
-        if let Some(child) = node.child(next_child) {
-            stack.push((child, 0, false));
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return true;
+            }
+            parents.pop();
         }
     }
+    false
 }
 
 fn is_write(node: Node<'_>) -> bool {
@@ -500,33 +486,17 @@ fn module_edges(root: Node<'_>, source: &str) -> (Vec<Value>, Vec<Value>, bool) 
     (imports, exports, truncated || !complete)
 }
 
-fn parse_target(args: &Value) -> Result<(String, Option<String>), V2Error> {
-    let raw = arg_string(args, "target")
-        .or_else(|| arg_string(args, "path"))
-        .ok_or_else(|| {
-            V2Error::eparam(
-                "q.unit requires a source file target",
-                "pass file or file#symbol",
-            )
-        })?;
-    let (path, inline_symbol) = raw
-        .split_once('#')
-        .map_or((raw, None), |(path, symbol)| (path, Some(symbol.trim())));
-    let symbol = arg_string(args, "symbol")
-        .or(inline_symbol)
-        .map(str::to_string);
-    if path.trim().is_empty() || symbol.as_deref() == Some("") {
-        return Err(V2Error::eparam(
-            "invalid q.unit target",
-            "pass file or file#symbol",
-        ));
-    }
-    Ok((path.trim().to_string(), symbol))
-}
-
-fn unit(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
-    let (raw_path, wanted) = parse_target(args)?;
-    let file = canonical_file(root, &raw_path)?;
+pub(crate) fn query_unit(
+    path: &str,
+    wanted: Option<&str>,
+    deep: bool,
+    snippet: Option<usize>,
+    root: &str,
+    batch: &mut crate::semantic_index::QueryBatch,
+) -> Result<(Value, String), V2Error> {
+    let root = query_root(root)?;
+    let root = root.as_path();
+    let file = canonical_file(root, path)?;
     let shown = display_path(root, &file);
     let language = lang::detect_lang(&file.to_string_lossy()).ok_or_else(|| {
         V2Error::eparam(
@@ -543,22 +513,15 @@ fn unit(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
             "choose a supported source file",
         ));
     }
-    let parsed = crate::source_index::load(&file, language)?;
+    let parsed = batch.get(root).load_tree(&file, language)?;
     let source = parsed.source.as_str();
     let revision = parsed.revision.as_str();
     let tree = &parsed.tree;
     let partial = parsed.partial;
     let symbols = &parsed.symbols;
-    let deep = args.get("deep").and_then(Value::as_bool).unwrap_or(false);
-    if args.get("deep").is_some_and(|value| !value.is_boolean()) {
-        return Err(V2Error::eparam(
-            "q.unit deep must be a boolean",
-            "use true or false",
-        ));
-    }
-    let snippet_table = snippet_context(args)?.map(|n| Snippets::new(&source, n));
+    let snippet_table = snippet.map(|n| Snippets::new(source, n));
     let snippets = snippet_table.as_ref();
-    let short_wanted = wanted.as_deref().map(|name| {
+    let short_wanted = wanted.map(|name| {
         name.rsplit(['.', ':'])
             .find(|part| !part.is_empty())
             .unwrap_or(name)
@@ -623,7 +586,7 @@ fn unit(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
                 list_member: None,
             }
         };
-        if let Some(wanted) = wanted.as_deref() {
+        if let Some(wanted) = wanted {
             let normalized = wanted.replace("::", ".");
             if symbol.name != wanted
                 && symbol.qualified_name != wanted
@@ -656,7 +619,7 @@ fn unit(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
         return Err(V2Error::eparam(
             format!(
                 "q.unit could not find static definition {:?} in {shown}",
-                wanted.as_deref().unwrap_or("")
+                wanted.unwrap_or("")
             ),
             "use an exact function or method name from forge_query symbols",
         ));
@@ -686,49 +649,30 @@ fn unit(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
     ))
 }
 
-fn max_arg(args: &Value, key: &str, default: usize, cap: usize) -> Result<usize, V2Error> {
-    match args.get(key) {
-        None => Ok(default),
-        Some(value) => value
-            .as_u64()
-            .filter(|n| *n > 0 && *n as usize <= cap)
-            .map(|n| n as usize)
-            .ok_or_else(|| {
-                V2Error::eparam(
-                    format!("{key} must be from 1 to {cap}"),
-                    "reduce the requested scan limit",
-                )
-            }),
-    }
-}
-
-fn caller_target(args: &Value, root: &Path) -> Result<(String, String), V2Error> {
-    if let Some(target) = arg_string(args, "target") {
-        if let Some((path, symbol)) = target.split_once('#') {
-            if path.trim().is_empty() || symbol.trim().is_empty() {
-                return Err(V2Error::eparam(
-                    "q.unitCallers target must be file#symbol",
-                    "pass an exact target definition",
-                ));
-            }
-            let file = canonical_file(root, path.trim())?;
-            return Ok((display_path(root, &file), symbol.trim().to_string()));
+fn scan_paths(
+    root: &Path,
+    files: Option<&[String]>,
+    slice_entry: Option<&Path>,
+) -> Result<(Vec<String>, bool, usize), V2Error> {
+    let (mut paths, truncated, errors) = if let Some(files) = files {
+        let mut paths = Vec::with_capacity(files.len() + usize::from(slice_entry.is_some()));
+        if let Some(entry) = slice_entry {
+            paths.push(entry.to_string_lossy().into_owned());
         }
-    }
-    let path = arg_string(args, "path").ok_or_else(|| {
-        V2Error::eparam(
-            "q.unitCallers requires path and symbol",
-            r#"pass a file and symbol, e.g. unitCallers("a.ts#render")"#,
-        )
-    })?;
-    let symbol = arg_string(args, "symbol").ok_or_else(|| {
-        V2Error::eparam(
-            "q.unitCallers requires a symbol",
-            "pass an exact function or method name",
-        )
-    })?;
-    let file = canonical_file(root, path)?;
-    Ok((display_path(root, &file), symbol.to_string()))
+        for raw in files {
+            paths.push(canonical_file(root, raw)?.to_string_lossy().into_owned());
+        }
+        (paths, false, 0)
+    } else {
+        let walked = crate::candidates::collect(&root.to_string_lossy());
+        let paths = walked.files.into_iter()
+            .map(|path| root.join(path).to_string_lossy().into_owned())
+            .collect();
+        (paths, walked.truncated, walked.walk_errors)
+    };
+    paths.sort();
+    paths.dedup();
+    Ok((paths, truncated, errors))
 }
 
 fn test_path(path: &str) -> bool {
@@ -822,79 +766,19 @@ fn retain_ranked_call(
     true
 }
 
-fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
-    let (target_file, target_symbol) = caller_target(args, root)?;
-    let target_absolute = canonical_file(root, &target_file)?;
+pub(crate) fn unit_callers(spec: &UnitCallersSpec, root: &str) -> Result<(Value, String), V2Error> {
+    let root = query_root(root)?;
+    let root = root.as_path();
+    let target_absolute = canonical_file(root, &spec.path)?;
+    let target_file = display_path(root, &target_absolute);
+    let target_symbol = spec.symbol.as_str();
     let short = target_symbol
         .rsplit(['.', ':'])
         .find(|part| !part.is_empty())
-        .unwrap_or(&target_symbol);
-    let include_tests = args
-        .get("includeTests")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    if args
-        .get("includeTests")
-        .is_some_and(|value| !value.is_boolean())
-    {
-        return Err(V2Error::eparam(
-            "includeTests must be a boolean",
-            "use true or false",
-        ));
-    }
-    let max_files = max_arg(args, "maxFiles", 200, CALLER_FILE_CAP)?;
-    let max_calls = max_arg(args, "maxCalls", 500, CALLER_RESULT_CAP)?;
-    let snippets = snippet_context(args)?;
-    if args.get("files").is_some_and(|value| !value.is_array()) {
-        return Err(V2Error::eparam(
-            "q.unitCallers files must be an array",
-            "pass source file paths",
-        ));
-    }
-    if args
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(|files| files.len() > CALLER_FILE_CAP)
-    {
-        return Err(V2Error::eparam(
-            "q.unitCallers files exceeds the 5000-path cap",
-            "pass a narrower file list",
-        ));
-    }
+        .unwrap_or(target_symbol);
+    let max_calls = spec.max_calls;
     let (mut paths, walk_truncated, walk_errors) =
-        if let Some(files) = args.get("files").and_then(Value::as_array) {
-            (
-                files
-                    .iter()
-                    .map(|value| {
-                        value.as_str().ok_or_else(|| {
-                            V2Error::eparam(
-                                "q.unitCallers files must contain paths",
-                                "pass source file paths",
-                            )
-                        })
-                    })
-                    .map(|value| {
-                        canonical_file(root, value?).map(|path| path.to_string_lossy().into_owned())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                false,
-                0,
-            )
-        } else {
-            let walked = crate::candidates::collect(&root.to_string_lossy());
-            (
-                walked
-                    .files
-                    .into_iter()
-                    .map(|path| root.join(path).to_string_lossy().into_owned())
-                    .collect(),
-                walked.truncated,
-                walked.walk_errors,
-            )
-        };
-    paths.sort();
-    paths.dedup();
+        scan_paths(root, spec.files.as_deref(), None)?;
     paths.retain(|path| {
         let shown = display_path(root, Path::new(path));
         let supported = lang::detect_lang(path).is_some_and(|language| {
@@ -903,10 +787,10 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
                 "javascript" | "typescript" | "tsx" | "python" | "rust" | "go" | "java" | "c_sharp"
             )
         });
-        supported && (include_tests || !test_path(&shown))
+        supported && (spec.include_tests || !test_path(&shown))
     });
-    let source_truncated = paths.len() > max_files;
-    paths.truncate(max_files);
+    let source_truncated = paths.len() > spec.max_files;
+    paths.truncate(spec.max_files);
     let (mut ranked_calls, mut retained_candidates) =
         (std::array::from_fn::<_, 5, _>(|_| Vec::new()), 0usize);
     let (mut parse_errors, mut skipped, mut node_limited) = (0usize, 0usize, 0usize);
@@ -915,6 +799,10 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
     let mut call_limit_hit = false;
     let mut candidate_cap_hit = false;
     let normalized_target = target_symbol.replace("::", ".");
+    // Normalization can synthesize dots and source_text can append an ellipsis.
+    // For ordinary targets the final component must occur verbatim in the file.
+    let literal_short = !short.contains(['.', ':', '…']);
+    const NODE_LIMIT: usize = 200_000;
     let owner=normalized_target.split('.').next().unwrap_or(&normalized_target);
     let mut resolver=Resolver::new(root,Some(target_absolute.clone()),&paths);
     let mut limited_bindings=0usize;
@@ -943,10 +831,16 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
         let imports=if js && !same_file && owner==short && !parsed.partial {
             Bindings::build(tree.root_node(),source,Path::new(path),owner,&mut resolver)
         } else {Bindings::default()};
-        limited_bindings+=usize::from(imports.incomplete);
+        limited_bindings += usize::from(imports.incomplete);
+        // Renamed and default imports may call the target without ever spelling
+        // its name. Account for binding limits and the full, unpruned walk first.
+        if !imports.has_bindings() && literal_short && !source.contains(short) {
+            node_limited += usize::from(tree.root_node().descendant_count() > NODE_LIMIT);
+            continue;
+        }
         let (mut direct_import, mut reexport_import) = (false, false);
         let mut file_calls = Vec::new();
-        let walked_nodes = walk_tree(tree.root_node(), 200_000, |node| {
+        let walked_nodes = walk_tree(tree.root_node(), NODE_LIMIT, |node| {
             if supports_import_paths && !js {
                 if let Some((spec, is_reexport)) = static_import_spec(node, &source) {
                     if resolver.modules.python(Path::new(path), &spec).as_ref() == Some(&target_absolute) {
@@ -959,14 +853,18 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
                 }
             }
             if call_kind(node.kind()) {
-                let callee = call_name(node, &source);
+                let Some(function) = callee_node(node) else { return Visit::Continue };
+                let callee = source_text(function, source, 240);
+                if !imports.has_bindings() && literal_short && !callee.contains(short) {
+                    return Visit::Continue;
+                }
                 let normalized = callee.replace("::", ".");
                 let last = normalized.rsplit('.').next().unwrap_or(&normalized);
-                let identifier=callee_node(node).and_then(|function|match function.kind() {
+                let identifier = match function.kind() {
                     "member_expression"=>function.child_by_field_name("property"),
                     "identifier"=>Some(function),
-                    _=>None,
-                });
+                    _ => None,
+                };
                 let binding=match identifier.map(|n|imports.classify(n,source,short)) {
                     Some(Match::Bound(evidence))=>Some(evidence),
                     Some(Match::Shadowed)=>return Visit::Continue,
@@ -1019,7 +917,7 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
                 "confidence":if binding.is_some() {"likely"} else {"candidate"}
             });
             if let Some(e)=binding {row["importLine"]=json!(e.line);}
-            if let Some(context) = snippets {
+            if let Some(context) = spec.snippet {
                 row["snippet"] = json!(snippet_table
                     .get_or_insert_with(|| Snippets::new(&source, context))
                     .render(node));
@@ -1052,13 +950,17 @@ fn unit_callers(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
     ))
 }
 
-fn property_node(node: Node<'_>, source: &str) -> Option<(String, Option<String>)> {
+fn property_node<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    wanted: Option<&str>,
+) -> Option<(&'a str, Option<&'a str>)> {
     let (field, object_field, static_index) = match node.kind() {
-        "member_expression" => ("property", Some("object"), false),
-        "attribute" => ("attribute", Some("object"), false),
-        "field_expression" => ("field", Some("value"), false),
-        "subscript_expression" => ("index", Some("value"), true),
-        "subscript" => ("subscript", Some("value"), true),
+        "member_expression" => ("property", "object", false),
+        "attribute" => ("attribute", "object", false),
+        "field_expression" => ("field", "value", false),
+        "subscript_expression" => ("index", "value", true),
+        "subscript" => ("subscript", "value", true),
         _ => return None,
     };
     let property = node.child_by_field_name(field).or_else(|| {
@@ -1069,20 +971,17 @@ fn property_node(node: Node<'_>, source: &str) -> Option<(String, Option<String>
     let raw = source
         .get(property.start_byte()..property.end_byte())?
         .trim();
-    let name = if static_index {
-        static_string_property(raw)?
-    } else {
-        raw.to_string()
-    };
-    let object = object_field
-        .and_then(|key| node.child_by_field_name(key))
-        .and_then(|child| source.get(child.start_byte()..child.end_byte()))
-        .map(str::trim)
-        .map(str::to_string);
+    let name = if static_index { static_string_property(raw)? } else { raw };
+    if wanted.is_some_and(|property| property != name) {
+        return None;
+    }
+    let object = node.child_by_field_name(object_field)
+        .and_then(|child| source.get(child.byte_range()))
+        .map(str::trim);
     Some((name, object))
 }
 
-fn static_string_property(raw: &str) -> Option<String> {
+fn static_string_property(raw: &str) -> Option<&str> {
     let quote = raw.chars().next()?;
     if !matches!(quote, '\'' | '"' | '`') || !raw.ends_with(quote) || raw.len() < 2 {
         return None;
@@ -1091,7 +990,7 @@ fn static_string_property(raw: &str) -> Option<String> {
     if value.contains('\\') || (quote == '`' && value.contains("${")) {
         return None;
     }
-    Some(value.to_string())
+    Some(value)
 }
 
 fn is_inside(outer: Node<'_>, inner: Node<'_>) -> bool {
@@ -1101,34 +1000,32 @@ fn is_inside(outer: Node<'_>, inner: Node<'_>) -> bool {
 /// Property key in a JS/TS object pattern, together with the initializer when
 /// this is a local destructuring source. A parameter pattern has no local
 /// source expression and remains a consumer candidate with unknown identity.
-fn destructured_property(node: Node<'_>, source: &str) -> Option<(String, Option<String>, bool)> {
-    let key = match node.kind() {
-        "shorthand_property_identifier_pattern" => node,
-        "property_identifier"
-            if node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "pair_pattern")
-                && node
-                    .parent()
-                    .and_then(|parent| parent.child_by_field_name("key"))
-                    .is_some_and(|key| key.id() == node.id()) =>
-        {
-            node
-        }
-        "string" | "string_fragment"
-            if node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "pair_pattern")
-                && node
-                    .parent()
-                    .and_then(|parent| parent.child_by_field_name("key"))
-                    .is_some_and(|key| key.id() == node.id()) =>
-        {
-            node
-        }
+fn destructured_property<'a>(
+    node: Node<'_>,
+    mut parent: Option<Node<'_>>,
+    source: &'a str,
+    wanted: Option<&str>,
+) -> Option<(&'a str, Option<&'a str>, bool)> {
+    match node.kind() {
+        "shorthand_property_identifier_pattern" => {}
+        "property_identifier" | "string" | "string_fragment" if parent.is_some_and(|p| {
+            p.kind() == "pair_pattern" && p.child_by_field_name("key").is_some_and(|key| key.id() == node.id())
+        }) => {}
         _ => return None,
+    }
+    let raw = source.get(node.byte_range())?.trim();
+    let property = if raw.starts_with(['\'', '"']) && raw.len() >= 2 {
+        let key = raw.get(1..raw.len() - 1)?;
+        if key.contains('\\') {
+            return None;
+        }
+        key
+    } else {
+        raw
     };
-    let mut parent = key.parent();
+    if property.is_empty() || wanted.is_some_and(|name| name != property) {
+        return None;
+    }
     let mut pattern = None;
     while let Some(current) = parent {
         if current.kind() == "object_pattern" {
@@ -1144,18 +1041,6 @@ fn destructured_property(node: Node<'_>, source: &str) -> Option<(String, Option
         parent = current.parent();
     }
     let pattern = pattern?;
-    let raw = source.get(key.start_byte()..key.end_byte())?.trim();
-    let property = if raw.starts_with(['\'', '"']) && raw.len() >= 2 {
-        if raw[1..raw.len() - 1].contains('\\') {
-            return None;
-        }
-        raw[1..raw.len() - 1].to_string()
-    } else {
-        raw.to_string()
-    };
-    if property.is_empty() {
-        return None;
-    }
     let mut ancestor = pattern.parent();
     while let Some(current) = ancestor {
         if matches!(
@@ -1171,7 +1056,7 @@ fn destructured_property(node: Node<'_>, source: &str) -> Option<(String, Option
                     .child_by_field_name("value")
                     .or_else(|| current.child_by_field_name("right"))
                     .and_then(|value| source.get(value.start_byte()..value.end_byte()))
-                    .map(|value| value.trim().to_string());
+                    .map(str::trim);
                 return Some((property, value, true));
             }
         }
@@ -1192,10 +1077,7 @@ fn destructured_property(node: Node<'_>, source: &str) -> Option<(String, Option
     Some((property, None, false))
 }
 
-fn has_property(node: Node<'_>, source: &str, property: &str) -> bool {
-    if let Some((name, _)) = property_node(node, source) {
-        return name == property;
-    }
+fn matching_key(node: Node<'_>, source: &str, property: &str) -> bool {
     if matches!(
         node.kind(),
         "pair" | "property_assignment" | "field_initializer"
@@ -1209,89 +1091,78 @@ fn has_property(node: Node<'_>, source: &str, property: &str) -> bool {
     false
 }
 
-fn presence_check(node: Node<'_>, source: &str, property: &str) -> bool {
-    let text = source.get(node.start_byte()..node.end_byte()).unwrap_or("");
-    let quoted =
-        text.contains(&format!("'{property}'")) || text.contains(&format!("\"{property}\""));
-    let identifier = text
-        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
-        .any(|part| part == property);
-    let compares_presence = (text.contains("!==") || text.contains("==") || text.contains("!="))
-        && (text.contains("undefined") || text.contains("null"));
-    (matches!(node.kind(), "binary_expression" | "comparison_operator")
-        && text.contains(" in ")
-        && identifier)
-        || (node.kind() == "binary_expression" && compares_presence && identifier)
-        || (call_kind(node.kind())
-            && (text.contains("hasOwn")
-                || text.contains("hasOwnProperty")
-                || text.contains("hasattr"))
-            && quoted)
+fn presence_check(node: Node<'_>, source: &str, property: &str, quoted: &[String; 2]) -> bool {
+    match node.kind() {
+        kind @ ("binary_expression" | "comparison_operator") => {
+            let text = source.get(node.byte_range()).unwrap_or("");
+            let checks_presence = text.contains(" in ")
+                || (kind == "binary_expression"
+                    && (text.contains("==") || text.contains("!="))
+                    && (text.contains("undefined") || text.contains("null")));
+            checks_presence && text
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+                .any(|part| part == property)
+        }
+        kind if call_kind(kind) => {
+            let text = source.get(node.byte_range()).unwrap_or("");
+            (text.contains("hasOwn") || text.contains("hasattr"))
+                && quoted.iter().any(|key| text.contains(key))
+        }
+        _ => false,
+    }
 }
 
-fn slice_position(args: &Value) -> Result<(String, usize), V2Error> {
-    let entry = arg_string(args, "entry")
-        .or_else(|| arg_string(args, "target"))
-        .ok_or_else(|| {
-            V2Error::eparam(
-                "q.slice requires entry",
-                "pass file:line or {entry,line|offset}",
-            )
-        })?;
-    let mut path = entry;
-    let mut line = args.get("line").and_then(Value::as_u64).map(|n| n as usize);
-    if line.is_none() && args.get("offset").and_then(Value::as_u64).is_none() {
-        if let Some((before, after)) = entry.rsplit_once(':') {
-            if let Ok(parsed) = after.parse::<usize>() {
-                path = before;
-                line = Some(parsed);
-            }
+fn property_role(node: Node<'_>, parent: Option<Node<'_>>, source: &str) -> &'static str {
+    let Some(parent) = parent else { return "consumer" };
+    let text = source_text(parent, source, 600);
+    if (parent.kind() == "binary_expression" && text.contains(" in "))
+        || text.contains("hasOwnProperty") || text.contains("hasOwn(")
+    {
+        return "presence";
+    }
+    let is_pair = |kind: &str| matches!(kind, "pair" | "property_assignment" | "field_initializer");
+    if is_pair(node.kind()) || is_pair(parent.kind())
+        || (matches!(parent.kind(), "assignment_expression" | "assignment" | "augmented_assignment")
+            && parent.child_by_field_name("left").is_some_and(|left| is_inside(left, node)))
+    {
+        "source"
+    } else {
+        "consumer"
+    }
+}
+
+// A line without a column matches the whole line. Both precise selectors use
+// the same byte coordinate, including on the second line of a multiline access.
+fn slice_position(position: SlicePosition, source: &str) -> Result<(usize, Option<usize>), V2Error> {
+    let invalid = || V2Error::eparam(
+        "q.slice position is outside the source or not on a UTF-8 boundary",
+        crate::dsl::op_example("slice"),
+    );
+    match position {
+        SlicePosition::Offset(byte) => {
+            let prefix = source.get(..byte).ok_or_else(invalid)?;
+            Ok((prefix.matches('\n').count() + 1, Some(byte)))
+        }
+        SlicePosition::Line { line, col } => {
+            let start = match line {
+                1 => 0,
+                _ => source.match_indices('\n').nth(line - 2).ok_or_else(invalid)?.0 + 1,
+            };
+            let Some(col) = col else { return Ok((line, None)) };
+            let text = source[start..].split('\n').next().unwrap_or_default();
+            let byte = text.char_indices().map(|(byte, _)| byte)
+                .chain(std::iter::once(text.len()))
+                .nth(col - 1)
+                .ok_or_else(invalid)?;
+            Ok((line, Some(start + byte)))
         }
     }
-    if path.is_empty() {
-        return Err(V2Error::eparam(
-            "q.slice entry path is empty",
-            "pass a source file path",
-        ));
-    }
-    if line == Some(0) {
-        return Err(V2Error::eparam(
-            "q.slice line numbers start at 1",
-            "pass a positive line number",
-        ));
-    }
-    let offset = args
-        .get("offset")
-        .and_then(Value::as_u64)
-        .map(|value| value as usize);
-    if offset.is_some() && (line.is_some() || args.get("col").is_some_and(|value| !value.is_null()))
-    {
-        return Err(V2Error::eparam(
-            "q.slice offset cannot be combined with line or col",
-            "pass offset alone or use line with optional col",
-        ));
-    }
-    if line.is_none() && offset.is_none() {
-        return Err(V2Error::eparam(
-            "q.slice requires line or offset",
-            "pass a 1-based line or 0-based UTF-8 byte offset",
-        ));
-    }
-    let _column = match args.get("col") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
-            V2Error::eparam(
-                "q.slice col must be a positive integer",
-                "pass a 1-based column",
-            )
-        })? as usize),
-    };
-    Ok((path.to_string(), line.unwrap_or(0)))
 }
 
-fn slice(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
-    let (raw_entry, requested_line) = slice_position(args)?;
-    let entry_file = canonical_file(root, &raw_entry)?;
+pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2Error> {
+    let root = query_root(root)?;
+    let root = root.as_path();
+    let entry_file = canonical_file(root, &spec.entry)?;
     let entry_path = display_path(root, &entry_file);
     let language = lang::detect_lang(&entry_file.to_string_lossy()).ok_or_else(|| {
         V2Error::eparam(
@@ -1307,135 +1178,54 @@ fn slice(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
     }
     let entry_parsed = crate::source_index::load(&entry_file, language)?;
     let entry_source = entry_parsed.source.as_str();
-    let entry_offset = if let Some(offset) = args.get("offset").and_then(Value::as_u64) {
-        usize::try_from(offset).unwrap_or(usize::MAX)
-    } else {
-        let line = requested_line;
-        let line_start = entry_source
-            .split_inclusive('\n')
-            .take(line.saturating_sub(1))
-            .map(str::len)
-            .sum::<usize>();
-        let column = args
-            .get("col")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .saturating_sub(1) as usize;
-        let line_text = entry_source
-            .split('\n')
-            .nth(line.saturating_sub(1))
-            .unwrap_or("");
-        let column_byte = if column == 0 {
-            0
-        } else {
-            line_text
-                .char_indices()
-                .nth(column)
-                .map(|(byte, _)| byte)
-                .unwrap_or(line_text.len())
-        };
-        line_start.saturating_add(column_byte)
-    };
-    if entry_offset > entry_source.len() {
-        return Err(V2Error::eparam(
-            "q.slice position is beyond the source file",
-            "check line, col, or offset",
-        ));
-    }
-    let requested_prop = arg_string(args, "prop").map(str::to_string);
-    let mut accesses = Vec::new();
+    let (requested_line, entry_offset) = slice_position(spec.position, entry_source)?;
+    let mut access: Option<(Node<'_>, &str, Option<&str>)> = None;
     let entry_walk_complete = walk_tree(entry_parsed.tree.root_node(), 200_000, |node| {
-        let (start, end) = line_range(node);
-        let on_position = if args.get("offset").and_then(Value::as_u64).is_some() {
-            node.start_byte() <= entry_offset && node.end_byte() >= entry_offset
-        } else if args.get("col").and_then(Value::as_u64).is_some() {
-            requested_line == start
-                && node.start_byte() <= entry_offset
-                && node.end_byte() >= entry_offset
-        } else {
-            requested_line >= start && requested_line <= end
+        let on_position = match entry_offset {
+            Some(byte) => node.start_byte() <= byte && node.end_byte() >= byte,
+            None => {
+                let (start, end) = line_range(node);
+                (start..=end).contains(&requested_line)
+            }
         };
-        if on_position {
-            if let Some((prop, object)) = property_node(node, &entry_source) {
-                if requested_prop.as_ref().is_none_or(|wanted| wanted == &prop) {
-                    accesses.push((node, prop, object));
-                }
-            }
-            if let Some((prop, object, _)) = destructured_property(node, &entry_source) {
-                if requested_prop.as_ref().is_none_or(|wanted| wanted == &prop) {
-                    accesses.push((node, prop, object));
-                }
-            }
+        // Keep the first shortest matching access, including its exact span.
+        if !on_position || access.as_ref().is_some_and(|(best, _, _)| {
+            best.byte_range().len() <= node.byte_range().len()
+        }) {
+            return Visit::Continue;
+        }
+        let wanted = spec.prop.as_deref();
+        let candidate = property_node(node, entry_source, wanted).or_else(|| {
+            destructured_property(node, node.parent(), entry_source, wanted)
+                .map(|(prop, object, _)| (prop, object))
+        });
+        if let Some((prop, object)) = candidate {
+            access = Some((node, prop, object));
         }
         Visit::Continue
     });
-    accesses.sort_by_key(|(node, _, _)| node.end_byte().saturating_sub(node.start_byte()));
-    let inferred_prop = requested_prop
-        .or_else(|| accesses.first().map(|(_, prop, _)| prop.clone()))
-        .ok_or_else(|| {
-            V2Error::eparam(
+    let (inferred_prop, entry_line, entry_object, entry_span) = match access {
+        Some((node, prop, object)) => (
+            prop.to_owned(),
+            node.start_position().row + 1,
+            object,
+            entry_offset.map(|_| node.byte_range()),
+        ),
+        None => {
+            let prop = spec.prop.clone().ok_or_else(|| V2Error::eparam(
                 "q.slice could not identify a property access at entry",
                 "pass prop or choose a consumer line that accesses the field",
-            )
-        })?;
-    let entry_node = accesses
-        .iter()
-        .find(|(_, prop, _)| *prop == inferred_prop)
-        .map(|(node, _, _)| *node);
-    let entry_line = entry_node
-        .map(|node| node.start_position().row + 1)
-        .or_else(|| args.get("line").and_then(Value::as_u64).map(|n| n as usize))
-        .unwrap_or(requested_line);
-    let entry_object = accesses
-        .iter()
-        .find(|(_, prop, _)| *prop == inferred_prop)
-        .and_then(|(_, _, object)| object.clone());
-    let max_evidence = max_arg(args, "budget", 200, 2_000)?;
-    if args.get("files").is_some_and(|value| !value.is_array()) {
-        return Err(V2Error::eparam(
-            "q.slice files must be an array",
-            "pass project-relative source file paths",
-        ));
-    }
-    if args
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(|files| files.len() > 1_000)
-    {
-        return Err(V2Error::eparam(
-            "q.slice files exceeds the 1000-path cap",
-            "pass a narrower file list",
-        ));
-    }
-    let explicit_files = args.get("files").and_then(Value::as_array);
-    let (mut files, walk_truncated) = if let Some(explicit) = explicit_files {
-        let mut values = vec![entry_file.to_string_lossy().into_owned()];
-        for value in explicit {
-            let raw = value.as_str().ok_or_else(|| {
-                V2Error::eparam(
-                    "q.slice files must contain paths",
-                    "pass project-relative source paths",
-                )
-            })?;
-            values.push(canonical_file(root, raw)?.to_string_lossy().into_owned());
+            ))?;
+            (prop, requested_line, None, None)
         }
-        (values, false)
-    } else {
-        let walked = crate::candidates::collect(&root.to_string_lossy());
-        (
-            walked
-                .files
-                .into_iter()
-                .map(|path| root.join(path).to_string_lossy().into_owned())
-                .collect(),
-            walked.truncated || walked.walk_errors > 0,
-        )
     };
-    files.sort();
-    files.dedup();
-    let file_cap = max_arg(args, "maxFiles", 128, 1_000)?;
-    let file_truncated = files.len() > file_cap;
-    files.truncate(file_cap);
+    let quoted = [format!("'{inferred_prop}'"), format!("\"{inferred_prop}\"")];
+    let max_evidence = spec.budget;
+    let (mut files, truncated, walk_errors) =
+        scan_paths(root, spec.files.as_deref(), Some(&entry_file))?;
+    let walk_truncated = truncated || walk_errors > 0;
+    let file_truncated = files.len() > spec.max_files;
+    files.truncate(spec.max_files);
     let (mut evidence, mut parse_errors, mut unreadable, mut scanned) =
         (Vec::new(), 0usize, 0usize, 0usize);
     let mut entry_partial = entry_parsed.partial || !entry_walk_complete;
@@ -1472,69 +1262,38 @@ fn slice(args: &Value, root: &Path) -> Result<(Value, String), V2Error> {
         if parsed.partial {
             parse_errors += 1;
         }
-        let walked_nodes = walk_tree(tree.root_node(), 200_000, |node| {
-            let mut role = None;
-            let mut object = None;
-            let destructured = destructured_property(node, &source)
-                .filter(|(property, _, _)| property == &inferred_prop);
-            let presence = presence_check(node, &source, &inferred_prop)
-                || node
-                    .parent()
-                    .is_some_and(|parent| presence_check(parent, &source, &inferred_prop));
-            if has_property(node, &source, &inferred_prop) || presence || destructured.is_some() {
-                if let Some((_, found_object)) = property_node(node, &source) {
-                    object = found_object;
+        let walked_nodes = walk_tree_with_state(tree.root_node(), 200_000, |node, parent_state| {
+            let own = presence_check(node, source, &inferred_prop, &quoted);
+            let state = (node, own);
+            let (parent, inherited) = parent_state.unzip();
+            let presence = own || inherited.unwrap_or(false);
+            let (role, object) = if let Some((_, object, is_source)) =
+                destructured_property(node, parent, source, Some(&inferred_prop))
+            {
+                (if is_source { "source" } else { "consumer" }, object)
+            } else if presence {
+                // Direct children of a check keep their own receiver, even
+                // when the access names another property.
+                ("presence", property_node(node, source, None).and_then(|(_, object)| object))
+            } else {
+                let access = property_node(node, source, Some(&inferred_prop));
+                if access.is_none() && !matching_key(node, source, &inferred_prop) {
+                    return (Visit::Continue, state);
                 }
-                if let Some((_, found_object, _)) = &destructured {
-                    object = found_object.clone();
-                }
-                let parent = node.parent();
-                let parent_text = parent
-                    .map(|parent| source_text(parent, &source, 600))
-                    .unwrap_or_default();
-                if let Some((_, _, is_source)) = destructured {
-                    role = Some(if is_source { "source" } else { "consumer" });
-                } else if presence
-                    || parent.is_some_and(|parent| {
-                        parent.kind() == "binary_expression" && parent_text.contains(" in ")
-                    })
-                    || parent_text.contains("hasOwnProperty")
-                    || parent_text.contains("hasOwn(")
-                {
-                    role = Some("presence");
-                } else if parent.is_some_and(|parent| {
-                    matches!(
-                        node.kind(),
-                        "pair" | "property_assignment" | "field_initializer"
-                    ) || matches!(
-                        parent.kind(),
-                        "pair" | "property_assignment" | "field_initializer"
-                    )
-                }) || parent.is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "assignment_expression" | "assignment" | "augmented_assignment"
-                    ) && parent.child_by_field_name("left").is_some_and(|left| {
-                        left.start_byte() <= node.start_byte() && left.end_byte() >= node.end_byte()
-                    })
-                }) {
-                    role = Some("source");
-                } else {
-                    role = Some("consumer");
-                }
+                (property_role(node, parent, source), access.and_then(|(_, object)| object))
+            };
+            let (start, _) = line_range(node);
+            let is_entry = shown == entry_path && start == entry_line
+                && entry_span.as_ref().is_none_or(|span| *span == node.byte_range());
+            evidence.push(json!({"path":shown,"line":start,"column":node.start_position().column + 1,
+                "role":role,"property":inferred_prop,"object":object,
+                "receiverRelation":"unknown",
+                "text":source_text(node, source, 320),"revision":revision,
+                "entry":is_entry,"evidence":"static_candidate"}));
+            if evidence.len() > max_evidence {
+                return (Visit::Stop, state);
             }
-            if let Some(role) = role {
-                let (start, _) = line_range(node);
-                evidence.push(json!({"path":shown,"line":start,"column":node.start_position().column + 1,
-                    "role":role,"property":inferred_prop,"object":object,
-                    "receiverRelation":"unknown",
-                    "text":source_text(node, &source, 320),"revision":revision,
-                    "entry":shown == entry_path && start == entry_line,"evidence":"static_candidate"}));
-                if evidence.len() > max_evidence {
-                    return Visit::Stop;
-                }
-            }
-            Visit::Continue
+            (Visit::Continue, state)
         });
         if !walked_nodes && evidence.len() <= max_evidence {
             node_limited += 1;
@@ -1622,11 +1381,10 @@ fn delimited_append(
 /// calls on the same line never need textual rediscovery.
 pub fn node_edits(
     rows: &[&Value],
-    step: &Value,
+    changes: &[NodeEdit],
     root: &Path,
-    selector: Option<&str>,
     deep: bool,
-) -> Result<(String, String, Vec<Value>), V2Error> {
+) -> Result<(String, String, Vec<EditStep>), V2Error> {
     let raw_path = rows[0]["path"]
         .as_str()
         .ok_or_else(|| V2Error::eparam("missing node path", "select original syntax rows"))?;
@@ -1689,42 +1447,41 @@ pub fn node_edits(
             "inspect the selected definition or call",
         ));
     }
-    let mut edits = Vec::new();
-    for (_, (_, selected)) in wanted {
-        let node = selected
-            .ok_or_else(|| V2Error::eambig("syntax node was not found", "rerun the query"))?;
-        let node = select_child(node, selector, deep, &source)?;
-        let replacement = change_node(&source, node, step)?;
-        edits.push(
-            json!({"nodeStart":node.start_byte(),"nodeEnd":node.end_byte(),"text":replacement}),
-        );
+    let count = changes.len().saturating_mul(wanted.len());
+    if !(1..=crate::edit_tool::MAX_STEPS).contains(&count) {
+        return Err(V2Error::eparam(
+            "rewrite requires 1-100 edits per file",
+            "narrow the selection or split the steps",
+        ));
     }
-    edits.sort_by_key(|edit| edit["nodeStart"].as_u64());
-    Ok((
-        file.to_string_lossy().into_owned(),
-        revision.to_string(),
-        edits,
-    ))
+    let mut edits = Vec::with_capacity(count);
+    for (_, (_, selected)) in wanted {
+        let node = selected.ok_or_else(|| V2Error::eambig("syntax node was not found", "rerun the query"))?;
+        for edit in changes {
+            let target = select_child(node, edit.selector, deep, source)?;
+            let replacement = change_node(source, target, &edit.change)?;
+            edits.push(EditStep {
+                node_range: Some((target.start_byte(), target.end_byte())),
+                text: Some(replacement),
+                ..EditStep::default()
+            });
+        }
+    }
+    edits.sort_by_key(|edit| edit.node_range);
+    Ok((file.to_string_lossy().into_owned(), revision.to_string(), edits))
 }
 
 fn select_child<'a>(
     node: Node<'a>,
-    selector: Option<&str>,
+    selector: NodeSelector,
     deep: bool,
     source: &str,
 ) -> Result<Node<'a>, V2Error> {
-    let Some(selector) = selector else {
-        return Ok(node);
-    };
     let invalid = || {
-        V2Error::eparam(format!("invalid or missing stageEdit node {selector}"),"use param:N, call:N, arg:N:M, write:N, return:N or arg:M on a caller; indexes start at zero")
-    };
-    let parts = selector.split(':').collect::<Vec<_>>();
-    let index = |s: &str| {
-        s.parse::<usize>()
-            .ok()
-            .filter(|i| *i < UNIT_FACT_CAP)
-            .ok_or_else(invalid)
+        V2Error::eparam(
+            format!("missing rewrite node {selector:?}"),
+            "inspect the selected row; indexes start at zero",
+        )
     };
     let element = |parent: Node<'a>, field: &str, i: usize| {
         let list = parent.child_by_field_name(field).ok_or_else(invalid)?;
@@ -1734,27 +1491,21 @@ fn select_child<'a>(
             .nth(i)
             .ok_or_else(invalid)
     };
-    if call_kind(node.kind()) {
-        return match parts.as_slice() {
-            ["arg", i] => element(node, "arguments", index(i)?),
-            _ => Err(invalid()),
-        };
-    }
-    let (kind, mut skip, arg) = match parts.as_slice() {
-        ["param", i] => return element(node, "parameters", index(i)?),
-        ["arg", i, j] => ("call", index(i)?, Some(index(j)?)),
-        [kind @ ("call" | "write" | "return"), i] => (*kind, index(i)?, None),
-        _ => return Err(invalid()),
+    let mut skip = match selector {
+        NodeSelector::Row => return Ok(node),
+        NodeSelector::Param(i) => return element(node, "parameters", i),
+        NodeSelector::CallerArg(i) => return element(node, "arguments", i),
+        NodeSelector::Call { index, .. } | NodeSelector::Write(index) | NodeSelector::Return(index) => index,
     };
     let mut selected = None;
     walk_tree(node, 100_000, |current| {
         if current.id() != node.id() && function_kind(current.kind()) && !deep {
             return Visit::Prune;
         }
-        let hit = match kind {
-            "call" => call_kind(current.kind()) && !call_name(current, source).is_empty(),
-            "write" => is_write(current),
-            "return" => is_return(current),
+        let hit = match selector {
+            NodeSelector::Call { .. } => call_kind(current.kind()) && !call_name(current, source).is_empty(),
+            NodeSelector::Write(_) => is_write(current),
+            NodeSelector::Return(_) => is_return(current),
             _ => false,
         };
         if hit {
@@ -1762,11 +1513,11 @@ fn select_child<'a>(
                 skip -= 1;
                 return Visit::Continue;
             }
-            selected = match kind {
-                "write" => current
+            selected = match selector {
+                NodeSelector::Write(_) => current
                     .child_by_field_name("right")
                     .or_else(|| current.child_by_field_name("value")),
-                "return" => return_value(current),
+                NodeSelector::Return(_) => return_value(current),
                 _ => Some(current),
             };
             return Visit::Stop;
@@ -1774,141 +1525,61 @@ fn select_child<'a>(
         Visit::Continue
     });
     let selected = selected.ok_or_else(invalid)?;
-    if let Some(i) = arg {
+    if let NodeSelector::Call { arg: Some(i), .. } = selector {
         return element(selected, "arguments", i);
     }
     Ok(selected)
 }
 
-fn change_node(source: &str, node: Node<'_>, step: &Value) -> Result<String, V2Error> {
-    let selected = &source[node.byte_range()];
-    let is_call_row = call_kind(node.kind());
-    let operation = step
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.iter().next())
-        .ok_or_else(|| {
-            V2Error::eparam(
-                "stageEdit step must choose one edit operation",
-                "use replace, wrap, insertBefore, insertAfter, appendArg, or appendParam",
-            )
-        })?;
-    let changed_node = match operation.0.as_str() {
-        "replace" => operation
-            .1
-            .as_str()
-            .ok_or_else(|| V2Error::eparam("replace must be text", "pass replacement text"))?
-            .to_string(),
-        "wrap" => {
-            let pair = operation
-                .1
-                .as_array()
-                .filter(|pair| pair.len() == 2)
-                .ok_or_else(|| {
-                    V2Error::eparam("wrap must be [prefix,suffix]", "pass two strings")
-                })?;
-            let prefix = pair[0].as_str().ok_or_else(|| {
-                V2Error::eparam("wrap prefix must be text", "pass [prefix,suffix]")
-            })?;
-            let suffix = pair[1].as_str().ok_or_else(|| {
-                V2Error::eparam("wrap suffix must be text", "pass [prefix,suffix]")
-            })?;
-            format!("{prefix}{selected}{suffix}")
-        }
-        "insertBefore" => format!(
-            "{}{selected}",
-            operation
-                .1
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .ok_or_else(|| {
-                    V2Error::eparam(
-                        "insertBefore must be nonempty text",
-                        "pass content to insert",
-                    )
-                })?
-        ),
-        "insertAfter" => format!(
-            "{selected}{}",
-            operation
-                .1
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .ok_or_else(|| {
-                    V2Error::eparam(
-                        "insertAfter must be nonempty text",
-                        "pass content to insert",
-                    )
-                })?
-        ),
-        "appendArg" => {
-            let value = operation
-                .1
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| {
-                    V2Error::eparam(
-                        "appendArg must be nonempty text",
-                        "pass one argument expression",
-                    )
-                })?;
-            if !is_call_row {
+fn change_node(source: &str, node: Node<'_>, change: &NodeChange) -> Result<String, V2Error> {
+    let selected = source.get(node.byte_range()).ok_or_else(|| {
+        V2Error::eambig(
+            "syntax node byte range does not align with UTF-8 source",
+            "rerun the static query",
+        )
+    })?;
+    let (field, kind, value) = match change {
+        NodeChange::Replace(text) => return Ok(text.clone()),
+        NodeChange::Wrap(prefix, suffix) => return Ok(format!("{prefix}{selected}{suffix}")),
+        NodeChange::InsertBefore(text) => return Ok(format!("{text}{selected}")),
+        NodeChange::InsertAfter(text) => return Ok(format!("{selected}{text}")),
+        NodeChange::AppendArg(value) => {
+            if !call_kind(node.kind()) {
                 return Err(V2Error::eparam(
                     "appendArg requires a call row",
                     "query unitCallers first",
                 ));
             }
-            let replacement = delimited_append(source, node, &["arguments"], value, "argument")?;
-            let args = node.child_by_field_name("arguments").ok_or_else(|| {
-                V2Error::eparam("call arguments are unresolved", "inspect the call syntax")
-            })?;
-            let start = args.start_byte().saturating_sub(node.start_byte());
-            let end = args.end_byte().saturating_sub(node.start_byte());
-            let mut updated = selected.to_string();
-            updated.replace_range(start..end, &replacement);
-            updated
+            ("arguments", "argument", value)
         }
-        "appendParam" => {
-            let value = operation
-                .1
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| {
-                    V2Error::eparam(
-                        "appendParam must be nonempty text",
-                        "pass one parameter declaration",
-                    )
-                })?;
+        NodeChange::AppendParam(value) => {
             if !function_kind(node.kind()) {
                 return Err(V2Error::eparam(
                     "appendParam requires a definition row",
                     "query unit first",
                 ));
             }
-            let replacement = delimited_append(source, node, &["parameters"], value, "parameter")?;
-            let params = node.child_by_field_name("parameters").ok_or_else(|| {
-                V2Error::eparam(
-                    "definition parameters are unresolved",
-                    "inspect the definition syntax",
-                )
-            })?;
-            let start = params.start_byte().saturating_sub(node.start_byte());
-            let end = params.end_byte().saturating_sub(node.start_byte());
-            let mut updated = selected.to_string();
-            updated.replace_range(start..end, &replacement);
-            updated
-        }
-        _ => {
-            return Err(V2Error::eparam(
-                "unsupported stageEdit operation",
-                "use replace, wrap, insertBefore, insertAfter, appendArg, or appendParam",
-            ))
+            ("parameters", "parameter", value)
         }
     };
-    Ok(changed_node)
+    let replacement = delimited_append(source, node, &[field], value, kind)?;
+    let list = node
+        .child_by_field_name(field)
+        .ok_or_else(|| V2Error::eparam(format!("{field} are unresolved"), "inspect the selected syntax"))?;
+    let start = list.start_byte().saturating_sub(node.start_byte());
+    let end = list.end_byte().saturating_sub(node.start_byte());
+    if selected.get(start..end).is_none() {
+        return Err(V2Error::eambig(
+            format!("{field} byte range does not align with UTF-8 source"),
+            "rerun the static query",
+        ));
+    }
+    let mut updated = selected.to_owned();
+    updated.replace_range(start..end, &replacement);
+    Ok(updated)
 }
 
-pub fn run(op: &str, args: &Value, root: &str) -> Result<(Value, String), V2Error> {
+fn query_root(root: &str) -> Result<PathBuf, V2Error> {
     let root = Path::new(root);
     if !root.is_absolute() {
         return Err(V2Error::eparam(
@@ -1916,27 +1587,18 @@ pub fn run(op: &str, args: &Value, root: &str) -> Result<(Value, String), V2Erro
             "use the active workspace root",
         ));
     }
-    let canonical_root = root.canonicalize().map_err(|e| {
+    root.canonicalize().map_err(|e| {
         V2Error::eio(
             format!("cannot resolve workspace: {e}"),
             "check the workspace path",
         )
-    })?;
-    let root = canonical_root.as_path();
-    match op {
-        "unit" => unit(args, root),
-        "unitCallers" => unit_callers(args, root),
-        "slice" => slice(args, root),
-        _ => Err(V2Error::eparam(
-            "unsupported static query operation",
-            "use unit or unitCallers",
-        )),
-    }
+    })
 }
 
 #[cfg(test)]
 mod language_matrix_tests {
     use super::*;
+    use crate::dsl::{parse_query, QueryStep};
 
     #[test]
     fn unit_callers_ranks_relative_import_evidence_before_lexical_candidates() {
@@ -1957,12 +1619,9 @@ mod language_matrix_tests {
         )
         .unwrap();
 
-        let (value, _) = run(
-            "unitCallers",
-            &json!({"target":"target.ts#render","maxCalls":1}),
-            &root.to_string_lossy(),
-        )
-        .unwrap();
+        let steps = parse_query("unitCallers('target.ts#render',maxCalls=1)").unwrap();
+        let [QueryStep::UnitCallers(spec)] = steps.as_slice() else { panic!() };
+        let (value, _) = unit_callers(spec, &root.to_string_lossy()).unwrap();
         assert_eq!(value["calls"].as_array().unwrap().len(), 1, "{value}");
         assert_eq!(value["calls"][0]["path"], "z_direct.ts", "{value}");
         assert_eq!(value["calls"][0]["importRelation"], "direct", "{value}");
@@ -1983,12 +1642,9 @@ mod language_matrix_tests {
         )
         .unwrap();
 
-        let (value, _) = run(
-            "slice",
-            &json!({"entry":"sample.ts:2","prop":"foo","files":["sample.ts"]}),
-            &root.to_string_lossy(),
-        )
-        .unwrap();
+        let steps = parse_query("slice('sample.ts:2',prop='foo',files=['sample.ts'])").unwrap();
+        let [QueryStep::Slice(spec)] = steps.as_slice() else { panic!() };
+        let (value, _) = slice(spec, &root.to_string_lossy()).unwrap();
         assert_eq!(value["status"]["source"], "candidate_observed", "{value}");
         assert!(
             value["items"].as_array().unwrap().iter().any(|row| {
@@ -2012,12 +1668,9 @@ mod language_matrix_tests {
         )
         .unwrap();
 
-        let (value, _) = run(
-            "slice",
-            &json!({"entry":"sample.py:2","prop":"foo","files":["sample.py"]}),
-            &root.to_string_lossy(),
-        )
-        .unwrap();
+        let steps = parse_query("slice('sample.py:2',prop='foo',files=['sample.py'])").unwrap();
+        let [QueryStep::Slice(spec)] = steps.as_slice() else { panic!() };
+        let (value, _) = slice(spec, &root.to_string_lossy()).unwrap();
         assert_eq!(value["status"]["source"], "candidate_observed", "{value}");
         assert!(
             value["items"]
@@ -2061,7 +1714,7 @@ mod language_matrix_tests {
         ];
         for (name, source) in cases {
             std::fs::write(root.join(name), source).unwrap();
-            let (value, _) = run("unit", &json!({"target":name}), &root.to_string_lossy()).unwrap();
+            let (value, _) = query_unit(name, None, false, None, &root.to_string_lossy(), &mut Default::default()).unwrap();
             assert!(
                 value["items"]
                     .as_array()

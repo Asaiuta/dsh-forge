@@ -1,12 +1,12 @@
 /** Optional advisory checks for one explicitly trusted project. Never load
  * project modules into the host. Both versions go to the same DSH process. */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { getBlob, readLedgerTail, storeFor } from '../src/ledger.ts'
 import { dshAgentIdentity } from '../src/dsh-identity.ts'
-import { canonicalTarget, readBoundedFile, within } from './fs-paths.ts'
-import { workdirOf, type ForgeExec } from './exec.ts'
+import { canonicalTarget, readBoundedFile, within } from '../src/fs-paths.ts'
+import { samePath, workdirOf, type ForgeExec } from './exec.ts'
 import type { createBashTool } from './tools-bash.ts'
 
 type Run = ReturnType<typeof createBashTool>['runProgram']
@@ -26,6 +26,7 @@ const sha = (data: string | Buffer) => createHash('sha256').update(data).digest(
 
 const NODE = String.raw`
 const fs = require('node:fs'), path = require('node:path')
+const marker = process.argv[1] || ''
 const jobs = JSON.parse(fs.readFileSync(0,'utf8'))
 let eslint, stylelint
 async function lint({tool,path:file}, text) {
@@ -52,9 +53,9 @@ async function lint({tool,path:file}, text) {
       const before=await lint(job,job.before), after=await lint(job,job.after)
       if (before.length+after.length>256) throw Error('too many issues for a reliable comparison')
       reports.push({before,after})
-    } catch(e) { reports.push({error:String(e.message).split('\n')[0].slice(0,160)}) }
+    } catch(e) { reports.push({error:String(e?.message ?? e).split('\n')[0].slice(0,160)}) }
   }
-  process.stdout.write(JSON.stringify(reports))
+  process.stdout.write('\n' + marker + JSON.stringify(reports) + '\n')
 })()
 `
 const PYTHON = String.raw`
@@ -93,12 +94,19 @@ function validIssue(i: Issue) {
 
 async function runGroup(jobs: Job[], run: Run, exec: ForgeExec, timeout: number): Promise<Report[]> {
   const python = jobs[0]!.tool === 'python'
-  const argv = python ? ['python','-I','-B','-c',PYTHON] : ['node','--input-type=commonjs','-e',NODE]
-  const out = await run(argv,JSON.stringify(jobs),timeout,exec)
+  const marker = python ? undefined : 'forge-diag-' + randomUUID() + ' '
+  const argv = python ? ['python','-I','-B','-c',PYTHON] : ['node','--input-type=commonjs','-e',NODE, marker!]
+  const out = await run(argv, JSON.stringify(jobs), timeout, exec, { retainOutput: false })
   if ('error' in out) throw Error(out.error)
   if (out.status !== 'completed' || out.exitCode !== 0) throw Error(`${out.status} (exit ${out.exitCode})`)
   if (out.stdoutTruncated || out.stderrTruncated) throw Error('diagnostic output truncated')
-  const reports: Report[] = JSON.parse(out.stdout)
+  let payload = out.stdout
+  if (marker) {
+    const frames = out.stdout.split(/\r?\n/).filter(line => line.startsWith(marker))
+    if (frames.length === 1) payload = frames[0]!.slice(marker.length)
+    else if (frames.length > 1) throw Error('invalid diagnostic output')
+  }
+  const reports: Report[] = JSON.parse(payload)
   if (!Array.isArray(reports) || reports.length !== jobs.length || reports.some(r => !r || typeof r !== 'object'
     || ('error' in r ? typeof r.error !== 'string' : ![r.before,r.after].every(a => Array.isArray(a) && a.every(validIssue))))) {
     throw Error('invalid diagnostic output')
@@ -119,7 +127,7 @@ function configStamp(root: string, job: Job) {
   }
   for (let dir=path.dirname(path.resolve(root,job.path)); within(root,dir);dir=path.dirname(dir)) {
     for (const name of files) add(path.join(dir,name))
-    if (dir===root) break
+    if (samePath(dir, root)) break
   }
   for (const name of ['pnpm-lock.yaml','package-lock.json','yarn.lock','node_modules/'+job.tool+'/package.json']) add(path.join(root,name))
   return stamp.digest('hex')
@@ -142,12 +150,12 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
   const cache = new WeakMap<object, Map<string,{ expires: number; report: Report }>>()
   return async (request, response, exec) => {
     const value = response.value
-    const inspect = request.method === 'query' && request.steps?.length === 1 && request.steps[0]?.op === 'diagnostics'
-    const edit = request.method === 'edit' ? value : request.method === 'query' && value.sources?.at(-1)?.direct ? value.items?.[0] : undefined
+    const inspect = request.method === 'query' && Array.isArray(value.sources) && value.sources.length === 1 && value.sources[0]?.op === 'diagnostics'
+    const edit: Row | undefined = request.method === 'edit' || request.method === 'opsCommit' ? value : undefined
     if (!inspect && !(edit?.written && edit.status === 'ok' && edit.batch)) return
     const root = path.resolve(workdirOf(exec))
-    if (root !== trusted) return
-    if (!inspect && Array.isArray(edit.files) && edit.files.length > 0
+    if (!samePath(root, trusted)) return
+    if (!inspect && edit && Array.isArray(edit.files) && edit.files.length > 0
       && edit.files.every((f: Row) => typeof f?.path === 'string' && (!toolFor(f.path) || f.changed === false))) {
       return
     }
@@ -157,19 +165,20 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
       if (failures.length < 5) failures.push('Project diagnostics incomplete: ' + message.replace(/[\r\n]/g,' ').slice(0,220))
       if (inspect) {
         value.complete = false
-        value.sources[0].scanComplete = false
+        if (value.sources?.[0]) value.sources[0].scanComplete = false
       }
     }
     let checked = 0, found = 0, shown = 0, detailBytes = 0
     const todo: Row[] = []
     try {
-      if (realpathSync(root) !== trusted) throw Error('configured workspace is an alias')
+      if (!samePath(realpathSync(root), trusted)) throw Error('configured workspace is an alias')
       const store = inspect ? undefined : storeFor(root)
-      const batch = inspect ? undefined : findBatch(store!, edit.batch)
+      const batch = inspect ? undefined : findBatch(store!, edit!.batch)
       if (!inspect && (!batch?.dsh || (batch.dsh.rootSessionId ?? batch.dsh.sessionId) !== dshAgentIdentity(exec.agent)?.rootSessionId)) {
         throw Error('committed snapshots unavailable in this session')
       }
-      for (const row of inspect ? value.items : batch!.nodes) {
+      const rows = inspect ? (Array.isArray(value.items) ? value.items : []) : batch!.nodes
+      for (const row of rows) {
         const file = inspect ? row.path : row.file
         const tool = toolFor(file)
         if (!tool || (!inspect && (!row.after || row.before === row.after))) continue
@@ -184,7 +193,7 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
         const {row,file,tool} = item
         try {
           const target = path.resolve(root,file)
-          if (!within(root,target) || canonicalTarget(target)!==target) throw Error('invalid project path')
+          if (!within(root,target) || !samePath(canonicalTarget(target), target)) throw Error('invalid project path')
           await exec.authorizeNativePaths?.([target])
           const before = !inspect && row.before ? getBlob(store!,row.before,MAX_FILE) : null
           const after = inspect ? readBoundedFile(target,MAX_FILE) : getBlob(store!,row.after,MAX_FILE)
@@ -239,7 +248,7 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
           shown++
           if (inspect) row.issues.push(entry)
           else {
-            (edit.diagnostics ??= []).push(entry)
+            (edit!.diagnostics ??= []).push(entry)
             notes.push(summary)
           }
         }
@@ -248,7 +257,7 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
       if (checked) notes.push(`Project diagnostics ${checked}/${todo.length} files · ${found} ${inspect ? 'issues' : 'new issues'}`)
     } catch (e) {
       fail(String(e))
-      if (inspect) for (const row of value.items) if (row.status==='passed' && toolFor(row.path)) row.status='incomplete'
+      if (inspect && Array.isArray(value.items)) for (const row of value.items) if (row?.status==='passed' && typeof row.path === 'string' && toolFor(row.path)) row.status='incomplete'
     }
     notes.push(...failures)
     if (inspect) {
@@ -259,10 +268,8 @@ export function createProjectDiagnostics(trusted: string, run: Run): ProjectDiag
       value.notes = [...merged, ...notes]
       response.rendered = JSON.stringify(value)
     } else {
-      (edit.notes ??= []).push(...notes)
-      if (request.method === 'query') {
-        response.rendered = JSON.stringify(value)
-      } else if (notes.length) {
+      (edit!.notes ??= []).push(...notes)
+      if (notes.length) {
         response.rendered += '\n' + notes.join('\n')
       }
     }

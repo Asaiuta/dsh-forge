@@ -109,9 +109,27 @@ impl From<std::io::Error> for V2Error {
     }
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Serialized UTF-8 byte length of a JSON value (src/output-budget.ts jsonBytes).
 pub fn json_bytes(value: &Value) -> usize {
-    serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
 }
 
 /// Combined UTF-8 bytes of the rendered text and serialized value channel.
@@ -171,54 +189,36 @@ pub fn output_fragment(
     offset: usize,
     max_bytes: usize,
 ) -> Result<(String, usize), V2Error> {
-    let chars: Vec<char> = source.chars().collect();
-    let offset = offset.min(chars.len());
-    let mut low = 0usize;
-    let mut high = chars.len() - offset;
-    let mut best = 0usize;
-    while low <= high {
-        let middle = (low + high) / 2;
-        let candidate: String = chars[offset..offset + middle].iter().collect();
-        if candidate.len() <= max_bytes {
-            best = middle;
-            low = middle + 1
-        } else if middle == 0 {
-            break;
-        } else {
-            high = middle - 1
+    let mut start_byte = None;
+    let mut end_byte = source.len();
+    let mut char_idx = 0usize;
+    let mut end_char = 0usize;
+    for (byte_idx, ch) in source.char_indices() {
+        if char_idx == offset {
+            start_byte = Some(byte_idx);
+            end_byte = byte_idx;
+            end_char = char_idx;
         }
-    }
-    if best == 0 && offset < chars.len() {
-        // Even one char over budget: the caller chose a budget too small to
-        // hold a code point, which is a bug, not a page.
-        let one: String = chars[offset..offset + 1].iter().collect();
-        if one.len() > max_bytes {
-            return Err(V2Error::epage(
-                "output fragment budget cannot fit one code point",
-                "narrow the selection or raise the page budget",
-            ));
+        if let Some(start) = start_byte {
+            let next_byte = byte_idx + ch.len_utf8();
+            if next_byte - start <= max_bytes {
+                end_byte = next_byte;
+                end_char = char_idx + 1;
+            } else {
+                if end_char == offset {
+                    return Err(V2Error::epage(
+                        "output fragment budget cannot fit one code point",
+                        "narrow the selection or raise the page budget",
+                    ));
+                }
+                break;
+            }
         }
+        char_idx += 1;
     }
-    let text: String = chars[offset..offset + best].iter().collect();
-    Ok((text, offset + best))
-}
-
-/// A bounded display preview (src/output-budget.ts outputPreview): whole-char
-/// (kept for note builders; the v1 pages clip by other rules)
-#[allow(dead_code)]
-/// cut at `chars` with a byte budget, then an ellipsis when truncated.
-pub fn output_preview(source: &str, chars: usize, max_bytes: usize) -> String {
-    let count = source.chars().count();
-    let cut = count.min(chars);
-    let fragment: String = source.chars().take(cut).collect();
-    let (text, end) = match output_fragment(&fragment, 0, max_bytes.saturating_sub(3)) {
-        Ok(v) => v,
-        Err(_) => (String::new(), 0),
-    };
-    if end < count {
-        format!("{text}\u{2026}")
-    } else {
-        text
+    match start_byte {
+        Some(start) => Ok((source[start..end_byte].to_string(), end_char)),
+        None => Ok((String::new(), char_idx)),
     }
 }
 
@@ -285,11 +285,5 @@ mod tests {
     fn output_fragment_refuses_a_budget_below_one_code_point() {
         let err = output_fragment("\u{4e2d}", 0, 1).unwrap_err();
         assert_eq!(err.code, "EPAGE");
-    }
-
-    #[test]
-    fn output_preview_appends_ellipsis_when_cut() {
-        assert_eq!(output_preview("abcdef", 3, 1600), "abc\u{2026}");
-        assert_eq!(output_preview("abc", 3, 1600), "abc");
     }
 }

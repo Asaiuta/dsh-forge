@@ -183,8 +183,12 @@ export function LedgerTab(props: LedgerTabProps): React.ReactElement {
     const [openId, setOpenId] = useState<number | null>(null), [detail, setDetail] = useState<DetailPayload | null>(null), [detailBusy, setDetailBusy] = useState(false), [detailError, setDetailError] = useState('');
     const [selection, setSelection] = useState<Selection | null>(null), [reason, setReason] = useState(''), [preview, setPreview] = useState<Preview | null>(null), [rollbackError, setRollbackError] = useState(''), [rollbackBusy, setRollbackBusy] = useState(false), [result, setResult] = useState(''), [expired, setExpired] = useState(false);
     const listSequence = useRef(0), detailSequence = useRef(0), rollbackSequence = useRef(0), rollbackController = useRef<AbortController | null>(null), rollbackLock = useRef(false);
-    useEffect(() => { selectProject(''); setView('timeline'); setOpenId(null); setSelection(null); setPreview(null); }, [sessionId, cwd]);
-    useEffect(() => { setOpenId(null); setDetail(null); setSelection(null); setPreview(null); setRollbackError(''); setDetailError(''); setResult(''); setRows([]); setTotal(0); setSummary(undefined); setActors([]); setSigners([]); setCursor(''); setPrevious([]); setNextCursor(null); rollbackSequence.current++; rollbackController.current?.abort(); rollbackLock.current = false; setRollbackBusy(false); }, [workspace, sessionId]);
+    useEffect(() => {
+        selectProject(''); setView('timeline'); setOpenId(null); setDetail(null); setSelection(null); setPreview(null);
+        setRollbackError(''); setDetailError(''); setResult(''); setRows([]); setTotal(0); setSummary(undefined);
+        setActors([]); setSigners([]); setCursor(''); setPrevious([]); setNextCursor(null);
+        rollbackSequence.current++; rollbackController.current?.abort(); rollbackLock.current = false; setRollbackBusy(false);
+    }, [workspace, sessionId]);
     useEffect(() => {
         if (props.visible === false)
             return;
@@ -421,7 +425,7 @@ export function LedgerTab(props: LedgerTabProps): React.ReactElement {
             }}>下一页</Button>
         </nav>
     </> }</> : view === 'operations' ? <><h3>操作记录</h3><OperationsPanel workspace={workspace} sessionId={sessionId} onBatch={batch => { setView('timeline'); setOpenId(batch); }}/></>
-      : <GitPanel workspace={workspace} active={view === 'git'} openGitTab={props.openGitTab} />}
+      : <GitPanel workspace={workspace} sessionId={sessionId} active={view === 'git'} openGitTab={props.openGitTab} />}
     </div>
   </div>;
 }

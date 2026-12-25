@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 // Step shapes
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EditStep {
     pub op: Option<String>,
     pub start: Option<i64>,
@@ -512,10 +512,11 @@ fn present(value: &Option<String>) -> bool {
 pub fn infer_op(step: &EditStep) -> Option<&'static str> {
     if let Some(op) = &step.op {
         return match op.as_str() {
-            "replace" | "insert" | "delete" | "target" => Some(match op.as_str() {
+            "replace" | "insert" | "delete" | "target" | "file" => Some(match op.as_str() {
                 "replace" => "replace",
                 "insert" => "insert",
                 "delete" => "delete",
+                "file" => "file",
                 _ => "target",
             }),
             _ => None,
@@ -1973,8 +1974,8 @@ pub fn apply_literal_edits(
     let mut reports = Vec::new();
     for (index, start, end, replacement) in &plans {
         let new_start = (*start as i64 + delta).max(0) as usize;
-        let new_end = new_start + replacement.chars().count();
-        delta += replacement.chars().count() as i64 - (*end - *start) as i64;
+        let new_end = new_start + replacement.len();
+        delta += replacement.len() as i64 - (*end - *start) as i64;
         reports.push(StepReport {
             index: *index,
             op: "target".into(),
@@ -2445,6 +2446,28 @@ mod engine_tests {
             }
             other => panic!("expected applied, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn apply_literal_edits_tracks_utf8_byte_offsets_for_multibyte_replacements() {
+        let raw = "const a = \"alpha\";\nconst b = \"beta\";\nconst c = \"gamma\";\n";
+        let edits = vec![
+            ("\"alpha\"".to_string(), "\"中文🎉\"".to_string()),
+            ("\"beta\"".to_string(), "\"日本語\n🚀第二行\"".to_string()),
+            ("\"gamma\"".to_string(), "\"完成\"".to_string()),
+        ];
+        let (updated, reports) = apply_literal_edits(raw, &edits).unwrap();
+        assert_eq!(
+            updated,
+            "const a = \"中文🎉\";\nconst b = \"日本語\n🚀第二行\";\nconst c = \"完成\";\n"
+        );
+        assert_eq!(reports.len(), 3);
+        let r0 = reports[0].new_range.as_ref().unwrap();
+        assert_eq!((r0.start, r0.end), (1, 1));
+        let r1 = reports[1].new_range.as_ref().unwrap();
+        assert_eq!((r1.start, r1.end), (2, 3));
+        let r2 = reports[2].new_range.as_ref().unwrap();
+        assert_eq!((r2.start, r2.end), (4, 4));
     }
 }
 

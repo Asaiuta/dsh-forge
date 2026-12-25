@@ -26,13 +26,21 @@ async function getPage(scope:Scope, request:Pick, signal:AbortSignal) {
   return jsonRequest<Page>('/forge-ledger',query.toString(),undefined,signal)
 }
 
+const MAX_PAGINATION_OFFSET = 10_000
+
 async function pages(scope:Scope,request:Pick,field:'todos'|'projects'|'topics'|'participants',signal:AbortSignal) {
   const page=await getPage(scope,request,signal)
   let offset=page.nextOffset
   while (offset!==undefined) {
+    if (offset > MAX_PAGINATION_OFFSET) {
+      throw new Error(`分页偏移超出上限（${MAX_PAGINATION_OFFSET}），请缩小范围或刷新。`)
+    }
     const next=await getPage(scope,{...request,offset},signal)
-    if (next.revision!==page.revision || next.projectId!==page.projectId || (next.nextOffset??Infinity)<=offset || offset>100) {
+    if (next.revision!==page.revision || next.projectId!==page.projectId) {
       throw new Error('读取期间工程已更新，请刷新。')
+    }
+    if (next.nextOffset!==undefined && next.nextOffset<=offset) {
+      throw new Error('工程分页偏移未前进，已中止读取。')
     }
     page[field].push(...next[field] as never[])
     offset=next.nextOffset
@@ -130,11 +138,20 @@ export function ProjectPanel(props:Scope & {files:boolean;onBatch:(id:number)=>v
         ...(creating?{}:{projectId:plan.projectId,revision:plan.revision})},controller.signal)
       if (controller.signal.aborted) return false
       setConfirm(undefined)
-      if (request.project==='register') {select(data.projectId);setEditing(false)}
+      if (request.project==='register') {
+        select(data.projectId)
+        setEditing(false)
+        if (data.projectId===projectId) update(n=>n+1)
+      }
       else update(n=>n+1)
       return true
-    } catch(e) {if(!controller.signal.aborted){setError(String(e));setBusy(false)}return false}
-    finally {mutation.current=null}
+    } catch(e) {
+      if (!controller.signal.aborted) setError(String(e))
+      return false
+    } finally {
+      if (mutation.current===controller) mutation.current=null
+      if (!controller.signal.aborted) setBusy(false)
+    }
   }
   const locked=busy||!!plan?.archived
   const choices=projects.filter(p=>p.name.toLowerCase().includes(search.trim().toLowerCase()))

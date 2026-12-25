@@ -4,10 +4,11 @@ import { lineOperations } from './line-ops.ts'
 import { jsonBytes, OUTPUT_CONTENT_BYTES } from './output-budget.ts'
 
 export function nodeId(batch: number, index: number): string { return `b${batch}:n${index}` }
-export function readNode(store: StorePaths, address: string): { batch: LedgerBatch; node: LedgerNode; index: number } {
+export function readNode(store: StorePaths, address: string, batches?: readonly LedgerBatch[]): { batch: LedgerBatch; node: LedgerNode; index: number } {
   const match = /^b([1-9][0-9]*):n([0-9]+)$/.exec(address)
-  if (!match) throw new Error('node requires b<batch>:n<zero-based index> from ffhistory')
-  const batch = readLedgerTail(store, Number.MAX_SAFE_INTEGER).find(batch => batch.id === Number(match[1]))
+  if (!match) throw new Error('node requires b<batch>:n<zero-based index> from forge_history')
+  const ledger = batches ?? readLedgerTail(store, Number.MAX_SAFE_INTEGER)
+  const batch = ledger.find(batch => batch.id === Number(match[1]))
   const index = Number(match[2])
   if (!batch || !batch.nodes[index]) throw new Error(`node not found: ${address}`)
   return { batch, node: batch.nodes[index], index }
@@ -74,7 +75,7 @@ export function snapshotDiff(before: Buffer | null, after: Buffer | null, file: 
     diff += hunk; returned++
   }
   const truncated = returned !== patch.hunks.length
-  if (truncated) diff += '[incomplete: use ff_history with this node and detail=patch for the complete patch]\n'
+  if (truncated) diff += '[incomplete: use forge_query history(...) or forge_history with this node for the complete patch]\n'
   return { diff, binary: patch.binary, truncated, coarse: patch.coarse }
 }
 export function historyContentMatches(store: StorePaths, batch: LedgerBatch, query: string, budget: { remaining: number; seen?: Set<string> }): boolean {

@@ -22,11 +22,6 @@ export interface ForgeExec {
   beginNativeRead?: (file: string) => Promise<{ path: string; finish: () => Promise<void> }>
 }
 
-/** A tool failure returned as a value, never thrown. */
-export interface ToolFailure {
-  error: string
-}
-
 /** Same resolution the built-in fs-search tools use. */
 export function workdirOf(exec: ForgeExec | undefined): string {
   return exec?.agent?.session?.header?.cwd ?? process.cwd()
@@ -57,32 +52,4 @@ export function withFileLock<T>(absPath: string, fn: () => Promise<T> | T): Prom
     if (fileLocks.get(key) === tail) fileLocks.delete(key)
   })
   return next
-}
-
-/** Stable order prevents deadlocks when a batch spans several files. */
-export function withFileLocks<T>(paths: string[], fn: () => Promise<T> | T): Promise<T> {
-  const keys = [...new Set(paths.map(p => path.resolve(p).toLowerCase()))].sort()
-  const lock = (index: number): Promise<T> => index === keys.length
-    ? Promise.resolve().then(fn)
-    : withFileLock(keys[index], () => lock(index + 1))
-  return lock(0)
-}
-
-/**
- * Read a file through the host's observation channel before any write.
- *
- * DSH's write-intent policy refuses a mutation whose target this session has
- * not observed (`fs/observed`); `finish()` publishes the version the write is
- * then checked against (moved verbatim from core.ts with its consumer).
- */
-export async function observedRead<T>(
-  exec: ForgeExec | undefined,
-  file: string,
-  read: (path: string) => T | Promise<T>,
-): Promise<T> {
-  if (!exec?.beginNativeRead) return read(file)
-  const observed = await exec.beginNativeRead(file)
-  const value = await read(observed.path)
-  await observed.finish()
-  return value
 }

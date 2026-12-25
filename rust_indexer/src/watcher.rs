@@ -371,6 +371,7 @@ mod platform {
 
         let wait_handles = [stop_event.0, io_event.raw()];
         let mut io_pending = true;
+        let mut enum_dir_backoff_ms: u32 = 10;
 
         loop {
             if !io_pending {
@@ -378,12 +379,15 @@ mod platform {
                     Ok(()) => io_pending = true,
                     Err(ERROR_NOTIFY_ENUM_DIR) => {
                         mark_rescan(&state);
-                        // Check if stop was signaled before re-arming.
-                        let stop_check =
-                            unsafe { WaitForMultipleObjects(1, &stop_event.0, 0, 0) };
+                        // Bounded exponential backoff (10ms..500ms); waiting on stop_event
+                        // lets Drop wake the thread immediately.
+                        let stop_check = unsafe {
+                            WaitForMultipleObjects(1, &stop_event.0, 0, enum_dir_backoff_ms)
+                        };
                         if stop_check == WAIT_OBJECT_0 {
                             break;
                         }
+                        enum_dir_backoff_ms = enum_dir_backoff_ms.saturating_mul(2).min(500);
                         continue;
                     }
                     Err(_) => {
@@ -417,6 +421,13 @@ mod platform {
                     }
                     mark_rescan(&state);
                     if err == ERROR_NOTIFY_ENUM_DIR {
+                        let stop_check = unsafe {
+                            WaitForMultipleObjects(1, &stop_event.0, 0, enum_dir_backoff_ms)
+                        };
+                        if stop_check == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        enum_dir_backoff_ms = enum_dir_backoff_ms.saturating_mul(2).min(500);
                         continue;
                     }
                     break;
@@ -428,6 +439,7 @@ mod platform {
                     continue;
                 }
 
+                enum_dir_backoff_ms = 10;
                 let raw_bytes = unsafe {
                     std::slice::from_raw_parts(
                         buf.as_ptr().cast::<u8>(),
@@ -452,11 +464,19 @@ mod platform {
         guard.mark_full_rescan();
     }
 
+    const IGNORED_DIRS: &[&str] = &["target", "node_modules", "dist", ".next", "build", ".cache"];
+
     fn is_ignored_rel(rel: &Path) -> bool {
         for comp in rel.components() {
             if let Component::Normal(name) = comp {
                 let text = name.to_string_lossy();
-                if crate::search_v2::VCS_DIRS.contains(&text.as_ref()) {
+                if crate::search_v2::VCS_DIRS
+                    .iter()
+                    .any(|dir| dir.eq_ignore_ascii_case(text.as_ref()))
+                    || IGNORED_DIRS
+                        .iter()
+                        .any(|dir| dir.eq_ignore_ascii_case(text.as_ref()))
+                {
                     return true;
                 }
             }
@@ -590,7 +610,8 @@ mod tests {
 
         let watcher = DirWatcher::start(tmp.path.clone()).expect("watcher should start on Windows");
 
-        // Only VCS directories are unconditionally excluded by the search walk.
+        // VCS and build/dependency directories are excluded so heavy builds do
+        // not flood MAX_DIRTY_PATHS.
         std::fs::write(tmp.path.join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
         std::fs::write(tmp.path.join("node_modules").join("pkg.js"), "module.exports = 1;").unwrap();
         std::fs::write(tmp.path.join("target").join("build.log"), "ok").unwrap();
@@ -600,17 +621,21 @@ mod tests {
         std::fs::write(&tracked, "pub fn alpha() {}\n").unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut pending = vec![tracked, tmp.path.join("target/build.log"), tmp.path.join("node_modules/pkg.js")];
-        while Instant::now() < deadline && !pending.is_empty() {
+        let mut saw_tracked = false;
+        while Instant::now() < deadline && !saw_tracked {
             for path in watcher.drain().dirty_paths {
                 assert!(!path.starts_with(tmp.path.join(".git")));
-                pending.retain(|expected| expected != &path);
+                assert!(!path.starts_with(tmp.path.join("node_modules")));
+                assert!(!path.starts_with(tmp.path.join("target")));
+                if path == tracked {
+                    saw_tracked = true;
+                }
             }
-            if !pending.is_empty() {
+            if !saw_tracked {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        assert!(pending.is_empty(), "missing notifications: {pending:?}");
+        assert!(saw_tracked, "missing notification for {tracked:?}");
 
         // Verify clean, fast Drop (no hanging thread).
         let drop_start = Instant::now();

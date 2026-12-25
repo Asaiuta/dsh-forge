@@ -26,7 +26,10 @@ export function readSettings(raw: unknown): ForgeSettingsState {
 export function nextConfig(current: unknown, body: unknown): Record<string, unknown> {
   if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new ConfigEditError('配置必须是对象')
   const input = record(body)
-  if (input.sidecarPath === undefined && !BOOLEAN_KEYS.some(key => input[key] !== undefined)) {
+  if (input.sidecarPath !== undefined) {
+    throw new ConfigEditError('sidecarPath 仅允许通过本地配置文件设置')
+  }
+  if (!BOOLEAN_KEYS.some(key => input[key] !== undefined)) {
     throw new ConfigEditError('请提供可修改的 Forge 设置')
   }
   const current_ = readSettings(current)
@@ -38,10 +41,6 @@ export function nextConfig(current: unknown, body: unknown): Record<string, unkn
     if (input[key] === undefined) continue
     if (typeof input[key] !== 'boolean') throw new ConfigEditError(`${key} 必须是布尔值`)
     next[key] = input[key]
-  }
-  if (input.sidecarPath !== undefined) {
-    if (typeof input.sidecarPath !== 'string') throw new ConfigEditError('sidecarPath 必须是字符串')
-    next.sidecarPath = input.sidecarPath
   }
   // Fields the caller did not touch keep their current value.
   for (const key of BOOLEAN_KEYS) if (next[key] === undefined) next[key] = current_[key]

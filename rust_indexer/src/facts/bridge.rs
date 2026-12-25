@@ -119,7 +119,8 @@ impl<'t> BridgeScopes<'t> {
         // One cursor for both passes: `node.walk()` allocates, and these walk
         // every node in the file.
         let mut cursor = root.walk();
-        scopes.index(root, 0, 0, &mut cursor);
+        let parent_kind = root.parent().map_or("", |node| node.kind());
+        scopes.index(root, parent_kind, 0, 0, &mut cursor);
         scopes.writes(root, 0, &mut cursor);
         scopes
     }
@@ -208,17 +209,29 @@ impl<'t> BridgeScopes<'t> {
     /// `kids` on a reused cursor: the file-wide passes must not allocate one
     /// per node.
     fn kids_with(node: Node<'t>, cursor: &mut TreeCursor<'t>) -> Vec<Node<'t>> {
+        if node.named_child_count() == 0 {
+            return Vec::new();
+        }
         cursor.reset(node);
         node.named_children(cursor).collect()
     }
 
-    fn index(&mut self, node: Node<'t>, parent: usize, depth: usize, cursor: &mut TreeCursor<'t>) {
+    fn index(
+        &mut self,
+        node: Node<'t>,
+        parent_kind: &str,
+        parent: usize,
+        depth: usize,
+        cursor: &mut TreeCursor<'t>,
+    ) {
         if depth > MAX_DEPTH {
             return;
         }
         let kind = node.kind();
         let function = FUNCTIONS.contains(&kind);
-        let name = field(node, "name");
+        let name = (function || kind == "class_declaration")
+            .then(|| field(node, "name"))
+            .flatten();
         if matches!(
             kind,
             "function_declaration" | "generator_function_declaration" | "class_declaration"
@@ -262,13 +275,9 @@ impl<'t> BridgeScopes<'t> {
         if kind == "variable_declarator" {
             let pattern = field(node, "name");
             let value = field(node, "value");
-            // `var`/`let`/`const` bind in the nearest function scope, not the
-            // block that holds the statement.
+            // Only `var` escapes the block to the nearest function scope.
             let mut owner = scope;
-            if node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "variable_declaration")
-            {
+            if parent_kind == "variable_declaration" {
                 while !self.scopes[owner].function {
                     match self.scopes[owner].parent {
                         Some(parent) => owner = parent,
@@ -290,14 +299,12 @@ impl<'t> BridgeScopes<'t> {
                 }
             }
         } else if kind == "identifier"
-            && node
-                .parent()
-                .is_some_and(|p| matches!(p.kind(), "import_clause" | "namespace_import"))
+            && matches!(parent_kind, "import_clause" | "namespace_import")
         {
             self.add(scope, node, node, None);
         }
         for child in Self::kids_with(node, cursor) {
-            self.index(child, scope, depth + 1, cursor);
+            self.index(child, kind, scope, depth + 1, cursor);
         }
     }
 

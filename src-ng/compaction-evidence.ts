@@ -19,21 +19,14 @@ function identity(value: unknown): Record<string, EvidenceValue> {
 
 export function compactionEvidence(tool: string, args: Record<string, unknown>, value: unknown, workspace: string): Record<string, EvidenceValue> | undefined {
   const canonical = tool.replace(/^forge_/, 'ff_')
-  const queryEdit = canonical === 'ff_query' && typeof args.reason === 'string' && args.reason.trim().length > 0
-  if (queryEdit) {
-    const rows = record(value).items
-    if (!Array.isArray(rows) || rows.length !== 1) return
-    value = rows[0]
-  }
-  const editing = queryEdit || canonical === 'ff_edit'
-  if (!editing && !['ff_resolve', 'ff_file', 'ff_history', 'ff_rollback'].includes(canonical)) return
+  const editing = canonical === 'ff_edit'
+  if (!editing && canonical !== 'ff_ops') return
   const source = record(value)
   if (source.error || source.ok === false) return
   const action = typeof args.action === 'string' ? args.action
-    : editing ? (args.replace ? 'replace' : 'edit') : tool
-  const request = pick(args, ['action', 'path', 'destination', 'teamTaskId', 'operationId', 'snapshotId',
+    : editing ? 'edit' : tool
+  const request = pick(args, ['cmd', 'action', 'path', 'destination', 'teamTaskId', 'operationId', 'snapshotId',
     'ticket', 'choice', 'batch', 'node', 'detail', 'receiptRef', 'sourceSymbol', 'symbol', 'operation'])
-  if (editing && args.replace) Object.assign(request, pick(args.replace, ['path']))
   if (editing && Array.isArray(args.files)) {
     request.files = args.files.map(file => pick(file, ['path', 'revision']))
     const steps = args.files.length === 1 ? record(args.files[0]).steps : undefined
@@ -71,9 +64,7 @@ export function compactionEvidence(tool: string, args: Record<string, unknown>, 
   if (Object.keys(payload).length) result.payloadPage = pick(payload, ['complete', 'total', 'returned'])
   const batch = source.newBatch ?? source.batch
   const mutation = editing && (action === 'edit' || action === 'replace')
-    || canonical === 'ff_resolve'
-    || canonical === 'ff_file' && ['create', 'copy', 'remove', 'move', 'copy_code', 'move_code'].includes(action)
-    || canonical === 'ff_rollback'
+    || canonical === 'ff_ops'
   return { version: 1, tool, workspace, action, request, result,
     committed: mutation && Number.isSafeInteger(batch) && Number(batch) > 0 && source.dryRun !== true }
 }

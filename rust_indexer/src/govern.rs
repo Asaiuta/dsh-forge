@@ -5,45 +5,18 @@ mod rollback;
 pub use rollback::{rollback, rollback_targets};
 
 use crate::budget::V2Error;
+use crate::dsl::{compile_history, HistoryInput, HistorySpec, LedgerDiff, LedgerView};
 use crate::edit_v2::diff_hunks;
 use crate::ledger::{self, read_ledger, StorePaths};
+use crate::paths::rel_forward;
 use serde_json::{json, Value};
 use std::path::Path;
-
-fn rel_forward(workspace: &str, abs: &str) -> String {
-    let normalized = abs.replace('\\', "/");
-    if workspace.is_empty() {
-        return normalized;
-    }
-    if let Ok(relative) = Path::new(abs).strip_prefix(Path::new(workspace)) {
-        return relative.to_string_lossy().replace('\\', "/");
-    }
-    #[cfg(windows)]
-    {
-        let root = workspace.replace('\\', "/");
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        if normalized
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-        {
-            return normalized[prefix.len()..].to_string();
-        }
-    }
-    normalized
-}
 
 // ---------------------------------------------------------------------------
 // history
 // ---------------------------------------------------------------------------
 
-pub(crate) fn node_address(raw: &str) -> Option<(u64,usize)> {
-    let (batch,node) = raw.strip_prefix('b')?.split_once(":n")?;
-    if !batch.bytes().chain(node.bytes()).all(|b|b.is_ascii_digit()) { return None; }
-    Some((batch.parse().ok().filter(|id|*id>0)?,node.parse().ok()?))
-}
-
 pub fn history(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Error> {
-    let store = ledger::store_for(workspace_root);
     let root_session_id = req
         .get("rootSessionId")
         .and_then(Value::as_str)
@@ -55,102 +28,47 @@ pub fn history(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
                 "retry from the active DSH Agent session",
             )
         })?;
-    let view = req.get("view").map_or(Some("lines"),Value::as_str)
-        .filter(|value|matches!(*value, "lines" | "symbols" | "both"))
-        .ok_or_else(||V2Error::eparam("unknown history view", "choose lines, symbols or both"))?;
-    if req.get("view").is_some() && req.get("batch").is_none() {
-        return Err(V2Error::eparam("history view requires batch", "supply a positive batch number"));
-    }
-    if req.get("batch").is_some_and(|id| id.as_u64().is_none_or(|id|id==0)) {
-        return Err(V2Error::eparam("invalid history batch", "pass a positive batch number"));
-    }
-    let node = req.get("node").map(|v|v.as_str().and_then(node_address)
-        .ok_or_else(|| V2Error::eparam("invalid node", "use b1:n0 for the first file of batch 1"))).transpose()?;
-    // batch=N returns that batch's snapshot diffs instead of a listing.
-    if let Some(batch_id) = req.get("batch").and_then(Value::as_u64) {
-        for key in [
-            "content", "since", "until", "todoId", "projectId",
-            "pathContains",
-            "keyword",
-            "actor",
-            "kind",
-            "limit",
-            "teamId",
-            "teamTaskId",
-            "agentName",
-            "parentAgentName",
-        ] {
-            if req.get(key).is_some() {
-                return Err(V2Error::eparam(
-                    format!("batch is exclusive with listing parameter {key}"),
-                    "use batch alone for snapshot diffs (omit limit and all filters); omit batch to list/filter batches",
-                ));
-            }
-        }
-        if node.is_some_and(|(id,_)|id!=batch_id) {
-            return Err(V2Error::eparam("node belongs to another batch", "use the exact bN:nI address"));
-        }
-        return batch_diff(&store, batch_id, root_session_id, view, node.map(|(_,i)|i));
-    }
-    let since = req["since"].as_u64().unwrap_or(0);
-    let until = req["until"].as_u64().unwrap_or(u64::MAX);
-    if since > until { return Err(V2Error::eparam("since exceeds until", "use inclusive Unix milliseconds")); }
-    if req.get("projectId").is_some() && req.get("todoId").is_none() {
-        return Err(V2Error::eparam("history projectId requires todoId", "select a linked todo"));
-    }
-    let links = req["todoId"].as_u64().map(|id| crate::project::todo_batches(
-        &store,root_session_id,req["projectId"].as_str(),id)).transpose()?;
-    let content = req["content"].as_str();
-    if content.is_some_and(|s|s.is_empty() || s.len()>2048) {
-        return Err(V2Error::eparam("invalid history content", "use a literal substring of 1-2048 bytes"));
-    }
+    let args = req.as_object().ok_or_else(|| {
+        V2Error::eparam("invalid history request", "pass a history request object")
+    })?;
+    let spec = compile_history(args, HistoryInput::Rpc)?;
+    query_history(&spec, workspace_root, root_session_id)
+}
+
+pub(crate) fn query_history(
+    spec: &HistorySpec,
+    workspace_root: &str,
+    root_session_id: &str,
+) -> Result<(Value, String), V2Error> {
+    let list = match spec {
+        HistorySpec::Batch(diff) => return batch_diff(diff, workspace_root, root_session_id),
+        HistorySpec::List(list) => list,
+    };
+    let store = ledger::store_for(workspace_root);
+    let links = list.todo.as_ref().map(|(id, project)| {
+        crate::project::todo_batches(&store, root_session_id, project.as_deref(), *id)
+    }).transpose()?;
+    let content = list.content.as_deref();
+    let node = list.node;
     if !store.ledger_file.try_exists()? {
         return Ok((json!({"items":[],"complete":true,"notes":["no ledger yet for this workspace"]}),
             "no ledger yet for this workspace".to_owned()));
     }
-    let limit = req["limit"].as_u64().unwrap_or(20).clamp(1,100) as usize;
+    let limit = list.limit;
     let filter = ledger::HistoryFilter {
-        path: req
-            .get("pathContains")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        keyword: req
-            .get("keyword")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        actor: req
-            .get("actor")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        team_id: req
-            .get("teamId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        team_task_id: req
-            .get("teamTaskId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        agent_name: req
-            .get("agentName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        parent_agent_name: req
-            .get("parentAgentName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        path: list.path_contains.as_deref(),
+        keyword: list.keyword.as_deref(),
+        actor: list.actor.as_deref(),
+        team_id: list.team_id.as_deref(),
+        team_task_id: list.team_task_id.as_deref(),
+        agent_name: list.agent_name.as_deref(),
+        parent_agent_name: list.parent_agent_name.as_deref(),
         root_session_id: Some(root_session_id),
-        kind: req.get("kind").and_then(Value::as_str),
+        kind: list.kind.as_deref(),
         limit: if content.is_some() { 513 } else { limit+1 },
     };
     let mut batches = ledger::matching_history(&store, &filter, |batch| {
-        (since..=until).contains(&batch.ts) && links.as_ref().is_none_or(|ids|ids.contains(&batch.id))
+        (list.since..=list.until).contains(&batch.ts) && links.as_ref().is_none_or(|ids|ids.contains(&batch.id))
             && node.is_none_or(|(id,i)| batch.id==id && batch.nodes.get(i).is_some_and(|n|filter.path.is_none_or(|p|n.file.contains(p))))
     })?;
     // Only inspect after-images of visible, metadata-matched batches. Never
@@ -216,31 +134,23 @@ pub fn history(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
 }
 
 /// One batch's node diffs (history batch= view), rendered as hunks.
-fn batch_diff(
-    store: &StorePaths,
-    batch_id: u64,
+pub(crate) fn batch_diff(
+    diff: &LedgerDiff,
+    workspace_root: &str,
     root_session_id: &str,
-    view: &str,
-    index: Option<usize>,
 ) -> Result<(Value, String), V2Error> {
-    let batches = read_ledger(store)?;
-    let Some(batch) = batches.iter().find(|b| b.id == batch_id) else {
+    let store = ledger::store_for(workspace_root);
+    let batches = read_ledger(&store)?;
+    let Some(batch) = batches.iter().find(|b| b.id == diff.batch && ledger::visible(b, root_session_id)) else {
         return Err(V2Error::eparam(
-            format!("batch {batch_id} not found"),
-            "use history to list ledger batches",
-        ));
-    };
-    let visible = ledger::visible(batch, root_session_id);
-    if !visible {
-        return Err(V2Error::eparam(
-            format!("batch {batch_id} not found"),
+            format!("batch {} not found", diff.batch),
             "use history to list this session's ledger batches",
         ));
-    }
-    if index.is_some_and(|i| i>=batch.nodes.len()) {
+    };
+    if diff.node.is_some_and(|i| i>=batch.nodes.len()) {
         return Err(V2Error::eparam("node not found", "check the zero-based file number in this batch"));
     }
-    render_selected_diff(store,batch,view,index)
+    render_selected_diff(&store, batch, diff.view, diff.node)
 }
 
 /// Only an absent side (create / remove) represents the empty file. A
@@ -288,7 +198,7 @@ impl DiffPage {
     }
 }
 
-fn render_selected_diff(store: &StorePaths, batch: &ledger::LedgerBatch, view: &str, selected: Option<usize>) -> Result<(Value,String), V2Error> {
+fn render_selected_diff(store: &StorePaths, batch: &ledger::LedgerBatch, view: LedgerView, selected: Option<usize>) -> Result<(Value,String), V2Error> {
     use crate::diff_symbols;
     let mut hunks = Vec::new();
     let mut symbols = Vec::new();
@@ -303,7 +213,7 @@ fn render_selected_diff(store: &StorePaths, batch: &ledger::LedgerBatch, view: &
         let after = match snapshot(store,node.after.as_deref()) {
             Ok(value) => value, Err(why) => { page.skip(&address,&node.file,why); continue; }
         };
-        if view != "lines" {
+        if view != LedgerView::Lines {
             match diff_symbols::compare(&node.file, &before, &after) {
                 Ok(delta) => {
                     changes += delta.total;
@@ -320,7 +230,7 @@ fn render_selected_diff(store: &StorePaths, batch: &ledger::LedgerBatch, view: &
                 Err(why) => page.skip(&address,&node.file,why),
             }
         }
-        if view == "symbols" { continue; }
+        if view == LedgerView::Symbols { continue; }
         if before.len() + after.len() > 4*1024*1024
             || before.lines().take(100_001).count() + after.lines().take(100_001).count() > 100_000 {
             page.skip(&address,&node.file,"lineDiffLimit");
@@ -356,12 +266,12 @@ fn render_selected_diff(store: &StorePaths, batch: &ledger::LedgerBatch, view: &
     if coarse { notes.push("coarse line comparison for large snapshots".to_string()); }
     let total = hunks.len() + symbols.len();
     let mut value = json!({"view":view, "total":total, "complete":!truncated && skipped.is_empty(), "truncated":truncated, "notes":notes, "skipped":skipped});
-    if view != "lines" {
+    if view != LedgerView::Lines {
         value["symbols"] = Value::Array(symbols);
         value["symbolChanges"] = json!(changes);
         if lines.is_empty() && notes.is_empty() { lines.push("No symbol changes in recorded snapshots.".into()); }
     }
-    if view != "symbols" { value["hunks"] = Value::Array(hunks); }
+    if view != LedgerView::Symbols { value["hunks"] = Value::Array(hunks); }
     lines.extend(notes);
     let rendered = lines.join("\n");
     debug_assert!(crate::budget::response_bytes(&value,&rendered)<=crate::budget::PAGE_BYTES);
@@ -412,7 +322,7 @@ pub fn trace(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Err
             "use true to include bounded static IPC/FFI bridge facts",
         ));
     }
-    let (rows, bridge_fact_count, bridge_facts_truncated) = trace_files(&files, workspace_root, include_bridge_facts)?;
+    let (rows, bridge_fact_count, bridge_facts_truncated) = trace_files(&files, workspace_root, include_bridge_facts, None, &mut Default::default())?;
     let mut lines = Vec::new();
     for row in &rows {
         let rel = row["path"].as_str().unwrap_or_default();
@@ -455,10 +365,19 @@ pub fn trace(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Err
     Ok((value, lines.join("\n")))
 }
 
-pub(crate) fn trace_files(files: &[String], workspace_root: &str, include_bridge_facts: bool) -> Result<(Vec<Value>, usize, bool), V2Error> {
+pub(crate) fn trace_files(
+    files: &[String],
+    workspace_root: &str,
+    include_bridge_facts: bool,
+    mut filter: Option<dependencies::BridgeFilter<'_>>,
+    batch: &mut crate::semantic_index::QueryBatch,
+) -> Result<(Vec<Value>, usize, bool), V2Error> {
     let root = Path::new(workspace_root).canonicalize()?;
     let workspace_root = root.to_str().ok_or_else(||V2Error::eparam("invalid workspace path", "use UTF-8 paths"))?;
-    let mut scan = dependencies::Scan::new(&root, files)?;
+    let mut scan = dependencies::Scan::new(&root, files, batch)?;
+    if let Some(filter) = filter.as_mut() {
+        scan.index_names(filter);
+    }
     let mut modules = crate::module_resolver::Modules::for_trace(&root, &scan.files);
     let mut rows = Vec::with_capacity(files.len());
     let mut bridge_fact_count = 0usize;
@@ -471,7 +390,7 @@ pub(crate) fn trace_files(files: &[String], workspace_root: &str, include_bridge
         if from.extension().and_then(|e|e.to_str()).is_some_and(|ext|matches!(ext.to_ascii_lowercase().as_str(),"exe"|"dll"|"node"|"so"|"elf"|"wasm")) {
             let rel=rel_forward(workspace_root,file);
             let mut row=json!({"path":rel,"lang":"binary","imports":[],"partial":false});
-            if include_bridge_facts {
+            if include_bridge_facts && filter.as_ref().is_none_or(|f| f.binary()) {
                 let remaining=BRIDGE_FACT_CAP.saturating_sub(bridge_fact_count).min(dependencies::BRIDGE_FACTS_PER_FILE);
                 let bytes=std::fs::metadata(from)?.len();
                 if remaining==0 || bytes>binary_budget {
@@ -480,11 +399,14 @@ pub(crate) fn trace_files(files: &[String], workspace_root: &str, include_bridge
                     binary_budget-=bytes;
                     match crate::binary::inspect(from,workspace_root,1,Some(remaining),None) {
                         Ok((binary,_))=>{
-                            let exports:Vec<_>=binary["exports"].as_array().into_iter().flatten()
+                            let mut exports:Vec<_>=binary["exports"].as_array().into_iter().flatten()
                                 .filter_map(|item|item["name"].as_str())
                                 .filter(|s|!s.is_empty() && !s.ends_with('…') && !s.starts_with('#'))
                                 .map(|name|json!({"factKind":"ffi","kind":"binary-export","path":rel,"lang":binary["binaryFormat"],"name":name,"revision":binary["revision"]})).collect();
                             bridge_facts_truncated |= binary["exportCount"].as_u64().unwrap_or(0)>exports.len() as u64;
+                            if let Some(key) = filter.as_ref().and_then(|f| f.key) {
+                                exports.retain(|item| item["name"] == key);
+                            }
                             bridge_fact_count+=exports.len();
                             row["bridgeFacts"]=Value::Array(exports);
                         }
@@ -511,7 +433,9 @@ pub(crate) fn trace_files(files: &[String], workspace_root: &str, include_bridge
         let (imports, partial) = input.resolve(workspace_root, from, language, &mut modules);
         let mut row = json!({ "path": rel, "lang": language, "partial": partial });
         if include_bridge_facts {
-            let (sites, clipped) = input.bridge_facts(&rel, &imports, BRIDGE_FACT_CAP.saturating_sub(bridge_fact_count));
+            let (sites, clipped) = input.bridge_facts(
+                &rel, &imports, BRIDGE_FACT_CAP.saturating_sub(bridge_fact_count), filter.as_ref(),
+            );
             bridge_fact_count += sites.len();
             bridge_facts_truncated |= clipped;
             row["bridgeFacts"] = Value::Array(sites);
@@ -689,12 +613,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn rollback_ledger_failure_restores_current_bytes_and_preserves_history() {
+    fn readonly_ledger_blocks_rollback_before_publication_and_preserves_history() {
         let root = temp_ws("rollback-ledger-failure");
         let _pin = pin_data(&root);
         let (batch, _) = seed_history(&root);
         let store = ledger::store_for(root.to_str().unwrap());
         let history_before = std::fs::read(&store.ledger_file).unwrap();
+        let lock = store.dir.join("transaction.lock");
+        let generation = lock.metadata().unwrap().len();
         let permissions = std::fs::metadata(&store.ledger_file).unwrap().permissions();
         let mut readonly = permissions.clone();
         readonly.set_readonly(true);
@@ -705,7 +631,9 @@ mod tests {
         );
         std::fs::set_permissions(&store.ledger_file, permissions).unwrap();
         let error = result.unwrap_err();
-        assert!(error.message.contains("restored 1"), "{error}");
+        assert_eq!(error.code, "ESTOREACCESS", "{error}");
+        assert_eq!(lock.metadata().unwrap().len(), generation);
+        assert!(!store.transaction_file.exists());
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "v3");
         assert_eq!(std::fs::read(&store.ledger_file).unwrap(), history_before);
         let _ = std::fs::remove_dir_all(root);
@@ -748,7 +676,7 @@ mod tests {
         node.before=None;
         node.after=Some(put_blob(&store,b"function live() { return 42 }").unwrap());
         batch.nodes=(0..50).map(|i|ledger::LedgerNode{file:format!("{}-{i}.ts","文".repeat(90)), ..node.clone()}).collect();
-        for view in ["both","lines","symbols"] {
+        for view in [LedgerView::Both, LedgerView::Lines, LedgerView::Symbols] {
             let (result,rendered)=render_selected_diff(&store,&batch,view,None).unwrap();
             assert_eq!(result["truncated"],true);
             assert_eq!(result["complete"],false);
@@ -758,7 +686,7 @@ mod tests {
             node.file="x".repeat(2000);
             node.before=Some("0".repeat(64));
         }
-        let (result,rendered)=render_selected_diff(&store,&batch,"both",None).unwrap();
+        let (result,rendered)=render_selected_diff(&store,&batch,LedgerView::Both,None).unwrap();
         assert_eq!(result["truncated"],true);
         assert_eq!(result["symbols"],json!([]));
         assert_eq!(result["hunks"],json!([]));
@@ -949,7 +877,14 @@ mod tests {
         ];
         for (name, body) in files { std::fs::write(root.join(name), body).unwrap(); }
         let query = |op: &str, args: Value| {
-            crate::query::query(&json!({"root":root,"steps":[{"op":op,"args":args}]}), &mut Default::default()).unwrap().0
+            let pairs: Vec<String> = args
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            let dsl = format!("{op}({})", pairs.join(", "));
+            crate::query::query(&json!({"root":root,"dsl":dsl}), &mut Default::default()).unwrap().0
         };
         let graph = query("graph", json!({"files":files.map(|f|f.0)}));
         let rows = graph["items"].as_array().unwrap();

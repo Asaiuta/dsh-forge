@@ -93,6 +93,16 @@ impl Literals {
     }
 }
 
+pub fn clear_cache() {
+    if let Some(shards) = SHARED.get() {
+        for shard in shards {
+            let mut locked = shard.lock().unwrap_or_else(|e| e.into_inner());
+            locked.files.clear();
+            locked.fifo.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

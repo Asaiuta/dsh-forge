@@ -21,13 +21,14 @@ export interface OperationReceipt {
 }
 const active = new Map<string, { controller: AbortController; record: OperationRecord }>()
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+const OPERATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/
 function stable(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stable)
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, stable(v)]))
   return value
 }
 function coordinate(id: unknown, exec?: ForgeExec, requestedWorkspace?: unknown) {
-  if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(id)) throw new Error('operationId must be 1–80 ASCII letters, digits, _, ., : or -')
+  if (typeof id !== 'string' || !OPERATION_ID_RE.test(id)) throw new Error('operationId must be 1–80 ASCII letters, digits, _, ., : or -')
   const workspace = canonicalWorkspace(typeof requestedWorkspace === 'string' ? requestedWorkspace : workdirOf(exec))
   const actor = exec?.agent?.session?.header?.id
   if (!actor) throw new Error('operationId requires an identified host session')
@@ -35,17 +36,30 @@ function coordinate(id: unknown, exec?: ForgeExec, requestedWorkspace?: unknown)
   const file = path.join(store.dir, 'operations', hash(id) + '.json')
   return { id, actor, workspace, store, file }
 }
-function load(file: string, id: string, actor: string): OperationRecord {
-  const record = JSON.parse(readFileSync(file, 'utf8')) as OperationRecord
+function validateRecord(raw: unknown, id: string, actor: string): OperationRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('operation is corrupt or belongs to another session')
+  const record = raw as OperationRecord
   if (record.version !== 1 || record.id !== id || record.actor !== actor || !/^[a-f0-9]{64}$/.test(record.digest)
     || record.rootSessionId !== undefined && (typeof record.rootSessionId !== 'string' || !record.rootSessionId.trim())) throw new Error('operation is corrupt or belongs to another session')
   return record
 }
-function receipt(record: OperationRecord, context: ReturnType<typeof coordinate>): OperationReceipt {
-  const batches = readLedgerTail(context.store, Number.MAX_SAFE_INTEGER)
-    .filter(b => b.operation?.id === record.id && b.operation.digest === record.digest && b.kind !== 'external').map(b => b.id)
+function load(file: string, id: string, actor: string): OperationRecord {
+  return validateRecord(JSON.parse(readFileSync(file, 'utf8')), id, actor)
+}
+function operationKey(id: string, digest: string): string { return `${id}\0${digest}` }
+function receipt(
+  record: OperationRecord,
+  context: ReturnType<typeof coordinate>,
+  batchesByOperation?: ReadonlyMap<string, number[]>,
+  pendingTransaction?: boolean,
+): OperationReceipt {
+  const batches = batchesByOperation
+    ? [...(batchesByOperation.get(operationKey(record.id, record.digest)) ?? [])]
+    : readLedgerTail(context.store, Number.MAX_SAFE_INTEGER)
+      .filter(b => b.operation?.id === record.id && b.operation.digest === record.digest && b.kind !== 'external').map(b => b.id)
   const result = record.result as Record<string, unknown> | undefined
-  const state = batches.length ? 'committed' : hasPendingTransaction(context.store) ? 'unknown' : record.finishedAt !== undefined
+  const hasPending = pendingTransaction ?? hasPendingTransaction(context.store)
+  const state = batches.length ? 'committed' : hasPending ? 'unknown' : record.finishedAt !== undefined
     ? result?.error || result?.ok === false ? 'rejected' : 'completed'
     : active.has(context.file) ? 'running' : 'unknown'
   return { id: record.id, tool: record.tool, state, startedAt: record.startedAt, ...(record.finishedAt === undefined ? {} : { finishedAt: record.finishedAt }), batches,
@@ -64,12 +78,17 @@ function belongsToRoot(record: OperationRecord, rootSessionId: string): boolean 
 function panelRecord(workspace: string, id: unknown, rootSessionId: string) {
   const context = coordinate(id, { agent: { session: { header: { id: 'forge-operations-http', cwd: workspace } } } }, workspace)
   const stored = JSON.parse(readFileSync(context.file, 'utf8')) as OperationRecord
-  const record = load(context.file, context.id, stored.actor)
+  const record = validateRecord(stored, context.id, stored.actor)
   if (!belongsToRoot(record, rootSessionId)) throw new Error('operation not found in this session')
   return { context, record }
 }
-function panelSummary(context: ReturnType<typeof coordinate>, record: OperationRecord) {
-  return { ...receipt(record, context), actor: record.actor,
+function panelSummary(
+  context: ReturnType<typeof coordinate>,
+  record: OperationRecord,
+  batchesByOperation?: ReadonlyMap<string, number[]>,
+  pendingTransaction?: boolean,
+) {
+  return { ...receipt(record, context, batchesByOperation, pendingTransaction), actor: record.actor,
     ...(record.agentName ? { agentName: record.agentName } : {}),
     ...(record.parentAgentName ? { parentAgentName: record.parentAgentName } : {}),
     active: active.has(context.file),
@@ -79,16 +98,39 @@ function panelSummary(context: ReturnType<typeof coordinate>, record: OperationR
 export function listOperationRecords(workspace: string, rootSessionId: string, cursor?: string, limit = 25) {
   if (!rootSessionId.trim()) throw new Error('session scope is required')
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('limit must be 1–100')
-  const root = canonicalWorkspace(workspace), directory = path.join(storeFor(root).dir, 'operations')
-  const records = existsSync(directory) ? readdirSync(directory, { withFileTypes: true }).filter(e => e.isFile() && /^[a-f0-9]{64}\.json$/.test(e.name)).map(entry => {
-    const record = JSON.parse(readFileSync(path.join(directory, entry.name), 'utf8')) as OperationRecord
-    const context = coordinate(record.id, { agent: { session: { header: { cwd: root, id: record.actor } } } })
-    if (path.basename(context.file) !== entry.name) throw new Error('invalid operation filename')
-    return load(context.file, record.id, record.actor)
-  }).filter(record => !rootSessionId || belongsToRoot(record, rootSessionId)).map(record => {
-    const context = coordinate(record.id, { agent: { session: { header: { cwd: root, id: record.actor } } } })
-    return panelSummary(context, load(context.file, record.id, record.actor))
-  }).sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id)) : []
+  const root = canonicalWorkspace(workspace)
+  const store = storeFor(root)
+  const directory = path.join(store.dir, 'operations')
+  const entries = existsSync(directory)
+    ? readdirSync(directory, { withFileTypes: true }).filter(e => e.isFile() && /^[a-f0-9]{64}\.json$/.test(e.name))
+    : []
+  const records: ReturnType<typeof panelSummary>[] = []
+  if (entries.length > 0) {
+    const batchesByOperation = new Map<string, number[]>()
+    for (const batch of readLedgerTail(store, Number.MAX_SAFE_INTEGER)) {
+      if (batch.kind === 'external' || !batch.operation) continue
+      const key = operationKey(batch.operation.id, batch.operation.digest)
+      const list = batchesByOperation.get(key)
+      if (list) list.push(batch.id)
+      else batchesByOperation.set(key, [batch.id])
+    }
+    const pendingTransaction = hasPendingTransaction(store)
+    for (const entry of entries) {
+      const file = path.join(directory, entry.name)
+      try {
+        const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<OperationRecord>
+        if (typeof raw?.id !== 'string' || !OPERATION_ID_RE.test(raw.id) || typeof raw.actor !== 'string' || !raw.actor) continue
+        if (`${hash(raw.id)}.json` !== entry.name) continue
+        const record = validateRecord(raw, raw.id, raw.actor)
+        if (!belongsToRoot(record, rootSessionId)) continue
+        records.push(panelSummary({ id: record.id, actor: record.actor, workspace: root, store, file }, record, batchesByOperation, pendingTransaction))
+      } catch {
+        // Skip corrupt or partially written operation files instead of failing the whole list.
+        continue
+      }
+    }
+    records.sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id))
+  }
   const snapshot = hash(JSON.stringify([root, rootSessionId, records]))
   let offset = 0
   if (cursor) {
@@ -130,7 +172,7 @@ export async function runOperation(id: unknown, tool: string, args: Record<strin
       const record = load(context.file, context.id, context.actor)
       if (record.digest !== digest) throw new Error('operationId already belongs to a different request; never reuse it for changed arguments')
       const operation = { ...receipt(record, context), replayed: true }
-      if (record.finishedAt === undefined) throw new Error(`operation ${context.id} is ${operation.state}; query ff_history operationId before deciding how to continue`)
+      if (record.finishedAt === undefined) throw new Error(`operation ${context.id} is ${operation.state}; query forge_history operationId before deciding how to continue`)
       return { value: record.result, operation }
     }
     exec?.signal?.throwIfAborted()
@@ -176,7 +218,7 @@ export function operationTool<T extends ToolShape>(definition: T, mutating: (arg
     if (jsonBytes(value) <= OUTPUT_PAGE_BYTES) return value
     const operationReceiptRef = archiveOutputReceipt(storeFor(canonicalWorkspace(workdirOf(exec))), { version: 1, kind: 'tool-receipt', tool: definition.name, value })
     const result: Record<string, unknown> = { operationReceiptRef, receiptComplete: false,
-      note: 'Receipt abbreviated; ff_history detail=receipt receiptRef=operationReceiptRef retrieves the complete frozen result.' }
+      note: 'Receipt abbreviated; forge_history detail=receipt receiptRef=operationReceiptRef retrieves the complete frozen result.' }
     for (const key of ['status', 'ok', 'action', 'batch', 'newBatch', 'revertedBatch', 'ticket', 'dryRun', 'operation']) if (value[key] !== undefined) result[key] = value[key]
     if (typeof value.error === 'string') result.error = outputPreview(value.error) + `; full receipt ${operationReceiptRef}`
     const properties = (definition.output.schema as { properties?: Record<string, { required?: boolean; type?: string }> }).properties ?? {}
@@ -191,12 +233,12 @@ export function operationTool<T extends ToolShape>(definition: T, mutating: (arg
       return value
     }
     if (operationId === undefined) return bound(await call(), exec)
-    if (!mutating(input)) throw new Error('operationId is only supported for mutations; query it through ff_history')
+    if (!mutating(input)) throw new Error('operationId is only supported for mutations; query it through forge_history')
     const { value, operation } = await runOperation(operationId, definition.name, input, exec, call)
     return bound({ ...(value as Record<string, unknown>), operation }, exec)
   }
   return { ...definition, parameters: { ...definition.parameters,
-    operationId: { type: 'string' as const, description: 'Optional retry key for this mutation (1–80 ASCII characters). Reuse with identical arguments; query ff_history operationId if interrupted.' },
+    operationId: { type: 'string' as const, description: 'Optional retry key for this mutation (1–80 ASCII characters). Reuse with identical arguments; query forge_history operationId if interrupted.' },
   }, output: { ...definition.output, schema: { ...definition.output.schema,
     properties: { ...(definition.output.schema as { properties?: object }).properties, operation: OPERATION_SCHEMA,
       operationReceiptRef: { type: 'string' as const }, receiptComplete: { type: 'boolean' as const }, note: { type: 'string' as const },

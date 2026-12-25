@@ -8,7 +8,8 @@ use std::{
 };
 
 const DEFAULT_MAX_FILES: usize = 20;
-const MAX_FILES_CAP: usize = 64;
+pub(crate) const MAX_FILES_CAP: usize = 64;
+pub(crate) const MAX_REPLACEMENTS: u64 = 100_000;
 const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
 
@@ -110,7 +111,7 @@ pub fn resolve(req: &Value, workspace_root: &str) -> Result<ReplacementPlan, V2E
         None | Some(Value::Null) => 100,
         Some(value) => value
             .as_u64()
-            .filter(|value| (1..=100_000).contains(value))
+            .filter(|value| (1..=MAX_REPLACEMENTS).contains(value))
             .ok_or_else(|| {
                 V2Error::eparam(
                     "maxReplacements must be 1..=100000",

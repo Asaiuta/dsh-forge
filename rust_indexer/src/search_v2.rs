@@ -32,8 +32,8 @@ use std::time::SystemTime;
 
 /// Per search mode defaults (spec §1: limit 默认 100，max 500).
 const LIMIT_DEFAULT: u64 = 100;
-const LIMIT_MAX: u64 = 500;
-const CONTEXT_MAX: u64 = 20;
+pub(crate) const LIMIT_MAX: u64 = 500;
+pub(crate) const CONTEXT_MAX: u64 = 20;
 /// Fuzzy coincidence ceiling used by weakNameMatch (src/core.ts).
 const WEAK_MAX_ITEMS: usize = 12;
 const WEAK_SCORE_FLOOR: f64 = 150.0;
@@ -184,16 +184,32 @@ fn walk_entries(start: &Path, parallel: bool) -> WalkEntries {
         // Keep enumeration parallel across directories, and keep the sorted
         // file order stable for pagination and for representative error paths.
         let threads = rayon::current_num_threads().clamp(2, 8);
-        let mut buffers = (0..=threads).map(|_| WalkEntries::default()).collect::<Vec<_>>();
-        let mut slots = buffers.iter_mut();
-        builder.threads(threads).build_parallel().run(|| {
-            let local = slots.next().expect("one initial visitor and one visitor per thread");
-            Box::new(move |entry| { local.record(entry); ignore::WalkState::Continue })
-        });
-        for mut part in buffers {
-            out.files.append(&mut part.files);
-            out.issues.merge(part.issues);
+        let shared = std::sync::Mutex::new(WalkEntries::default());
+        struct LocalVisitor<'a> {
+            local: WalkEntries,
+            shared: &'a std::sync::Mutex<WalkEntries>,
         }
+        impl Drop for LocalVisitor<'_> {
+            fn drop(&mut self) {
+                if self.local.files.is_empty() && self.local.issues.complete() {
+                    return;
+                }
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.files.append(&mut self.local.files);
+                guard.issues.merge(std::mem::take(&mut self.local.issues));
+            }
+        }
+        builder.threads(threads).build_parallel().run(|| {
+            let mut visitor = LocalVisitor {
+                local: WalkEntries::default(),
+                shared: &shared,
+            };
+            Box::new(move |entry| {
+                visitor.local.record(entry);
+                ignore::WalkState::Continue
+            })
+        });
+        out = shared.into_inner().unwrap_or_else(|e| e.into_inner());
         out.files.sort_unstable_by(|l,r| l.0.as_os_str().cmp(r.0.as_os_str()));
     }
     out
@@ -306,29 +322,27 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 /// Score one relative path against the query. Literal occurrences land at
 /// >= 240, exact/prefix basename at 480-610, fuzzy coincidences stay < 150 —
 /// the separation weakNameMatch's floor of 150 relies on.
-fn name_score(rel: &str, query: &str) -> Option<(f64, &'static str)> {
-    let q = query.to_lowercase();
+fn name_score(rel: &str, query_lower: &str, query_chars: f64) -> Option<(f64, &'static str)> {
     let p = rel.to_lowercase();
-    let base = rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_lowercase();
+    let base = p.rsplit(['/', '\\']).next().unwrap_or(&p);
     let base_len = base.chars().count().max(1) as f64;
-    let q_len = q.chars().count() as f64;
-    if base == q {
+    if base == query_lower {
         return Some((610.0, "exact"));
     }
-    if base.starts_with(&q) {
+    if base.starts_with(query_lower) {
         return Some((520.0, "prefix"));
     }
-    if base.contains(&q) {
+    if base.contains(query_lower) {
         return Some((480.0, "contains"));
     }
-    if p.contains(&q) {
+    if p.contains(query_lower) {
         return Some((240.0, "path"));
     }
-    if is_subsequence(&q, &base) {
+    if is_subsequence(query_lower, base) {
         // Subsequence fuzzy is basename-only: a full-path subsequence would
         // match nearly every query somewhere and turn "empty page" (the one
         // state the absence diagnostics can explain) into weak noise.
-        let score = (80.0 + 60.0 * (q_len / base_len)).min(140.0);
+        let score = (80.0 + 60.0 * (query_chars / base_len)).min(140.0);
         return Some((score, "fuzzy"));
     }
     None
@@ -383,30 +397,51 @@ fn escape_literal(needle: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SearchMode {
+    Plain,
+    Regex,
+    Fuzzy,
+}
+
+impl SearchMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Regex => "regex",
+            Self::Fuzzy => "fuzzy",
+        }
+    }
+}
+
 /// The resolved content query. Multi-literal OR is always plain.
+#[derive(Clone, Debug, PartialEq)]
 enum ContentQuery {
-    Single { pattern: String, mode: String },
+    Single { pattern: String, mode: SearchMode },
     Multi { patterns: Vec<String> },
 }
 
 impl ContentQuery {
     fn literals(&self) -> Option<Literals> {
         match self {
-            Self::Single { pattern, mode } if mode == "plain" =>
-                Literals::new([pattern.as_str()], self.case_insensitive()),
-            Self::Multi { patterns } =>
-                Literals::new(patterns.iter().map(String::as_str), self.case_insensitive()),
+            Self::Single {
+                pattern,
+                mode: SearchMode::Plain,
+            } => Literals::new([pattern.as_str()], self.case_insensitive()),
+            Self::Multi { patterns } => {
+                Literals::new(patterns.iter().map(String::as_str), self.case_insensitive())
+            }
             _ => None,
         }
     }
 
     fn regex(&self) -> String {
         match self {
-            ContentQuery::Single { pattern, mode } => match mode.as_str() {
-                "regex" => pattern.clone(),
+            ContentQuery::Single { pattern, mode } => match mode {
+                SearchMode::Regex => pattern.clone(),
                 // The lazy subsequence finds the earliest end for its start.
                 // A later start can yield a tighter, overlapping window.
-                "fuzzy" => {
+                SearchMode::Fuzzy => {
                     let mut out = String::new();
                     for ch in pattern.chars() {
                         if "\\^$.|+()[]{}*?".contains(ch) {
@@ -417,13 +452,17 @@ impl ContentQuery {
                     }
                     out
                 }
-                _ => escape_literal(pattern),
+                SearchMode::Plain => escape_literal(pattern),
             },
             ContentQuery::Multi { patterns } => patterns
                 .iter()
                 .map(|p| {
                     let literal = escape_literal(p);
-                    if smart_case(p) { format!("(?i:{literal})") } else { format!("(?-i:{literal})") }
+                    if smart_case(p) {
+                        format!("(?i:{literal})")
+                    } else {
+                        format!("(?-i:{literal})")
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("|"),
@@ -434,7 +473,9 @@ impl ContentQuery {
     /// each regex branch explicitly sets its own flag, independent of order.
     fn case_insensitive(&self) -> bool {
         match self {
-            ContentQuery::Single { pattern, mode } => mode != "regex" && smart_case(pattern),
+            ContentQuery::Single { pattern, mode } => {
+                *mode != SearchMode::Regex && smart_case(pattern)
+            }
             ContentQuery::Multi { patterns } => patterns.iter().any(|p| smart_case(p)),
         }
     }
@@ -448,7 +489,7 @@ impl ContentQuery {
 
     fn key(&self) -> String {
         match self {
-            ContentQuery::Single { pattern, mode } => format!("{mode}\u{0}{pattern}"),
+            ContentQuery::Single { pattern, mode } => format!("{}\u{0}{pattern}", mode.as_str()),
             ContentQuery::Multi { patterns } => format!("multi\u{0}{}", patterns.join("\u{1}")),
         }
     }
@@ -826,7 +867,7 @@ fn overlay_from(root: &Path, map: Option<&Value>) -> Result<Overlay, V2Error> {
     let mut shadowed = Vec::new();
     let mut issues = ScanIssues::default();
     for key in object.keys() {
-        let abs = crate::query_contract::workspace_scope(root, key)?;
+        let abs = crate::paths::workspace_scope(root, key)?;
         let rel = rel_of(root, &abs);
         shadowed.push(rel.clone());
         match std::fs::metadata(&abs) {
@@ -852,21 +893,57 @@ fn overlay_from(root: &Path, map: Option<&Value>) -> Result<Overlay, V2Error> {
 // Request parsing
 // ---------------------------------------------------------------------------
 
-pub struct SearchRequest {
-    pub what: String,
-    pub root: PathBuf,
-    pub rel: Option<String>,
-    pub globs: Vec<String>,
-    pub query: Option<String>,
-    pub patterns: Option<Vec<String>>,
-    pub mode: String,
-    pub multiline: bool,
-    pub before: u64,
-    pub after: u64,
-    pub output_mode: String,
-    pub limit: u64,
-    pub cursor: Option<String>,
-    pub overlay: Option<Value>,
+#[derive(Clone, Debug, PartialEq)]
+enum SearchTarget {
+    Content(ContentQuery),
+    Name(String),
+    Path,
+}
+
+impl SearchTarget {
+    fn what(&self) -> &'static str {
+        match self {
+            Self::Content(_) => "content",
+            Self::Name(_) => "name",
+            Self::Path => "path",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SearchOutput {
+    Content,
+    FilesWithMatches,
+    Count,
+    Summary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SearchReduction {
+    Count,
+    GroupByPath,
+}
+
+/// The compiled query has no workspace or overlay. Explicit page and output
+/// defaults are significant: only an unpaged source can push down a reduction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchSpec {
+    target: SearchTarget,
+    dir: Option<String>,
+    globs: Vec<String>,
+    multiline: bool,
+    before: u64,
+    after: u64,
+    output: Option<SearchOutput>,
+    limit: Option<u64>,
+    cursor: Option<String>,
+}
+
+struct SearchRequest {
+    root: PathBuf,
+    spec: SearchSpec,
+    overlay: Option<Value>,
 }
 
 fn clamp_u64(
@@ -895,18 +972,220 @@ fn clamp_u64(
     }
 }
 
-pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
-    let what = req
-        .get("what")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if !["name", "path", "content"].contains(&what.as_str()) {
-        return Err(V2Error::eparam(
-            "what must be name, path or content",
-            r#"use search("render", what="name"), files("*.ts") or search("TODO")"#,
-        ));
+impl SearchSpec {
+    pub fn has_cursor_or_limit(&self) -> bool {
+        self.cursor.is_some() || self.limit.is_some()
     }
+
+    pub fn can_reduce(&self) -> bool {
+        matches!(self.target, SearchTarget::Content(_))
+            && self.output.is_none()
+            && !self.has_cursor_or_limit()
+    }
+
+    fn limit(&self) -> usize {
+        self.limit.unwrap_or(LIMIT_DEFAULT) as usize
+    }
+
+    fn output(&self) -> SearchOutput {
+        self.output.unwrap_or(SearchOutput::Content)
+    }
+
+    pub fn paths(
+        dir: Option<String>,
+        globs: Vec<String>,
+        limit: Option<u64>,
+        cursor: Option<String>,
+    ) -> Self {
+        Self {
+            target: SearchTarget::Path,
+            dir,
+            globs,
+            multiline: false,
+            before: 0,
+            after: 0,
+            output: None,
+            limit: limit.map(|n| n.clamp(1, LIMIT_MAX)),
+            cursor,
+        }
+    }
+
+    /// Shared semantic validation for raw search RPC and normalized DSL.
+    pub fn compile(
+        args: &serde_json::Map<String, Value>,
+        what: &str,
+        dir: Option<String>,
+        mut globs: Vec<String>,
+    ) -> Result<Self, V2Error> {
+        let invalid = |message: &str| V2Error::eparam(message, crate::dsl::op_example("search"));
+        if !matches!(what, "content" | "path" | "name") {
+            return Err(invalid("what must be name, path or content"));
+        }
+        let multiline = match args.get("multiline") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(invalid("multiline must be a boolean")),
+        };
+        let pattern = match args.get("pattern") {
+            None => None,
+            Some(Value::String(s)) => Some(if multiline { s.as_str() } else { s.trim() }),
+            _ => return Err(invalid("search pattern must be a string")),
+        };
+        if what != "path" && pattern.is_none_or(str::is_empty) && !args.contains_key("patterns") {
+            return Err(invalid(
+                "pattern is required (or patterns with 2-16 literals)",
+            ));
+        }
+        let mut patterns = Vec::new();
+        if let Some(list) = args.get("patterns") {
+            if pattern.is_some() {
+                return Err(invalid("provide either pattern or patterns, not both"));
+            }
+            if what != "content" {
+                return Err(invalid("multiple literal patterns apply only to content search; use glob for path filters"));
+            }
+            let list = list
+                .as_array()
+                .filter(|list| (2..=16).contains(&list.len()))
+                .ok_or_else(|| {
+                    invalid("patterns requires at least 2 literals and at most 16 patterns")
+                })?;
+            for value in list {
+                let literal = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("search patterns must contain nonblank strings"))?;
+                patterns.push(literal.to_owned());
+            }
+            if args.contains_key("mode") {
+                return Err(invalid("patterns is already literal; drop mode"));
+            }
+        }
+        let pattern = pattern.unwrap_or_default();
+        let requested = args.get("mode");
+        let mode = match requested {
+            None => Some(SearchMode::Plain),
+            Some(v) => match v.as_str() {
+                Some("plain") => Some(SearchMode::Plain),
+                Some("fuzzy") => Some(SearchMode::Fuzzy),
+                Some("regex") => Some(SearchMode::Regex),
+                _ => None,
+            },
+        };
+        let output = args
+            .get("outputMode")
+            .map(|v| {
+                v.as_str()
+                    .and_then(|_| SearchOutput::deserialize(v).ok())
+                    .ok_or(())
+            })
+            .transpose();
+        let mut errors = Vec::new();
+        if mode.is_none() {
+            errors.push("mode must be plain (default), fuzzy or regex");
+        }
+        if output.is_err() {
+            errors.push("outputMode must be content, files_with_matches, count or summary");
+        }
+        let (Some(mode), Ok(output)) = (mode, output) else {
+            return Err(invalid(&errors.join(". ")));
+        };
+        let before = clamp_u64(args.get("before"), 0, 0, CONTEXT_MAX, "before")?;
+        let after = clamp_u64(args.get("after"), 0, 0, CONTEXT_MAX, "after")?;
+        let has_context = before > 0 || after > 0;
+        let tally = output.is_some_and(|o| o != SearchOutput::Content);
+        if what != "content" && (requested.is_some() || multiline || has_context || tally) {
+            return Err(invalid(
+                "mode, multiline, context and outputMode apply to content search only",
+            ));
+        }
+        if multiline && (requested.is_none() || mode == SearchMode::Fuzzy) {
+            return Err(invalid(
+                "multiline requires one pattern with mode plain or regex",
+            ));
+        }
+        let limit = args
+            .get("limit")
+            .map(|value| clamp_u64(Some(value), LIMIT_DEFAULT, 1, LIMIT_MAX, "limit"))
+            .transpose()?;
+        let cursor = args
+            .get("cursor")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("search cursor must be a nonempty string"))
+            })
+            .transpose()?;
+        if tally && has_context {
+            return Err(invalid(
+                "this outputMode returns no lines; drop before and after",
+            ));
+        }
+        if tally && cursor.is_some() {
+            return Err(invalid(
+                "this outputMode answers the whole tree; drop cursor",
+            ));
+        }
+        let target = match what {
+            "path" => {
+                if !pattern.is_empty() {
+                    globs.push(pattern.to_owned());
+                }
+                SearchTarget::Path
+            }
+            "name" => SearchTarget::Name(pattern.to_owned()),
+            _ if !patterns.is_empty() => SearchTarget::Content(ContentQuery::Multi { patterns }),
+            _ => SearchTarget::Content(ContentQuery::Single {
+                pattern: pattern.to_owned(),
+                mode,
+            }),
+        };
+        Ok(Self {
+            target,
+            dir,
+            globs,
+            multiline,
+            before,
+            after,
+            output,
+            limit,
+            cursor,
+        })
+    }
+
+    fn bind(mut self, root: &str, overlay: Option<Value>) -> Result<SearchRequest, V2Error> {
+        let root = PathBuf::from(root.trim());
+        if !root.is_dir() {
+            return Err(V2Error::eio(
+                format!("root not found or not a directory: {}", root.display()),
+                "pass an existing directory",
+            ));
+        }
+        if let Some(dir) = &self.dir {
+            let scope = crate::paths::workspace_scope(&root, dir)?;
+            let rel = scope.strip_prefix(&root).map_err(|_| {
+                V2Error::eparam(
+                    "invalid search scope",
+                    "keep the search inside the workspace",
+                )
+            })?;
+            self.dir = (!rel.as_os_str().is_empty()).then(|| rel.to_string_lossy().into_owned());
+        }
+        Ok(SearchRequest {
+            root,
+            spec: self,
+            overlay,
+        })
+    }
+}
+
+fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
+    let args = req
+        .as_object()
+        .ok_or_else(|| V2Error::eparam("invalid search request", "pass an object"))?;
+    let what = req.get("what").and_then(Value::as_str).unwrap_or("");
     let root = req
         .get("root")
         .and_then(Value::as_str)
@@ -916,195 +1195,18 @@ pub fn parse_request(req: &Value) -> Result<SearchRequest, V2Error> {
                 "root is required (absolute workspace path)",
                 "pass the resolved workspace root",
             )
-        })?
-        .to_string();
-    let root_path = PathBuf::from(root.trim());
-    if !root_path.is_dir() {
-        return Err(V2Error::eio(
-            format!("root not found or not a directory: {}", root.trim()),
-            "pass an existing directory",
-        ));
-    }
-    let rel = req
-        .get("rel")
-        .and_then(Value::as_str)
-        .map(|s| crate::query_contract::workspace_scope(&root_path, s))
-        .transpose()?
-        .map(|scope| scope.strip_prefix(&root_path).expect("workspace_scope returns a rooted path")
-            .to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty());
-    let mut globs: Vec<String> = req
+        })?;
+    let dir = req.get("rel").and_then(Value::as_str).map(str::to_owned);
+    let globs = req
         .get("globs")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let multiline = match req.get("multiline") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        _ => {
-            return Err(V2Error::eparam(
-                "multiline must be a boolean",
-                "use multiline=true or omit it",
-            ))
-        }
-    };
-    if multiline && what != "content" {
-        return Err(V2Error::eparam(
-            "multiline applies only to content search",
-            r#"use search("foo\nbar", mode="plain", multiline=true)"#,
-        ));
-    }
-    let raw_pattern = req.get("pattern").and_then(Value::as_str).unwrap_or("");
-    let pattern = if multiline {
-        raw_pattern.to_string()
-    } else {
-        raw_pattern.trim().to_string()
-    };
-    let patterns: Vec<String> = req
-        .get("patterns")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    // what=path takes its glob in `pattern` and/or `globs`; name/content need
-    // pattern or patterns.
-    let query;
-    if what == "path" {
-        if !pattern.is_empty() && !patterns.is_empty() {
-            return Err(V2Error::eparam(
-                "provide either pattern or patterns, not both",
-                "drop one of them",
-            ));
-        }
-        if !pattern.is_empty() {
-            globs.push(pattern.clone());
-        }
-        query = None;
-    } else {
-        match (pattern.is_empty(), patterns.is_empty()) {
-            (false, false) => {
-                return Err(V2Error::eparam(
-                    "provide either pattern or patterns, not both",
-                    "drop one of them",
-                ))
-            }
-            (false, true) => query = Some(pattern),
-            (true, false) if patterns.len() == 1 => {
-                return Err(V2Error::eparam(
-                    "patterns requires at least 2 literals (use pattern for a single one)",
-                    r#"use search("TODO") for one literal or search(["TODO","FIXME"]) for multiple literals"#,
-                ));
-            }
-            (true, false) if patterns.len() > 16 => {
-                return Err(V2Error::eparam(
-                    "patterns accepts at most 16 patterns",
-                    "narrow the list",
-                ));
-            }
-            (true, false) => query = None,
-            (true, true) => {
-                return Err(V2Error::eparam(
-                    "pattern is required (or patterns with 2-16 literals)",
-                    r#"use search("TODO") or search(["TODO","FIXME"])"#,
-                ));
-            }
-        }
-        if query.is_none() && patterns.is_empty() {
-            return Err(V2Error::eparam(
-                "pattern is required (or patterns with 2-16 literals)",
-                r#"use search("TODO") or search(["TODO","FIXME"])"#,
-            ));
-        }
-    }
-    let requested = req.get("mode").and_then(Value::as_str);
-    let mode = match what.as_str() {
-        "path" => "glob",
-        "name" => "fuzzy",
-        _ => requested.unwrap_or("plain"),
-    };
-    if requested.is_some() && !patterns.is_empty() && what != "path" {
-        return Err(V2Error::eparam(
-            "patterns is already literal; drop mode",
-            r#"omit mode for search(["TODO","FIXME"])"#,
-        ));
-    }
-    let before = clamp_u64(req.get("before"), 0, 0, CONTEXT_MAX, "before")?;
-    let after = clamp_u64(req.get("after"), 0, 0, CONTEXT_MAX, "after")?;
-    let output_mode = req
-        .get("outputMode")
-        .and_then(Value::as_str)
-        .unwrap_or("content")
-        .to_string();
-    let mut invalid = Vec::new();
-    if what == "content" && !matches!(mode, "plain" | "fuzzy" | "regex") {
-        invalid.push("mode must be plain (default), fuzzy or regex");
-    }
-    if !["content", "files_with_matches", "count", "summary"].contains(&output_mode.as_str()) {
-        invalid.push("outputMode must be content, files_with_matches, count or summary");
-    }
-    if !invalid.is_empty() {
-        return Err(V2Error::eparam(
-            invalid.join(". "),
-            r#"use search("TODO", mode="plain", outputMode="content")"#,
-        ));
-    }
-    if what != "content" && (requested.is_some() || before > 0 || after > 0 || output_mode != "content") {
-        return Err(V2Error::eparam(
-            "mode, context and outputMode apply to content search only",
-            r#"use search("render", what="name") for fuzzy names or files("src/*.ts") for paths"#,
-        ));
-    }
-    if multiline && (!patterns.is_empty() || !matches!(requested, Some("plain" | "regex"))) {
-        return Err(V2Error::eparam("multiline requires one pattern with mode plain or regex", r#"use search("foo\nbar", mode="plain", multiline=true)"#));
-    }
-    if output_mode != "content" && (before > 0 || after > 0) {
-        return Err(V2Error::eparam(
-            format!("{output_mode} returns no lines; drop before and after"),
-            "remove the context arguments",
-        ));
-    }
-    let limit = clamp_u64(req.get("limit"), LIMIT_DEFAULT, 1, LIMIT_MAX, "limit")?;
-    let cursor = req
-        .get("cursor")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .filter(|s| !s.is_empty());
-    if cursor.is_some() && output_mode != "content" && what == "content" {
-        return Err(V2Error::eparam(
-            format!("{output_mode} answers the whole tree; drop cursor"),
-            "remove cursor",
-        ));
-    }
-    Ok(SearchRequest {
-        what,
-        root: root_path,
-        rel,
-        globs,
-        query,
-        patterns: if patterns.is_empty() {
-            None
-        } else {
-            Some(patterns)
-        },
-        mode: mode.into(),
-        multiline,
-        before,
-        after,
-        output_mode,
-        limit,
-        cursor,
-        overlay: req.get("overlay").filter(|v| !v.is_null()).cloned(),
-    })
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let overlay = req.get("overlay").filter(|v| !v.is_null()).cloned();
+    SearchSpec::compile(args, what, dir, globs)?.bind(root, overlay)
 }
 
 fn start_dir(root: &Path, rel: &Option<String>) -> PathBuf {
@@ -1118,15 +1220,15 @@ fn start_dir(root: &Path, rel: &Option<String>) -> PathBuf {
 fn cursor_key(req: &SearchRequest, query_key: &str) -> String {
     let identity = json!([
         req.root.to_string_lossy(),
-        req.rel,
-        req.globs,
+        req.spec.dir,
+        req.spec.globs,
         query_key,
-        req.before,
-        req.after,
-        req.output_mode,
-        req.limit,
-        req.what,
-        req.multiline,
+        req.spec.before,
+        req.spec.after,
+        req.spec.output(),
+        req.spec.limit(),
+        req.spec.target.what(),
+        req.spec.multiline,
     ]);
     sha256_hex(serde_json::to_string(&identity).unwrap().as_bytes())
 }
@@ -1354,6 +1456,7 @@ fn capped_note(capped_files: &[String], omitted: u64, multiline: bool) -> Option
 /// Content search with four output modes, cursor pagination and overlay merge.
 fn search_content(
     req: &SearchRequest,
+    query: &ContentQuery,
     root: &Path,
     files: &[(PathBuf, SystemTime)],
     matchers: &[(GlobMatcher, bool, bool)],
@@ -1361,11 +1464,10 @@ fn search_content(
     cursors: &mut CursorStore,
     grouped: bool,
 ) -> Result<(Value, String), V2Error> {
-    let query = content_query(req);
     let regex_src = query.regex();
     let matcher = grep_regex::RegexMatcherBuilder::new()
         .case_insensitive(query.case_insensitive())
-        .multi_line(req.multiline)
+        .multi_line(req.spec.multiline)
         .build(&regex_src)
         .map_err(|e| {
             V2Error::eparam(
@@ -1375,13 +1477,13 @@ fn search_content(
         })?;
 
     let mut overlay = overlay_from(root, req.overlay.as_ref())?;
-    let start = start_dir(root, &req.rel);
+    let start = start_dir(root, &req.spec.dir);
     overlay.files.retain(|(_, file)| file.starts_with(&start));
     // Fuzzy-only coincidence guard (see FuzzyGuard): a subsequence match may
     // not span more than 4× the pattern inside its line, and very long lines
     // are skipped outright. plain/regex search long lines untouched.
-    let guard = match &query {
-        ContentQuery::Single { pattern, mode } if mode == "fuzzy" => fuzzy_guard_for(pattern),
+    let guard = match query {
+        ContentQuery::Single { pattern, mode: SearchMode::Fuzzy } => fuzzy_guard_for(pattern),
         _ => None,
     };
     // Verified bitmaps currently save little on I/O-bound trees. Retain
@@ -1397,11 +1499,11 @@ fn search_content(
         matchers,
         &overlay,
         &matcher,
-        req.before,
-        req.after,
+        req.spec.before,
+        req.spec.after,
         guard,
-        req.output_mode == "content",
-        req.multiline,
+        req.spec.output() == SearchOutput::Content,
+        req.spec.multiline,
         walk_issues,
         literals.as_ref(),
     );
@@ -1416,7 +1518,7 @@ fn search_content(
         scan.facts.apply(&mut value,true,false);
         return Ok((value,String::new()));
     }
-    if req.output_mode != "content" {
+    if req.spec.output() != SearchOutput::Content {
         return Ok(tally_page(req, &scan));
     }
 
@@ -1449,21 +1551,21 @@ fn search_content(
     if let Some(note) = capped_note(
         &scan.capped_files,
         scan.facts.display_omitted,
-        req.multiline,
+        req.spec.multiline,
     ) {
         notes.push(note);
     }
-    if req.multiline {
+    if req.spec.multiline {
         notes.push("multiline counts non-overlapping matches; line/col and endLine/endCol delimit exact bytes (1-based lines, 0-based byte columns, exclusive end); text is a UTF-8 excerpt".into());
     }
     if scan.facts.display_clipped > 0 {
         notes.push(format!("{} match/context excerpt(s) clipped for display; full matches remain counted, use their coordinates with forge_query read", scan.facts.display_clipped));
     }
-    if scan.facts.display_omitted > 0 || items.len() > req.limit as usize {
+    if scan.facts.display_omitted > 0 || items.len() > req.spec.limit() {
         notes.push(format!(
             "{}; counts cover all scanned {}, not just this page",
             scan.facts.total_note(),
-            if req.multiline {
+            if req.spec.multiline {
                 "non-overlapping matches"
             } else {
                 "matching lines"
@@ -1508,7 +1610,7 @@ fn content_page(
         }
         text
     };
-    let candidates = &items[..(req.limit as usize).min(items.len())];
+    let candidates = &items[..req.spec.limit().min(items.len())];
     let take = output_fit(candidates, render, PAGE_BYTES);
     if take == 0 && !items.is_empty() {
         return Err(V2Error::epage(
@@ -1538,12 +1640,12 @@ fn content_page(
 /// "no matches": an empty list is a real answer here.
 fn tally_page(req: &SearchRequest, scan: &FullScan) -> (Value, String) {
     let mut notes: Vec<String> = scan.facts.issues.note().into_iter().collect();
-    if req.multiline {
+    if req.spec.multiline {
         notes.push("multiline totals count non-overlapping matches, not matching lines".into());
     }
     let total_matched = scan.total_matched;
     let files_matched = scan.counts.len();
-    if req.output_mode == "summary" {
+    if req.spec.output() == SearchOutput::Summary {
         notes.push(scan.facts.total_note());
         let rendered = notes
             .iter()
@@ -1551,12 +1653,12 @@ fn tally_page(req: &SearchRequest, scan: &FullScan) -> (Value, String) {
             .collect::<Vec<_>>()
             .join("\n");
         // Tally modes carry no items key at all: the totals are the value.
-        let mut value = json!({ "outputMode": req.output_mode, "notes": notes });
+        let mut value = json!({ "outputMode": req.spec.output(), "notes": notes });
         scan.facts.apply(&mut value, true, false);
         return (value, rendered);
     }
-    let body = match req.output_mode.as_str() {
-        "files_with_matches" => scan
+    let body = match req.spec.output() {
+        SearchOutput::FilesWithMatches => scan
             .counts
             .iter()
             .map(|(f, _)| f.clone())
@@ -1600,7 +1702,7 @@ fn tally_page(req: &SearchRequest, scan: &FullScan) -> (Value, String) {
     } else {
         lines.push(kept.clone());
     }
-    if req.output_mode == "count" {
+    if req.spec.output() == SearchOutput::Count {
         lines.push(footer);
     }
     let rendered = lines.join("\n");
@@ -1610,11 +1712,11 @@ fn tally_page(req: &SearchRequest, scan: &FullScan) -> (Value, String) {
     let mut value = json!({
         "totalMatched": total_matched,
         "filesMatched": files_matched,
-        "outputMode": req.output_mode,
+        "outputMode": req.spec.output(),
         "notes": notes,
     });
     scan.facts.apply(&mut value, !cut, cut);
-    if req.output_mode == "files_with_matches" {
+    if req.spec.output() == SearchOutput::FilesWithMatches {
         let files: Vec<&str> = kept.split('\n').filter(|l| !l.is_empty()).collect();
         value
             .as_object_mut()
@@ -1643,31 +1745,66 @@ fn tally_page(req: &SearchRequest, scan: &FullScan) -> (Value, String) {
 
 /// Entry point: parse, dispatch, paginate.
 pub fn search(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
-    query_search(req, cursors, false)
+    execute_search(parse_request(req)?, cursors, false)
 }
 
-/// Whole-scan groups stay in the bounded pipeline. Standalone search pages
-/// still use the ordinary display budget and never receive this flag via RPC.
-pub fn query_search(req:&Value, cursors:&mut CursorStore, grouped:bool) -> Result<(Value,String), V2Error> {
-    let req = parse_request(req)?;
+/// Only the bounded pipeline can request whole-scan reductions, never raw RPC.
+pub fn query_search(
+    mut spec: SearchSpec,
+    root: &str,
+    cursors: &mut CursorStore,
+    reduction: Option<SearchReduction>,
+) -> Result<(Value, String), V2Error> {
+    if let Some(reduction) = reduction {
+        spec.before = 0;
+        spec.after = 0;
+        spec.output = Some(match reduction {
+            SearchReduction::Count => SearchOutput::Summary,
+            SearchReduction::GroupByPath => SearchOutput::Count,
+        });
+    }
+    execute_search(
+        spec.bind(root, None)?,
+        cursors,
+        reduction == Some(SearchReduction::GroupByPath),
+    )
+}
+
+fn execute_search(
+    req: SearchRequest,
+    cursors: &mut CursorStore,
+    grouped: bool,
+) -> Result<(Value, String), V2Error> {
     let (mut value, rendered) = search_page(&req, cursors, grouped)?;
-    value["mode"] = json!(req.mode);
-    if req.what == "content" {
-        value["caseMode"] = json!(match (&req.patterns, req.mode.as_str()) {
-            (Some(_), _) => "smart-per-literal",
-            (_, "regex") => "regex",
-            _ if smart_case(req.query.as_deref().unwrap_or_default()) => "insensitive",
+    value["mode"] = json!(match &req.spec.target {
+        SearchTarget::Name(_) => "fuzzy",
+        SearchTarget::Path => "glob",
+        SearchTarget::Content(ContentQuery::Multi { .. }) => "plain",
+        SearchTarget::Content(ContentQuery::Single { mode, .. }) => mode.as_str(),
+    });
+    if let SearchTarget::Content(query) = &req.spec.target {
+        value["caseMode"] = json!(match query {
+            ContentQuery::Multi { .. } => "smart-per-literal",
+            ContentQuery::Single {
+                mode: SearchMode::Regex,
+                ..
+            } => "regex",
+            _ if query.case_insensitive() => "insensitive",
             _ => "sensitive",
         });
     }
     Ok((value, rendered))
 }
 
-fn search_page(req: &SearchRequest, cursors: &mut CursorStore, grouped:bool) -> Result<(Value, String), V2Error> {
+fn search_page(
+    req: &SearchRequest,
+    cursors: &mut CursorStore,
+    grouped: bool,
+) -> Result<(Value, String), V2Error> {
     let root = req.root.clone();
 
     // Continuations consume stored result pages before any filesystem walk.
-    if let Some(id) = &req.cursor {
+    if let Some(id) = &req.spec.cursor {
         let key = search_cursor_key(req);
         let payload = cursors.take(id, &key)?;
         let notes: Vec<String> = payload["notes"]
@@ -1682,7 +1819,7 @@ fn search_page(req: &SearchRequest, cursors: &mut CursorStore, grouped:bool) -> 
         let facts: ScanFacts = serde_json::from_value(payload["facts"].clone()).map_err(|_| {
             V2Error::ecursor("search cursor is missing scan facts", "restart the search")
         })?;
-        if req.what != "content" {
+        if !matches!(req.spec.target, SearchTarget::Content(_)) {
             let items = payload["items"].as_array().cloned().unwrap_or_default();
             let total = payload["totalMatched"]
                 .as_u64()
@@ -1716,55 +1853,66 @@ fn search_page(req: &SearchRequest, cursors: &mut CursorStore, grouped:bool) -> 
         return content_page(req, &items, notes, &facts, key, cursors);
     }
 
-    let start = start_dir(&root, &req.rel);
-    let matchers = glob_filters(&req.globs)?;
+    let start = start_dir(&root, &req.spec.dir);
+    let matchers = glob_filters(&req.spec.globs)?;
     let mode = std::env::var("DSH_FORGE_SEARCH_INDEX").unwrap_or_default();
-    let indexed_candidates = if req.what == "content" && req.rel.is_none() && mode != "off" {
-        let q = content_query(req);
-        let terms: Vec<&str> = match &q {
-            ContentQuery::Single { pattern, mode } if mode == "plain" => vec![pattern.as_str()],
-            ContentQuery::Multi { patterns } => patterns.iter().map(String::as_str).collect(),
-            _ => Vec::new(),
-        };
-        crate::workspace_index::candidate_files(&root.to_string_lossy(), &terms, q.case_insensitive())
-    } else {
-        None
+    let indexed_candidates = match &req.spec.target {
+        SearchTarget::Content(query) if req.spec.dir.is_none() && mode != "off" => {
+            let terms: Vec<&str> = match query {
+                ContentQuery::Single {
+                    pattern,
+                    mode: SearchMode::Plain,
+                } => vec![pattern.as_str()],
+                ContentQuery::Multi { patterns } => patterns.iter().map(String::as_str).collect(),
+                _ => Vec::new(),
+            };
+            crate::workspace_index::candidate_files(
+                &root.to_string_lossy(),
+                &terms,
+                query.case_insensitive(),
+            )
+        }
+        _ => None,
     };
     let mut files = match indexed_candidates {
         Some(paths) => WalkEntries {
-            files: paths.into_iter().map(|p| (p, SystemTime::UNIX_EPOCH)).collect(),
+            files: paths
+                .into_iter()
+                .map(|p| (p, SystemTime::UNIX_EPOCH))
+                .collect(),
             issues: ScanIssues::default(),
         },
         None => adaptive_walk(&start, &mode),
     };
-    if req.what == "name" && !matchers.is_empty() {
-        files.files.retain(|(file,_)|glob_keeps(&matchers, &rel_of(&root, file), file));
+    if matches!(req.spec.target, SearchTarget::Name(_)) && !matchers.is_empty() {
+        files
+            .files
+            .retain(|(file, _)| glob_keeps(&matchers, &rel_of(&root, file), file));
     }
-    match req.what.as_str() {
-        "name" => search_name(req, &root, &files.files, &files.issues, cursors),
-        "path" => search_path(req, &root, &files.files, &files.issues, cursors),
-        _ => search_content(req, &root, &files.files, &matchers, &files.issues, cursors, grouped),
+    match &req.spec.target {
+        SearchTarget::Name(pattern) => {
+            search_name(req, pattern, &root, &files.files, &files.issues, cursors)
+        }
+        SearchTarget::Path => search_path(req, &root, &files.files, &files.issues, cursors),
+        SearchTarget::Content(query) => search_content(
+            req,
+            query,
+            &root,
+            &files.files,
+            &matchers,
+            &files.issues,
+            cursors,
+            grouped,
+        ),
     }
 }
 
 fn search_cursor_key(req: &SearchRequest) -> String {
-    let query = if req.what == "content" {
-        content_query(req).key()
-    } else {
-        req.query.clone().unwrap_or_default()
-    };
-    cursor_key(req, &query)
-}
-
-/// The scan, index prefilter and continuation all use the same resolved mode.
-fn content_query(req: &SearchRequest) -> ContentQuery {
-    if let Some(patterns) = &req.patterns {
-        return ContentQuery::Multi {
-            patterns: patterns.clone(),
-        };
+    match &req.spec.target {
+        SearchTarget::Content(query) => cursor_key(req, &query.key()),
+        SearchTarget::Name(pattern) => cursor_key(req, pattern),
+        SearchTarget::Path => cursor_key(req, ""),
     }
-    let pattern = req.query.clone().unwrap_or_default();
-    ContentQuery::Single { pattern, mode: req.mode.clone() }
 }
 
 /// Character-overlap score for the no-subsequence fallback: the share of the
@@ -1810,16 +1958,18 @@ fn weak_note_text(pattern: &str) -> String {
 /// Fuzzy file-name search with weak-match annotation.
 fn search_name(
     req: &SearchRequest,
+    pattern: &str,
     root: &Path,
     files: &[(PathBuf, SystemTime)],
     issues: &ScanIssues,
     cursors: &mut CursorStore,
 ) -> Result<(Value, String), V2Error> {
-    let pattern = req.query.clone().unwrap_or_default();
+    let pattern_lower = pattern.to_lowercase();
+    let pattern_chars = pattern_lower.chars().count() as f64;
     let mut rows: Vec<(String, f64, &'static str)> = Vec::new();
     for (file, _) in files {
         let rel = rel_of(root, file);
-        if let Some((score, kind)) = name_score(&rel, &pattern) {
+        if let Some((score, kind)) = name_score(&rel, &pattern_lower, pattern_chars) {
             rows.push((rel, score, kind));
         }
     }
@@ -1838,7 +1988,7 @@ fn search_name(
         fallback = true;
         for (file, _) in files {
             let rel = rel_of(root, file);
-            if let Some(score) = overlap_score(&rel, &pattern) {
+            if let Some(score) = overlap_score(&rel, pattern) {
                 rows.push((rel, score, "overlap"));
             }
         }
@@ -1858,7 +2008,7 @@ fn search_name(
         display_omitted,
         ..ScanFacts::default()
     };
-    let take = (req.limit as usize).min(rows.len());
+    let take = req.spec.limit().min(rows.len());
     let kept = &rows[..take];
 
     let mut notes: Vec<String> = Vec::new();
@@ -1890,8 +2040,8 @@ fn search_name(
                 GLOB_LOOKING_PATTERN_NOTE.to_string(),
             );
         }
-        let walk = absence::walk_for_name(root, &absence::literal_needle(&pattern));
-        if let Some(note) = absence::explain_absence(root, &pattern, Some(&walk)) {
+        let walk = absence::walk_for_name(root, &absence::literal_needle(pattern));
+        if let Some(note) = absence::explain_absence(root, pattern, Some(&walk)) {
             push_note(&mut notes, &mut header, note);
         }
         notes.push(
@@ -1908,20 +2058,20 @@ fn search_name(
     }
     if fallback
         || weak_name_match(
-            &pattern,
+            pattern,
             &kept
                 .iter()
                 .map(|(p, s, _)| (p.clone(), *s))
                 .collect::<Vec<_>>(),
         )
     {
-        push_note(&mut notes, &mut header, weak_note_text(&pattern));
+        push_note(&mut notes, &mut header, weak_note_text(pattern));
         // A weak page runs the absence walk too: a directory named like the
         // needle is the evidence that fixes the call (old ff_find behavior).
-        let needle = absence::literal_needle(&pattern);
+        let needle = absence::literal_needle(pattern);
         if !needle.is_empty() {
             let walk = absence::walk_for_name(root, &needle);
-            if let Some(note) = absence::explain_absence(root, &pattern, Some(&walk)) {
+            if let Some(note) = absence::explain_absence(root, pattern, Some(&walk)) {
                 push_note(&mut notes, &mut header, note);
             }
         }
@@ -1948,7 +2098,7 @@ fn search_path(
     issues: &ScanIssues,
     cursors: &mut CursorStore,
 ) -> Result<(Value, String), V2Error> {
-    let matchers = glob_filters(&req.globs)?;
+    let matchers = glob_filters(&req.spec.globs)?;
     let mut rels: Vec<(String, SystemTime)> = Vec::new();
     for (file, modified) in files {
         let rel = rel_of(root, file);
@@ -1973,7 +2123,7 @@ fn search_path(
     let kept: Vec<String> = rels.iter().map(|(rel, _)| rel.clone()).collect();
     let mut header: Vec<String> = notes.iter().map(|note| format!("[{note}]")).collect();
     if kept.is_empty() {
-        let needle = req
+        let needle = req.spec
             .globs
             .iter()
             .map(|g| absence::literal_needle(g))
@@ -2021,7 +2171,7 @@ fn listing_page(
         })
         .collect();
     let render = |slice: &[Value]| {
-        if req.what == "name" {
+        if matches!(req.spec.target, SearchTarget::Name(_)) {
             let rows: Vec<FindItem> = slice
                 .iter()
                 .map(|item| FindItem {
@@ -2041,7 +2191,7 @@ fn listing_page(
         }
     };
     let reserve = continuation_footer("forge_c18446744073709551615");
-    let candidates = &items[..(req.limit as usize).min(items.len())];
+    let candidates = &items[..req.spec.limit().min(items.len())];
     let take = output_fit(
         candidates,
         |slice| {

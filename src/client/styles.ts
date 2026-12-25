@@ -36,7 +36,7 @@ button.dfg-info:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dfg-root :is(button,input):focus-visible{outline:2px solid var(--dsw-alias-label-secondary);outline-offset:2px}
 .dfg-status{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
 .dfg-error{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary)}
-.dfg-ledger{display:flex;flex-direction:column;gap:8px;padding:12px 14px;font-size:12px;color:var(--dsw-alias-label-primary)}
+.dfg-ledger{display:flex;flex-direction:column;gap:8px;padding:12px 14px;font-size:12px;font-family:inherit;line-height:1.5;color:var(--dsw-alias-label-primary);container-type:inline-size;flex:1 1 0%;width:100%;height:100%;min-height:0;min-width:0;max-height:100%;box-sizing:border-box;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain;scrollbar-gutter:stable;--dfg-ok:#4caf7d;--dfg-warn:#e0a84a;--dfg-danger:#e57373;--dfg-info:#b388ff;--dfg-accent:var(--dsw-alias-button-primary-fill,#4a90e2);--dfg-hover:var(--dsw-alias-interactive-bg-hover,#8882);--dfg-surface:var(--dsw-alias-bg-layer-2,#8881)}
 .dfg-ledger-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .dfg-ledger-count{font-size:12px;color:var(--dsw-alias-label-secondary)}
 .dfg-ledger-path{margin:0;font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -44,14 +44,13 @@ button.dfg-info:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dfg-link{font:inherit;font-size:12px;color:var(--dsw-alias-label-secondary);background:none;border:0;padding:0;cursor:pointer}
 .dfg-link:disabled{opacity:.5;cursor:default}
 .dfg-badge{font-size:11px;padding:0 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}
-.dfg-node{display:flex;flex-direction:column;gap:4px}
+.dfg-node{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:12px}
 .dfg-node-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
 .dfg-node-file{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dfg-diff{margin:0;padding:8px;border-radius:var(--radius-lg,10px);background:var(--dsw-alias-bg-layer-2);font-family:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:11px;line-height:1.5;white-space:pre;overflow:auto;max-height:360px}
-.dfg-add{color:var(--dsw-alias-label-primary)}
-.dfg-del{color:var(--dsw-alias-label-tertiary)}
+.dfg-add{color:var(--dsw-alias-label-primary);background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent)}
+.dfg-del{color:var(--dsw-alias-label-tertiary);text-decoration:line-through}
 .dfg-hunk{color:var(--dsw-alias-label-tertiary)}
-.dfg-ledger{font-family:inherit;line-height:1.5;container-type:inline-size;gap:8px;flex:1 1 0%;width:100%;height:100%;min-height:0;min-width:0;max-height:100%;box-sizing:border-box;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain;scrollbar-gutter:stable}
 .dfg-ledger>*{flex-shrink:0}
 .dfg-current-panel,.dfg-plan{display:flex;flex-direction:column;min-width:0;gap:10px}
 .dfg-ledger[data-view=git]>.dfg-current-panel{min-height:0;flex:1 1 0%}
@@ -216,9 +215,6 @@ button.dfg-info:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dfg-ledger p{margin:0}
 .dfg-ledger ul{margin:0;padding-left:20px}
 .dfg-break{overflow-wrap:anywhere;max-width:75ch}
-.dfg-node{gap:8px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:12px}
-.dfg-add{background:color-mix(in srgb,var(--dsw-alias-label-primary) 8%,transparent)}
-.dfg-del{text-decoration:line-through}
 .dfg-scope{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
 .dfg-snapshot,.dfg-snapshot-side{display:flex;flex-direction:column;gap:8px;min-width:0}
 .dfg-snapshot-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
@@ -229,8 +225,6 @@ button.dfg-info:hover{background:var(--dsw-alias-interactive-bg-hover)}
 
 /* ---------- 视觉语言：语义色与结构性装饰 ---------- */
 /* 绿/橙/红/紫与参考实现同一组，明暗背景下均可读；本体沿用宿主字体与间距。 */
-.dfg-ledger{--dfg-ok:#4caf7d;--dfg-warn:#e0a84a;--dfg-danger:#e57373;--dfg-info:#b388ff;--dfg-accent:var(--dsw-alias-button-primary-fill,#4a90e2);--dfg-hover:var(--dsw-alias-interactive-bg-hover,#8882);--dfg-surface:var(--dsw-alias-bg-layer-2,#8881)}
-
 .dfg-ledger-overview{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary)}
 .dfg-last-activity{margin-left:auto}
 .dfg-history-search{display:flex;flex-direction:column;gap:6px}

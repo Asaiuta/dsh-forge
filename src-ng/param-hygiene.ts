@@ -30,8 +30,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function schemaAllowsNull(schema: JsonSchemaNode): boolean {
   if (schema.type === 'null' || schema.const === null || schema.enum?.includes(null)) return true
   if (schema.oneOf?.some(schemaAllowsNull)) return true
-  // An annotation-only schema accepts every JSON value, including null.
-  return schema.type === undefined && schema.oneOf === undefined
+  // Only an unconstrained annotation-only schema accepts every JSON value, including null.
+  return schema.type === undefined && schema.oneOf === undefined && schema.enum === undefined && schema.const === undefined
 }
 
 /**
@@ -86,19 +86,23 @@ function cleanOptionalNulls(input: unknown, schema: JsonSchemaNode): unknown {
 }
 
 function cleanArgs(input: Record<string, unknown>, schema: JsonSchemaNode, hygiene?: ArgHygiene): Record<string, unknown> {
-  const args = { ...input }
+  let next: Record<string, unknown> | undefined
   const required = new Set(schema.required ?? [])
   const keep = new Set([...(hygiene?.keepEmpty ?? []), ...(hygiene?.keepEmptyWhen?.(input) ?? [])])
   const zero = new Set(hygiene?.zeroMeansAbsent ?? [])
-  for (const key of Object.keys(args)) {
+  for (const key of Object.keys(input)) {
     if (!Object.hasOwn(schema.properties ?? {}, key) || required.has(key) || keep.has(key)) continue
-    if (zero.has(key) && args[key] === 0) {
-      delete args[key]
+    if (zero.has(key) && input[key] === 0) {
+      next ??= { ...input }
+      delete next[key]
       continue
     }
-    if (isEmptyArg(args[key])) delete args[key]
+    if (isEmptyArg(input[key])) {
+      next ??= { ...input }
+      delete next[key]
+    }
   }
-  return args
+  return next ?? input
 }
 
 /**

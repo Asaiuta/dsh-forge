@@ -1,27 +1,58 @@
 /** Native read projection backed by exact evidence in the current provider request. */
 import type { ToolDefinition, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import { isSingleReadQuery, parseQueryDsl } from './query-dsl.ts'
 
 type Data = Record<string, any>
-type Agent = { session: { id?: string; surface?: { contentGeneration?: unknown } } }
-type Entry = { args: string; workspace: string; body: string; callId: string; messageId?: string; published: boolean; bytes: number; epoch: number }
+type Agent = { session: { id?: string; header?: { id?: string; cwd?: string }; surface?: { contentGeneration?: unknown } } }
+interface StoredItem {
+  path: string
+  revision: string
+  revHandle?: string
+  startLine?: number
+  endLine?: number
+  complete?: boolean
+  displayTruncated?: boolean
+  offset?: number
+  end?: number
+  total?: number
+  view?: string
+  format?: string
+  text: string
+}
+type Entry = {
+  args: string
+  workspace: string
+  body: string
+  callId: string
+  messageId?: string
+  published: boolean
+  bytes: number
+  epoch: number
+  items: StoredItem[]
+}
 type State = { agent: Agent; session: Agent['session']; generation: number; epoch: number; entries: Map<unknown, Entry>; proof: Map<Entry, string> }
 export interface ReadDedupHost {
   on?(event: string, listener: (...args: any[]) => any, options?: { global?: boolean }): (() => void) | void
 }
+
 const MAX_AGENTS = 16, MAX_ENTRIES = 32, MAX_BYTES = 2 * 1024 * 1024
+const HARMLESS_TOOLS = new Set<string>([
+  'forge_query',
+  'todo_write', 'list_agents', 'wait_agent', 'send_message', 'get_goal',
+  'ops_inspect_local_file', 'ops_read_files',
+  'ops_read_pdf', 'ops_read_docx', 'ops_read_table', 'ops_glob', 'ops_grep',
+  'ops_stat', 'ops_diff', 'ops_status', 'ops_discover_tools',
+])
 const data = (value: unknown): Data | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Data : undefined
 const encoded = (value: unknown): string => Array.isArray(value) ? `[${value.map(encoded).join(',')}]`
   : data(value) ? `{${Object.keys(value as object).sort().map(key => `${JSON.stringify(key)}:${encoded((value as Data)[key])}`).join(',')}}`
     : JSON.stringify(value) ?? 'undefined'
 const textContent = (body: string) => [{ type: 'text' as const, text: body }]
+const sessionIdOf = (session: Agent['session'] | undefined): string | undefined => session?.id ?? session?.header?.id
+
 function canonicalQueryArgs(value: unknown): Data | undefined {
   const raw = data(value)
-  if (!raw || typeof raw.query !== 'string') return
-  const out: Data = { query: raw.query }
-  if (typeof raw.reason === 'string' && raw.reason.trim() !== '') out.reason = raw.reason
-  if (typeof raw.teamTaskId === 'string' && raw.teamTaskId.trim() !== '') out.teamTaskId = raw.teamTaskId
-  return out
+  if (!raw || typeof raw.q !== 'string') return
+  return { q: raw.q }
 }
 function generation(agent: Agent): number | undefined {
   try {
@@ -33,6 +64,13 @@ function bodyOf(content: unknown): string | undefined {
   if (!Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text' || typeof content[0].text !== 'string') return
   const block = content[0]
   return Object.keys(block).length === 2 ? block.text : undefined
+}
+
+function isDirectReadValue(value: Data): boolean {
+  const sources = value.sources
+  if (!Array.isArray(sources) || sources.length !== 1) return false
+  const first = data(sources[0])
+  return first?.op === 'read' && first?.directRead === true
 }
 
 /** Only one model-authored call followed by its one durable result can prove visibility. */
@@ -58,32 +96,142 @@ function visible(options: Data, state: State): Map<Entry, string> {
   return proof
 }
 
-const COORDINATES = ['workspace', 'path', 'revision', 'snapshot', 'format', 'bytes', 'total', 'complete', 'successComplete', 'failed',
-  'fileLines', 'eof', 'displayTruncated', 'pageComplete',
-  'nextCursor', 'nextOffset', 'nextCharOffset', 'index', 'startLine', 'endLine', 'capped', 'symbol', 'offset', 'end', 'view',
-  'sheet', 'row', 'lineStart', 'lineEnd', 'block', 'type', 'table', 'cell', 'page', 'charOffset', 'charEnd', 'recordComplete', 'recordEncoding']
-function coordinates(value: Data): Data {
-  return Object.fromEntries(COORDINATES.filter(key => ['string', 'number', 'boolean'].includes(typeof value[key])).map(key => [key, value[key]]))
+function shortRev(item: Data, value: Data, coveredBy?: StoredItem): string {
+  if (typeof item.revHandle === 'string' && item.revHandle) return item.revHandle
+  if (typeof coveredBy?.revHandle === 'string' && coveredBy.revHandle) return coveredBy.revHandle
+  const digest = typeof item.revision === 'string' ? item.revision : String(value.revision ?? value.snapshot ?? '')
+  return /^[a-f0-9]{64}$/i.test(digest) ? digest.slice(0, 12) : digest
 }
+
+function itemSummary(item: Data, value: Data, coveredBy?: StoredItem): string {
+  const file = typeof item.path === 'string' ? item.path : (typeof value.path === 'string' ? value.path : '')
+  const revVal = shortRev(item, value, coveredBy)
+  const rev = revVal ? ` rev=${revVal}` : ''
+  const sym = typeof item.symbol === 'string' ? `#${item.symbol}` : ''
+  const lines = typeof item.startLine === 'number' && typeof item.endLine === 'number'
+    ? ` L${item.startLine}-${item.endLine}` : ''
+  const range = typeof item.offset === 'number' && typeof item.end === 'number' && typeof item.total === 'number' && !item.complete
+    ? ` [${item.offset}:${item.end}/${item.total}]` : ''
+  const covered = coveredBy && typeof coveredBy.startLine === 'number' && typeof coveredBy.endLine === 'number'
+    && (coveredBy.startLine !== item.startLine || coveredBy.endLine !== item.endLine)
+    ? ` (in L${coveredBy.startLine}-${coveredBy.endLine})` : ''
+  const nextOff = item.nextOffset ?? value.nextOffset
+  const nextCur = item.nextCursor ?? value.nextCursor
+  const nextChar = item.nextCharOffset ?? value.nextCharOffset
+  const extra = [
+    nextOff != null ? `nextOffset=${nextOff}` : '',
+    typeof nextCur === 'string' ? `nextCursor=${nextCur}` : '',
+    nextChar != null ? `nextCharOffset=${nextChar}` : '',
+  ].filter(Boolean).join(' ')
+  return `${file}${sym}${lines}${range}${rev}${covered}${extra ? ' ' + extra : ''}`.trim()
+}
+
+function compactStub(item: Data, value: Data, entry: Entry, messageId: string, coveredBy?: StoredItem): string {
+  return `[Unchanged read: ${itemSummary(item, value, coveredBy)}; full body already in call=${entry.callId} msg=${messageId}]`
+}
+
 function compact(value: Data, entry: Entry, messageId: string): string {
-  const receipt = coordinates(value)
-  if (Array.isArray(value.items)) receipt.items = value.items.map(item => coordinates(data(item) ?? {}))
-  return `[Unchanged read; full body is present in this model request: call=${JSON.stringify(entry.callId)} message=${JSON.stringify(messageId)}. Fresh I/O completed.]\n${JSON.stringify(receipt)}`
+  const items = Array.isArray(value.items) ? value.items : []
+  if (items.length === 1) return compactStub(data(items[0]) ?? {}, value, entry, messageId)
+  if (items.length > 1) return items.map(row => compactStub(data(row) ?? {}, value, entry, messageId)).join('\n')
+  return compactStub({}, value, entry, messageId)
 }
-function harmless(exec: Readonly<ToolExecution>): boolean {
-  if (exec.name === 'forge_query') {
-    const query = canonicalQueryArgs(exec.arguments)
-    if (!query || query.reason !== undefined) return false
-    try {
-      return !parseQueryDsl(query.query).some(step => step.op === 'stageEdit')
-    } catch { return false }
+
+function extractStoredItem(row: Data, value: Data): StoredItem | undefined {
+  if (row.error || typeof row.path !== 'string' || typeof row.text !== 'string') return
+  const rev = typeof row.revision === 'string' ? row.revision : (typeof value.revision === 'string' ? value.revision : undefined)
+  if (!rev || !/^[a-f0-9]{64}$/i.test(rev)) return
+  return {
+    path: row.path,
+    revision: rev.toLowerCase(),
+    revHandle: typeof row.revHandle === 'string' ? row.revHandle : undefined,
+    startLine: typeof row.startLine === 'number' ? row.startLine : undefined,
+    endLine: typeof row.endLine === 'number' ? row.endLine : undefined,
+    complete: typeof row.complete === 'boolean' ? row.complete : undefined,
+    displayTruncated: Boolean(row.displayTruncated || value.displayTruncated),
+    offset: typeof row.offset === 'number' ? row.offset : undefined,
+    end: typeof row.end === 'number' ? row.end : undefined,
+    total: typeof row.total === 'number' ? row.total : undefined,
+    view: typeof row.view === 'string' ? row.view : undefined,
+    format: typeof value.format === 'string' ? value.format : undefined,
+    text: row.text,
   }
-  if (['forge_history', 'ops_inspect_local_file', 'ops_read_files',
-    'ops_read_pdf', 'ops_read_docx', 'ops_read_table', 'ops_glob', 'ops_grep', 'ops_stat', 'ops_diff', 'ops_status', 'ops_discover_tools'].includes(exec.name)) return true
+}
+
+function isLineRangeComplete(item: { startLine?: number; endLine?: number; displayTruncated?: boolean; view?: string; format?: string; offset?: number; complete?: boolean }): boolean {
+  if (item.displayTruncated || item.view !== undefined) return false
+  if (item.format !== undefined && item.format !== 'text') return false
+  if (item.offset !== undefined && (item.offset !== 0 || item.complete !== true)) return false
+  return typeof item.startLine === 'number' && Number.isSafeInteger(item.startLine) && item.startLine >= 1
+    && typeof item.endLine === 'number' && Number.isSafeInteger(item.endLine) && item.endLine >= item.startLine
+}
+
+function coversItem(prev: StoredItem, cur: StoredItem): boolean {
+  if (prev.path !== cur.path || prev.revision !== cur.revision) return false
+  if (prev.view !== cur.view || prev.format !== cur.format) return false
+  if (prev.text === cur.text && prev.startLine === cur.startLine && prev.endLine === cur.endLine
+    && prev.offset === cur.offset && prev.end === cur.end && prev.complete === cur.complete) return true
+  if (!isLineRangeComplete(prev) || !isLineRangeComplete(cur)) return false
+  if (prev.startLine! > cur.startLine! || cur.endLine! > prev.endLine!) return false
+  const prevLines = prev.text.split('\n')
+  const curLines = cur.text.split('\n')
+  const relStart = cur.startLine! - prev.startLine!
+  const expectedLen = cur.endLine! - cur.startLine! + 1
+  if (curLines.length !== expectedLen || relStart + expectedLen > prevLines.length) return false
+  for (let i = 0; i < expectedLen; i++) {
+    if (prevLines[relStart + i] !== curLines[i]) return false
+  }
+  return true
+}
+
+function findCoveringProof(state: State, workspace: string, cur: StoredItem): { entry: Entry; messageId: string; prev: StoredItem } | undefined {
+  for (const [entry, messageId] of state.proof) {
+    if (entry.workspace !== workspace) continue
+    for (const prev of entry.items) {
+      if (coversItem(prev, cur)) return { entry, messageId, prev }
+    }
+  }
+  return undefined
+}
+
+function parseBatchParts(body: string, items: Data[]): { head: string; parts: string[] } | undefined {
+  if (!body.startsWith('[batch ')) return undefined
+  const firstNl = body.indexOf('\n')
+  if (firstNl < 0) return undefined
+  const head = body.slice(0, firstNl)
+  const rest = body.slice(firstNl + 1)
+  const parts: string[] = []
+  let pos = 0
+  for (let i = 0; i < items.length; i++) {
+    const r = items[i]!
+    if (r.error || typeof r.path !== 'string' || typeof r.text !== 'string' || typeof r.revision !== 'string') return undefined
+    const rawBlock = `${r.path} L${r.startLine}-${r.endLine} [${r.offset}:${r.end}/${r.total}]\n[revision=${r.revision}]\n${r.text}`
+    let matched: string | undefined
+    if (rest.startsWith(rawBlock, pos)) {
+      matched = rawBlock
+    } else {
+      const labelPath = /[\r\n\t\x00-\x1f]/.test(r.path) ? JSON.stringify(r.path) : r.path
+      const range = r.complete && !r.offset ? '' : ` [${r.offset}:${r.end}/${r.total}]`
+      const revToken = typeof r.revHandle === 'string' && r.revHandle ? r.revHandle : r.revision
+      const compactBlock = `${labelPath} L${r.startLine}-${r.endLine}${range} revision=${revToken}\n${r.text}`
+      if (rest.startsWith(compactBlock, pos)) matched = compactBlock
+    }
+    if (matched === undefined) return undefined
+    parts.push(matched)
+    pos += matched.length
+    if (i < items.length - 1) {
+      if (rest[pos] !== '\n') return undefined
+      pos++
+    }
+  }
+  if (pos !== rest.length) return undefined
+  return { head, parts }
+}
+
+function harmless(exec: Readonly<ToolExecution>): boolean {
+  if (HARMLESS_TOOLS.has(exec.name)) return true
   const args = data(exec.arguments)
-  return exec.name === 'forge_file' && args?.action === 'stat'
-    || exec.name === 'forge_edit' && args?.dryRun === true
-    || exec.name === 'forge_rollback' && args?.rollbackMode === 'preview'
+  return exec.name === 'forge_edit' && args?.dryRun === true
 }
 
 /** Wrap the final content hook only: execution, permissions, I/O and value remain intact. */
@@ -146,9 +294,8 @@ export function createReadDedup(host: ReadDedupHost) {
     }
   }
   const stream = async function* (options: Data, next: () => AsyncIterable<any>) {
-    const candidates = [...states.values()].filter(state => state.session.id === options.sessionId)
+    const candidates = [...states.values()].filter(state => sessionIdOf(state.session) === options.sessionId)
     for (const state of candidates) invalidate(state)
-    // No owner identity or multiple owners is insufficient evidence, even with matching text.
     if (!options.sessionId || options.purpose || candidates.length !== 1) {
       if (!options.sessionId) for (const state of states.values()) invalidate(state)
       yield* next(); return
@@ -179,9 +326,10 @@ export function createReadDedup(host: ReadDedupHost) {
           if (stopped || exec.parent || exec.signal?.aborted || result.isError || !exec.agent || !exec.token
             || typeof exec.callId !== 'string' || !exec.callId || exec.callId.length > 256) return inherited
           const query = canonicalQueryArgs(exec.arguments)
-          if (!query || query.reason !== undefined || !isSingleReadQuery(query)) return inherited
+          if (!query) return inherited
           const value = data(result.value), body = bodyOf(result.content)
           if (!value || !body || value.error || Number(value.failed ?? 0) !== 0
+            || !isDirectReadValue(value)
             || typeof value.workspace !== 'string' || !value.workspace || !Array.isArray(value.items)
             || value.items.some(item => !data(item) || item.error)
             || !/^[a-f0-9]{64}$/i.test(String(value.revision ?? value.snapshot ?? ''))) return inherited
@@ -190,23 +338,80 @@ export function createReadDedup(host: ReadDedupHost) {
           const state = current(exec.agent as unknown as Agent)
           if (!state) return inherited
           const args = encoded(query)
+          // 1. Exact whole-read match
           for (const [entry, messageId] of state.proof) {
             if (entry.args !== args || entry.workspace !== value.workspace || entry.body !== body) continue
             const short = compact(value, entry, messageId)
             if (Buffer.byteLength(short) < Buffer.byteLength(body)) return textContent(short)
           }
-          const bytes = Buffer.byteLength(body) + Buffer.byteLength(args) + Buffer.byteLength(value.workspace) + 512
+          // 2. Sub-range containment for single-item reads
+          if (value.items.length === 1) {
+            const row = data(value.items[0])
+            const cur = row ? extractStoredItem(row, value) : undefined
+            if (cur) {
+              const hit = findCoveringProof(state, value.workspace, cur)
+              if (hit) {
+                const short = compactStub(row!, value, hit.entry, hit.messageId, hit.prev)
+                if (Buffer.byteLength(short) < Buffer.byteLength(body)) return textContent(short)
+              }
+            }
+          }
+          // 3. Batch read per-item dedup
+          let finalBody = body
+          let storedItems: StoredItem[] | undefined
+          if (value.items.length > 1 && body.startsWith('[batch ')) {
+            const parsed = parseBatchParts(body, value.items as Data[])
+            if (parsed) {
+              let replacedAny = false
+              const kept: StoredItem[] = []
+              const rebuilt = parsed.parts.map((part, idx) => {
+                const row = value.items[idx] as Data
+                const cur = extractStoredItem(row, value)
+                const hit = cur ? findCoveringProof(state, value.workspace, cur) : undefined
+                if (hit) {
+                  const stub = compactStub(row, value, hit.entry, hit.messageId, hit.prev)
+                  if (Buffer.byteLength(stub) < Buffer.byteLength(part)) {
+                    replacedAny = true
+                    return stub
+                  }
+                }
+                if (cur) kept.push(cur)
+                return part
+              })
+              if (replacedAny) {
+                const candidate = [parsed.head, ...rebuilt].join('\n')
+                if (Buffer.byteLength(candidate) < Buffer.byteLength(body)) {
+                  finalBody = candidate
+                  storedItems = kept
+                }
+              }
+            }
+          }
+          if (storedItems === undefined) {
+            storedItems = []
+            for (const rawItem of value.items) {
+              const row = data(rawItem)
+              const cur = row ? extractStoredItem(row, value) : undefined
+              if (cur) storedItems.push(cur)
+            }
+          }
+          const bytes = Buffer.byteLength(finalBody) + Buffer.byteLength(args) + Buffer.byteLength(value.workspace) + 512
           if (bytes <= MAX_BYTES) {
-            state.entries.set(exec.token, { args, workspace: value.workspace, body, callId: exec.callId, published: false, bytes, epoch: state.epoch })
+            state.entries.set(exec.token, {
+              args, workspace: value.workspace, body: finalBody, callId: exec.callId,
+              published: false, bytes, epoch: state.epoch, items: storedItems,
+            })
             trim(state)
           }
+          if (finalBody !== body) return textContent(finalBody)
         } catch { /* Missing or malformed host evidence preserves the full result. */ }
         return inherited
       } } as T
     },
     dispose() {
-      stopped = true; states.clear()
-      for (const off of disposers.splice(0)) { try { off() } catch { /* Continue scope teardown. */ } }
+      stopped = true
+      for (const off of disposers.splice(0)) off()
+      states.clear()
     },
   }
 }

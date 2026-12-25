@@ -19,7 +19,7 @@
  * @module dsh-forge/client
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { CONFIG_PATH, type ForgeSettingsState as Settings } from '../config-api.ts'
@@ -141,18 +141,38 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const controllerRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestSeqRef.current++
+      controllerRef.current?.abort()
+      controllerRef.current = null
+    }
+  }, [])
 
   const load = useCallback(async () => {
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+    const seq = ++requestSeqRef.current
     setBusy(true)
     setError(null)
     try {
-      const state = await request()
+      const state = await request({ signal: controller.signal })
+      if (!mountedRef.current || controller.signal.aborted || seq !== requestSeqRef.current) return
       setSaved(state)
       setDraft(state)
     } catch (cause) {
+      if (!mountedRef.current || controller.signal.aborted || seq !== requestSeqRef.current) return
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setBusy(false)
+      if (controllerRef.current === controller) controllerRef.current = null
+      if (mountedRef.current && seq === requestSeqRef.current) setBusy(false)
     }
   }, [])
 
@@ -168,6 +188,10 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
 
   const save = useCallback(async () => {
     if (draft === null) return
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
+    const seq = ++requestSeqRef.current
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -179,14 +203,18 @@ export function ForgeSettingsPage(props: { view?: string; t: Translate; close?: 
           hideBuiltinTools: draft.hideBuiltinTools,
           statusCommand: draft.statusCommand,
         }),
+        signal: controller.signal,
       })
+      if (!mountedRef.current || controller.signal.aborted || seq !== requestSeqRef.current) return
       setSaved(state)
       setDraft(state)
       setNotice(t('saved'))
     } catch (cause) {
+      if (!mountedRef.current || controller.signal.aborted || seq !== requestSeqRef.current) return
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setBusy(false)
+      if (controllerRef.current === controller) controllerRef.current = null
+      if (mountedRef.current && seq === requestSeqRef.current) setBusy(false)
     }
   }, [draft, t])
 

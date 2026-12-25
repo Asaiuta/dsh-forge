@@ -9,14 +9,12 @@
 export const NG_GUIDANCE_SECTION = 'plugin:dsh-forge-ng'
 export const NG_GUIDANCE_ORDER = 130
 
-export function createNgGuidance(dynamic: boolean, hasBash: boolean): string {
+export function createNgGuidance(hasBash: boolean): string {
   const lines = [
-    '- Prefer one forge_query batch over parallel calls. Chain dependent steps with |. search("x") | groupBy(path) | top(10). Check completeness. Static analysis cannot prove absence.',
-    '- forge_edit batches 64 files × 100 steps atomically. Commits need reason. Check written. Resolve tickets with forge_resolve.',
+    '- forge_query({ q }) is pure read-only. Batch read/outline/unit/stat/diagnostics/files/search with arrays. Use graph(files=[...]) for exact paths. Chain transforms with |. Check completeness.',
+    '- forge_edit batches 64 files × 100 steps atomically. Commits need reason. Create empty files with revision="absent", target="before:1", text=""; overwrite with target="file". Check written.',
+    '- Short writes & AST batch rewrites use forge_ops({ cmd }): resolve, commit, move, copy, remove, replace, rollback, recover, rewrite(from=..., ...).',
   ]
-  lines.push(dynamic
-    ? '- Load extras with forge_discover.'
-    : '- Extensions: forge_file, forge_history, forge_rollback, forge_project.')
-  if (hasBash) lines.push('- In forge_bash use set -o pipefail and bound output.')
+  if (hasBash) lines.push('- In forge_bash use set -o pipefail and bound output; read captured slices with forge_query({ q: \'bashOutput("b1", stream="stderr", offset=0, limit=8192)\' }).')
   return lines.join('\n')
 }

@@ -14,47 +14,87 @@ export function OperationsPanel({ workspace, sessionId, onBatch }: { workspace: 
   const [error, setError] = useState(''), [confirmCancel, setConfirmCancel] = useState(false)
   const busy = listBusy || detailBusy || cancelBusy
   const epoch = useRef(0), selected = useRef(''), listRequest = useRef(0), detailRequest = useRef(0)
+  const listController = useRef<AbortController | null>(null)
+  const detailController = useRef<AbortController | null>(null)
+  const cancelController = useRef<AbortController | null>(null)
+  const busyRef = useRef(busy), confirmCancelRef = useRef(confirmCancel)
+  const pageRef = useRef(page), detailRef = useRef(detail)
+  busyRef.current = busy; confirmCancelRef.current = confirmCancel
+  pageRef.current = page; detailRef.current = detail
   const params = (extra: Record<string, string> = {}) => new URLSearchParams({ sessionId, workspace, ...extra }).toString()
   async function list(more = false) {
     if (!sessionId || !workspace) { setPage(null); setListBusy(false); return }
+    listController.current?.abort()
+    const controller = new AbortController()
+    listController.current = controller
     const generation = epoch.current, request = ++listRequest.current; setListBusy(true); setError('')
     try {
-      const value = await jsonRequest<Page>('/forge-operations', params(more && page?.nextCursor ? { cursor: page.nextCursor } : {}))
-      if (generation === epoch.current && request === listRequest.current) setPage(prior => more && prior ? { ...value, items: [...prior.items, ...value.items] } : value)
-    } catch (cause) { if (generation === epoch.current && request === listRequest.current) setError(String(cause instanceof Error ? cause.message : cause)) }
-    finally { if (generation === epoch.current && request === listRequest.current) setListBusy(false) }
+      const cursor = pageRef.current?.nextCursor
+      const value = await jsonRequest<Page>('/forge-operations', params(more && cursor ? { cursor } : {}), undefined, controller.signal)
+      if (!controller.signal.aborted && generation === epoch.current && request === listRequest.current) setPage(prior => more && prior ? { ...value, items: [...prior.items, ...value.items] } : value)
+    } catch (cause) { if (!controller.signal.aborted && generation === epoch.current && request === listRequest.current) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally {
+      if (listController.current === controller) listController.current = null
+      if (generation === epoch.current && request === listRequest.current) setListBusy(false)
+    }
   }
   async function inspect(id: string, more = false) {
     if (!sessionId || !workspace) return
+    detailController.current?.abort()
+    const controller = new AbortController()
+    detailController.current = controller
+    const currentDetail = detailRef.current
     const generation = epoch.current, request = ++detailRequest.current; selected.current = id; setDetailBusy(true); setError(''); setConfirmCancel(false)
-    if (detail?.operation.id !== id) setDetail(null)
+    if (currentDetail?.operation.id !== id) setDetail(null)
     try {
-      const value = await jsonRequest<Detail>('/forge-operations', params({ operationId: id, ...(more && detail?.receipt.nextOffset ? { offset: String(detail.receipt.nextOffset), snapshot: detail.receipt.snapshot } : {}) }))
-      if (generation !== epoch.current || selected.current !== id || request !== detailRequest.current) return
+      const value = await jsonRequest<Detail>('/forge-operations', params({ operationId: id, ...(more && currentDetail?.receipt.nextOffset ? { offset: String(currentDetail.receipt.nextOffset), snapshot: currentDetail.receipt.snapshot } : {}) }), undefined, controller.signal)
+      if (controller.signal.aborted || generation !== epoch.current || selected.current !== id || request !== detailRequest.current) return
       setDetail(prior => more && prior?.operation.id === id && prior.receipt.snapshot === value.receipt.snapshot ? { ...value, receipt: { ...value.receipt, offset: 0, text: prior.receipt.text + value.receipt.text } } : value)
       setPage(prior => prior ? { ...prior, items: prior.items.map(item => item.id === id ? value.operation : item) } : prior)
-      if (detail?.operation.active && !value.operation.active) void list()
-    } catch (cause) { if (generation === epoch.current && request === detailRequest.current && selected.current === id) setError(String(cause instanceof Error ? cause.message : cause)) }
-    finally { if (generation === epoch.current && request === detailRequest.current) setDetailBusy(false) }
+      if (currentDetail?.operation.active && !value.operation.active) void list()
+    } catch (cause) { if (!controller.signal.aborted && generation === epoch.current && request === detailRequest.current && selected.current === id) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally {
+      if (detailController.current === controller) detailController.current = null
+      if (generation === epoch.current && request === detailRequest.current) setDetailBusy(false)
+    }
   }
+  const inspectRef = useRef(inspect)
+  inspectRef.current = inspect
   useEffect(() => {
     epoch.current++; selected.current = ''; setDetail(null); setPage(null); setQuery(''); setConfirmCancel(false); setDetailBusy(false); setCancelBusy(false)
     void list()
-    return () => { epoch.current++ }
+    return () => {
+      epoch.current++
+      listController.current?.abort(); listController.current = null
+      detailController.current?.abort(); detailController.current = null
+      cancelController.current?.abort(); cancelController.current = null
+    }
   }, [workspace, sessionId])
   useEffect(() => {
     if (!detail?.operation.active) return
-    const timer = setInterval(() => { if (!busy && !confirmCancel) void inspect(detail.operation.id) }, 2000)
+    const id = detail.operation.id
+    const timer = setInterval(() => {
+      if (!busyRef.current && !confirmCancelRef.current && detailRef.current?.operation.id === id && detailRef.current.operation.active) {
+        void inspectRef.current(id)
+      }
+    }, 2000)
     return () => clearInterval(timer)
-  }, [detail?.operation.id, detail?.operation.active, busy, confirmCancel])
+  }, [detail?.operation.id, detail?.operation.active])
   async function cancel() {
-    if (!detail) return
+    const currentDetail = detailRef.current
+    if (!currentDetail) return
+    cancelController.current?.abort()
+    const controller = new AbortController()
+    cancelController.current = controller
     const generation = epoch.current; setCancelBusy(true); setError('')
     try {
-      await jsonRequest('/forge-operations', '', { action: 'cancel', workspace, sessionId, operationId: detail.operation.id })
-      if (generation === epoch.current) { setConfirmCancel(false); await inspect(detail.operation.id) }
-    } catch (cause) { if (generation === epoch.current) setError(String(cause instanceof Error ? cause.message : cause)) }
-    finally { if (generation === epoch.current) setCancelBusy(false) }
+      await jsonRequest('/forge-operations', '', { action: 'cancel', workspace, sessionId, operationId: currentDetail.operation.id }, controller.signal)
+      if (!controller.signal.aborted && generation === epoch.current) { setConfirmCancel(false); await inspect(currentDetail.operation.id) }
+    } catch (cause) { if (!controller.signal.aborted && generation === epoch.current) setError(String(cause instanceof Error ? cause.message : cause)) }
+    finally {
+      if (cancelController.current === controller) cancelController.current = null
+      if (generation === epoch.current) setCancelBusy(false)
+    }
   }
   return <section className="dfg-operations" aria-label="操作记录" aria-busy={busy}>
     <form className="dfg-operation-search" onSubmit={e => { e.preventDefault(); if (query.trim()) void inspect(query.trim()) }}>

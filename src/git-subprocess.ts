@@ -13,8 +13,9 @@
  * @module dsh-forge/git-subprocess
  */
 
-import { readFile } from 'node:fs/promises'
-import type { GitRun, GitRunResult, ReadWorktree } from './git-reader.ts'
+import { open, realpath } from 'node:fs/promises'
+import { within } from './fs-paths.ts'
+import { GitReadError, type GitRun, type GitRunResult, type ReadWorktree } from './git-reader.ts'
 
 /** Milliseconds one git child may run before it is abandoned. */
 const TIMEOUT_MS = 30_000
@@ -64,7 +65,7 @@ export function createGitRun(service: SubprocessLike, options: { timeoutMs?: num
   return async (args: string[], runOptions: { cwd?: string } = {}): Promise<GitRunResult> => {
     const timeout = AbortSignal.timeout(timeoutMs)
     const handle = service.spawn({
-      argv: ['git', ...args],
+      argv: ['git', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', ...args],
       ...(runOptions.cwd === undefined ? {} : { cwd: runOptions.cwd }),
       stdio: { stdin: 'ignore', stdout: { maxBytes: OUTPUT_MAX_BYTES }, stderr: { maxBytes: STDERR_MAX_BYTES } },
       graceMs: TERMINATE_GRACE_MS,
@@ -86,12 +87,58 @@ export function createGitRun(service: SubprocessLike, options: { timeoutMs?: num
 }
 
 /**
- * Read a worktree file as text.
+ * Read a worktree file as text within a byte cap.
  *
- * @returns `null` for a missing or undecodable file; the diff then reports that
- *   side as absent instead of inventing content.
+ * When `toplevel` is supplied, canonical containment inside `toplevel` is
+ * verified so symlinks escaping the repository are rejected. Returns `null`
+ * only when the file does not exist (`ENOENT`); permission, directory, and
+ * containment failures throw {@link GitReadError}.
  */
-export const readWorktreeText: ReadWorktree = async (absolute) => {
-  try { return await readFile(absolute, 'utf8') }
-  catch { return null }
+export const readWorktreeText: ReadWorktree = async (absolute, maxBytes = DIFF_SIDE_MAX_BYTES, toplevel) => {
+  let target = absolute
+  if (toplevel !== undefined) {
+    let canonicalRoot: string
+    try { canonicalRoot = await realpath(toplevel) }
+    catch (error) {
+      throw new GitReadError(`无法解析仓库根目录：${error instanceof Error ? error.message : String(error)}`)
+    }
+    try { target = await realpath(absolute) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+      throw new GitReadError(`读取工作区文件失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (!within(canonicalRoot, target)) {
+      throw new GitReadError('路径不能超出仓库根目录')
+    }
+  }
+
+  let handle: Awaited<ReturnType<typeof open>>
+  try { handle = await open(target, 'r') }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT') return null
+    if (code === 'EISDIR') throw new GitReadError('目标路径是目录，无法读取文本内容')
+    throw new GitReadError(`读取工作区文件失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  try {
+    const stats = await handle.stat()
+    if (stats.isDirectory()) throw new GitReadError('目标路径是目录，无法读取文本内容')
+    if (!stats.isFile()) throw new GitReadError('目标路径不是常规文件')
+    if (stats.size > maxBytes) return { oversized: true, bytes: stats.size }
+    const cap = maxBytes + 1
+    const chunks: Buffer[] = []
+    let used = 0
+    const chunkSize = Math.min(cap, Math.max(stats.size + 1, 4096), 64 * 1024)
+    while (used < cap) {
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, cap - used))
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null)
+      if (bytesRead === 0) break
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead))
+      used += bytesRead
+    }
+    if (used > maxBytes) return { oversized: true, bytes: Math.max(stats.size, used) }
+    return Buffer.concat(chunks, used).toString('utf8')
+  } finally {
+    await handle.close()
+  }
 }

@@ -14,12 +14,13 @@ use crate::edit_v2::{
 use crate::guard::sha256_hex;
 use crate::lang::{self, detect_lang};
 use crate::ledger::{self, looks_binary, LedgerNode, StorePaths, TextEncoding};
+use crate::paths::rel_forward;
 use crate::read_v2::{normalize, resolve_symbol_exact};
 use crate::symbol::Symbol;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-const MAX_STEPS: usize = 100;
+pub(crate) const MAX_STEPS: usize = 100;
 const MAX_FILES: usize = 64;
 /// Single-file edit cap (legacy literal path's readBoundedFile budget).
 const EDIT_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
@@ -31,29 +32,6 @@ fn filename_of(path: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string())
-}
-
-/// Rel path with forward slashes; falls back to the absolute path.
-fn rel_forward(workspace: &str, abs: &str) -> String {
-    let normalized = abs.replace('\\', "/");
-    if workspace.is_empty() {
-        return normalized;
-    }
-    if let Ok(relative) = Path::new(abs).strip_prefix(Path::new(workspace)) {
-        return relative.to_string_lossy().replace('\\', "/");
-    }
-    #[cfg(windows)]
-    {
-        let root = workspace.replace('\\', "/");
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        if normalized
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-        {
-            return normalized[prefix.len()..].to_string();
-        }
-    }
-    normalized
 }
 
 // ---------------------------------------------------------------------------
@@ -79,10 +57,6 @@ struct PlannedFile {
     created: bool,
     original_partial: bool,
     original_syntax_errors: Option<crate::collect::SyntaxErrorSet>,
-    /// Literal mode keeps the raw bytes verbatim (BOM/CRLF untouched);
-    /// recorded for the ticket payload and future receipt hints.
-    #[allow(dead_code)]
-    literal: bool,
 }
 
 struct SyntaxDelta {
@@ -225,7 +199,13 @@ fn plan_file(
     }
     let enc = ledger::detect_encoding(&decoded);
     let body_text = normalize(&decoded);
-    if !exists && !literal && !plan.steps.iter().any(|s| infer_op(s) == Some("insert")) {
+    if !exists
+        && !literal
+        && !plan
+            .steps
+            .iter()
+            .any(|s| matches!(infer_op(s), Some("insert" | "file")))
+    {
         return Err(V2Error::eparam(
             format!("file not found: {path}"),
             "create it with an insert step ({\"insertBefore\": 1, \"text\": ...})",
@@ -261,6 +241,47 @@ fn plan_file(
         }
         _ => (Vec::new(), language.is_some(), None),
     };
+    // Whole-file overwrite: one explicit step replacing every byte of the
+    // normalized text. Creation (absent file) follows the same path.
+    if plan.steps.iter().any(|step| step.op.as_deref() == Some("file")) {
+        if plan.steps.len() != 1 || literal {
+            return Err(V2Error::eparam(
+                "target=file must be the only step for this file and cannot use literal matching",
+                "send one step {target:\"file\", text:\"<complete new contents>\"}",
+            ));
+        }
+        let step = &plan.steps[0];
+        if step.text.is_none()
+            || step
+                .keys()
+                .iter()
+                .any(|key| !matches!(*key, "op" | "text"))
+        {
+            return Err(V2Error::eparam(
+                "target=file accepts only text",
+                "drop find, line coordinates, symbols, expect and drift",
+            ));
+        }
+        let planned_text = normalize(step.text.as_deref().unwrap_or(""));
+        let new_raw = ledger::encode_text(&planned_text, &enc).into_bytes();
+        let reports = vec![StepReport {
+            index: 0,
+            op: "replace".into(),
+            status: "applied".into(),
+            ..Default::default()
+        }];
+        return Ok(PlanOutcome::Planned(PlannedFile {
+            old_raw,
+            new_raw,
+            planned_text,
+            old_text: body_text,
+            reports,
+            enc,
+            created: !exists,
+            original_partial,
+            original_syntax_errors,
+        }));
+    }
     let mut steps = std::borrow::Cow::Borrowed(plan.steps.as_slice());
     if steps
         .iter()
@@ -477,7 +498,6 @@ fn plan_file(
         created: !exists,
         original_partial,
         original_syntax_errors,
-        literal,
     }))
 }
 
@@ -1031,7 +1051,7 @@ fn parse_edit_request(
                 {
                     return Err(V2Error::eparam(
                         "invalid syntax-node step",
-                        "use forge_query stageEdit",
+                        "use forge_ops rewrite",
                     ));
                 }
             }
@@ -1284,8 +1304,8 @@ pub fn edit(req: &Value, workspace_root: &str) -> Result<(Value, String), V2Erro
     let header = format!("[status={status} written={written}]");
     let rendered = match status {
         "staged" => format!(
-            "{header} Staged {} step(s) across {} file(s). Capsule {} expires in 15 minutes. Commit once with forge_edit using capsuleId and reason.{body}",
-            value["wouldApply"], value["staged"]["files"], value["capsuleId"],
+            "{header} Staged {} step(s) across {} file(s). Capsule {} expires in 15 minutes. Commit once with forge_ops commit(capsuleId=\"{}\", reason=\"...\").{body}",
+            value["wouldApply"], value["staged"]["files"], value["capsuleId"], value["capsuleId"],
         ),
         "preview" => format!(
             "{header} Would apply {} step(s). No capsule issued.{body}", value["wouldApply"],
@@ -1541,7 +1561,7 @@ fn stage_edit_capsule(req: &Value, workspace_root: &str) -> Result<(Value, Strin
     preview["capsuleId"] = json!(capsule_id);
     preview["staged"] = json!({"count":step_count,"files":file_count});
     if let Some(notes) = preview.get_mut("notes").and_then(Value::as_array_mut) {
-        notes.push(json!("A one-time 15-minute capsule was issued. No project files written. Commit with forge_edit using capsuleId and reason. Source drift invalidates the capsule."));
+                notes.push(json!("A one-time 15-minute capsule was issued. No project files written. Commit with forge_ops commit(capsuleId, reason). Source drift invalidates the capsule."));
     }
     Ok((preview, rendered))
 }
@@ -1813,6 +1833,9 @@ fn edit_inner(
     let receipt_diff = receipt_diff || dry_run;
     ledger::reject_duplicate_paths(plans.iter().map(|plan| Path::new(&plan.path)))?;
     let store = ledger::store_for(workspace_root);
+    if !dry_run {
+        ledger::preflight_edit(&store)?;
+    }
 
     // Single file or multi-file batch. Everything plans before anything writes;
     // the optional CAS revision is checked against disk before each plan.
@@ -1923,7 +1946,7 @@ fn edit_inner(
             } else {
                 "<file.step:index;file.step:all>"
             };
-            format!("ambiguous target or weak match — nothing written. Use forge_resolve {{ticket: \"{ticket}\", choice: \"{hint}\"}}")
+            format!("ambiguous target or weak match — nothing written. Use forge_ops resolve(ticket=\"{ticket}\", choice=\"{hint}\")")
         };
         for group in groups.as_array().unwrap() {
             rendered.push_str(&format!(
@@ -2014,7 +2037,9 @@ fn edit_inner(
                 }
             }
         }
-        let no_change = sha256_hex(&planned.new_raw) == sha256_hex(&planned.old_raw);
+        // Creating an empty file has no byte delta against the absent file but
+        // is still a real ledger mutation that must land.
+        let no_change = planned.new_raw == planned.old_raw && !planned.created;
         if no_change {
             continue;
         }
@@ -2049,7 +2074,7 @@ fn edit_inner(
             .iter()
             .map(|note| {
                 note.replace(
-                    "content was written, verify the file",
+                    "content was written because revertOnSyntaxError is false",
                     "preview only; content was not written",
                 )
             })
@@ -2347,7 +2372,7 @@ fn cas_check(path: &str, revision: Option<&str>) -> Result<(), V2Error> {
     Ok(())
 }
 
-fn step_value(step: &EditStep) -> Value {
+pub(crate) fn step_value(step: &EditStep) -> Value {
     let mut out = Map::new();
     if let Some(op) = &step.op {
         out.insert("op".into(), json!(op));
@@ -2848,7 +2873,6 @@ mod tool_tests {
             created: false,
             original_partial: false,
             original_syntax_errors: original_errors,
-            literal: false,
         };
         let delta = syntax_delta(&planned, "Page.vue", "tsx").unwrap();
         assert!(syntax_refusal("Page.vue", &planned.planned_text, &delta).is_some());
@@ -3220,13 +3244,12 @@ mod tool_tests {
     }
 
     #[test]
-    fn ledger_failure_restores_every_edited_file() {
+    fn unavailable_ledger_blocks_every_edit_before_publication() {
         let _lock = ledger::test_lock();
         let root = temp_ws("ledger-failure");
         setup_data_dir(&root);
         let store = ledger::store_for(root.to_str().unwrap());
-        // A readable ledger can still reject the late append. A directory is
-        // rejected before publication and is tested separately in ledger.rs.
+        // The ledger is readable but cannot be opened for append on Windows.
         #[cfg(windows)]
         {
             std::fs::create_dir_all(&store.dir).unwrap();
@@ -3252,10 +3275,13 @@ mod tool_tests {
         #[cfg(not(windows))]
         assert!(error.message.contains("ledger unavailable before publication"));
         #[cfg(windows)]
-        assert!(error.message.contains("restored 2"), "{error}");
+        assert_eq!(error.code, "ESTOREACCESS", "{error}");
+        assert_eq!(store.dir.join("transaction.lock").metadata().unwrap().len(), 0);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "alpha");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "beta");
         assert!(!store.transaction_file.exists());
+        #[cfg(windows)]
+        crate::metadata::remove_owned(&store.ledger_file).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 

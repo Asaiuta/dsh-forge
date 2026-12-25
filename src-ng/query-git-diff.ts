@@ -4,14 +4,23 @@ import { GitReadError, parseNumstat, readGitStatus, resolveInside, type GitEntry
 import { readGitReview } from '../src/git-review.ts'
 import { createGitRun, type SubprocessLike } from '../src/git-subprocess.ts'
 import type { ForgeExec } from './exec.ts'
-import { BATCH_DIFF_EXAMPLE } from './query-dsl.ts'
 
 const MAX_FILES = 200
 const MAX_PATHS = 20
 const MAX_SNAPSHOT_FILES = 2_000
 const MAX_PATCH_BYTES = 12 * 1024
 
-const GIT_DIFF_ARGS = new Set(['target', 'paths', 'glob', 'maxFiles', 'includePatch'])
+export interface GitDiffRequest {
+  stepIndex: number
+  target: 'worktree' | 'staged' | 'head'
+  paths?: string[]
+  glob?: string
+  maxFiles?: number
+  includePatch?: boolean
+}
+
+const GIT_DIFF_ARGS = new Set(['stepIndex', 'target', 'paths', 'glob', 'maxFiles', 'includePatch'])
+const BATCH_DIFF_EXAMPLE = 'diff("worktree", paths=["a.ts","b.ts"], includePatch=true)'
 const DIFF_HELP = `Use diff("head", maxFiles=200), diff("staged"), diff("worktree") or diff("b1"). For patches use ${BATCH_DIFF_EXAMPLE}.`
 
 export function diffTarget(value: unknown): 'worktree' | 'staged' | 'head' | 'ledger' {
@@ -77,18 +86,17 @@ function boundedPatch(text: string): { text: string; bytes: number; truncated: b
  */
 export async function prepareQueryGitDiff(
   root: string,
-  args: Record<string, unknown>,
-  stepIndex: number,
+  args: GitDiffRequest,
   exec?: ForgeExec,
   getHostService?: (name: string) => unknown,
 ): Promise<Record<string, unknown>> {
   const target = diffTarget(args.target)
   if (target === 'ledger') throw new Error('q.diff requires a Git target. ' + DIFF_HELP)
-  if (args.view !== undefined) throw new Error('q.diff view is only supported for ledger batches. ' + DIFF_HELP)
+  if ('view' in args) throw new Error('q.diff view is only supported for ledger batches. ' + DIFF_HELP)
   // Reject unknown selectors before an unfiltered Git snapshot can be taken.
   for (const key of Object.keys(args)) {
     if (!GIT_DIFF_ARGS.has(key)) {
-      throw new Error(`EPARAM: steps[${stepIndex}].args.${key} (q.diff) is unknown for this operation. ${DIFF_HELP}`)
+      throw new Error(`EPARAM: steps[${args.stepIndex}].args.${key} (q.diff) is unknown for this operation. ${DIFF_HELP}`)
     }
   }
   const paths = exactPaths(root, args.paths)
@@ -102,7 +110,7 @@ export async function prepareQueryGitDiff(
   if (typeof args.glob === 'string' && args.glob.length > 2_048) {
     throw new Error('q.diff glob exceeds 2048 characters')
   }
-  if (args.maxFiles !== undefined && (!Number.isSafeInteger(args.maxFiles) || (args.maxFiles as number) < 1 || (args.maxFiles as number) > MAX_FILES)) {
+  if (args.maxFiles !== undefined && (!Number.isSafeInteger(args.maxFiles) || args.maxFiles < 1 || args.maxFiles > MAX_FILES)) {
     throw new Error(`q.diff maxFiles must be from 1 to ${MAX_FILES}`)
   }
   const includePatch = args.includePatch === true

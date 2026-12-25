@@ -1,15 +1,14 @@
-/** Input-bound evidence for Bash commands and opt-in function targets. */
+/** Input-bound evidence for commands archived by forge_bash.check. */
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
 import { dshAgentIdentity } from '../src/dsh-identity.ts'
 import { readLedgerTail, workspaceKey } from '../src/ledger.ts'
 import { appendRecord, newRecordId, verificationStore, VERIFICATION_SCHEMA,
-  type CheckResult, type VerificationRecord } from '../src/verification.ts'
+  type CheckResult, type CheckStatus, type VerificationRecord } from '../src/verification.ts'
 import { captureInputs, changedInputs } from './verify-inputs.ts'
 import { workdirOf, type ForgeExec } from './exec.ts'
-import { programFor, targetResult, type Program, type Verdict } from './verify-target.ts'
-import type { createBashTool } from './tools-bash.ts'
+
+export type Verdict = { status: CheckStatus, reason?: string, passed?: number, failed?: number, skipped?: number }
 
 type Output = {status:string, exitCode:number, stdout:string, stderr:string, stdoutTruncated:boolean, stderrTruncated:boolean, outputRef?:string}
 type Run = Verdict
@@ -80,47 +79,21 @@ function outputDigest(out:Output) {
     truncated:stdout.truncated||stderr.truncated,streams:{stdout,stderr}}
 }
 
-function normalizeVerifyArgs(input: Record<string, unknown>): Record<string, unknown> {
-  const args = { ...input }
-  // Drop discriminator-irrelevant placeholders filled by strict/forced-fill upstreams.
-  if (args.kind === 'rust') {
-    delete args.argsJson
-    delete args.expectJson
-  } else if (args.kind === 'javascript' || args.kind === 'python') {
-    delete args.suite
+function findBatch(store: ReturnType<typeof verificationStore>, id: number) {
+  const recent = readLedgerTail(store, 64)
+  for (let i = recent.length - 1; i >= 0; i--) {
+    if (recent[i]!.id === id) return recent[i]
   }
-  return args
-}
-
-export function createVerifyTool(bash:ReturnType<typeof createBashTool>) {
-  return {
-    name:'forge_verify',
-    description:'Check a JS/Python function (runs module initialization, needs expectJson to pass) or one exact Rust test. Use forge_bash for commands.',
-    parameters:{
-      kind:{type:'string',required:true,enum:['javascript','python','rust']},
-      target:{type:'string',required:true,description:'file.js#export, file.py#function or Cargo.toml#module::test. Rust needs .rs inputs.'},
-      argsJson:{type:'string',description:'Function arguments as a JSON array.'},
-      expectJson:{type:'string',description:'Expected JSON return value.'},
-      suite:{type:'string',description:'Rust lib, bin:name or test:name.'},
-      batch:{type:'integer',description:'Positive ledger batch in this root session.'},
-      files:{type:'array',items:{type:'string'},description:'Additional workspace-relative inputs, e.g. tests and config.'},
-      timeoutMs:{type:'integer'},
-    } satisfies ParameterSchemaSpec,
-    hygiene:{zeroMeansAbsent:['batch','timeoutMs'], normalize: normalizeVerifyArgs},
-    output:{schema:{type:'object',additionalProperties:true,properties:{status:{type:'string',required:true}}} as const,
-      render:(_args:unknown,value:Record<string,unknown>)=>[{type:'text' as const,text:JSON.stringify(value)}]},
-    isConcurrencySafe:()=>false,
-    async execute(args:Record<string,unknown>,exec?:ForgeExec) {
-      const program=programFor(args)
-      const { verification } = await runChecked(args, exec,
-        () => bash.runProgram(program.argv,program.stdin,args.timeoutMs,exec), program)
-      return verification
-    },
+  if (recent.length < 64) return undefined
+  const all = readLedgerTail(store, Number.MAX_SAFE_INTEGER)
+  for (let i = all.length - 1; i >= 0; i--) {
+    if (all[i]!.id === id) return all[i]
   }
+  return undefined
 }
 
 export async function runChecked<T extends Output>(args:Record<string,unknown>, exec:ForgeExec | undefined,
-    execute:()=>Promise<T | {error:string}>, program?:Program) {
+    execute:()=>Promise<T | {error:string}>) {
   const kind=String(args.kind)
   const root=realpathSync(workdirOf(exec))
   const identity=dshAgentIdentity(exec?.agent)
@@ -130,42 +103,36 @@ export async function runChecked<T extends Output>(args:Record<string,unknown>, 
   const expected=new Map<string,string|null>()
   if (batch!==undefined) {
     if (!Number.isSafeInteger(batch) || batch<1) throw new Error('provide a positive batch number')
-    const record=readLedgerTail(store,Number.MAX_SAFE_INTEGER).find(row=>row.id===batch)
+    const record=findBatch(store,batch)
     if (!record?.dsh || (record.dsh.rootSessionId ?? record.dsh.sessionId)!==identity.rootSessionId) throw new Error('batch is unavailable in this root session')
     for (const node of record.nodes) expected.set(node.file,node.after)
   }
-  const files=[...new Set([...expected.keys(), ...((args.files as string[] | undefined) ?? []), ...(program?[program.file]:[])])]
+  const files=[...new Set([...expected.keys(), ...((args.files as string[] | undefined) ?? [])])]
   const {hashes:before,missing,scope}=await captureInputs(root,files,expected,exec)
-  if (program && !before.some(item=>item.file===program.file && item.hash)) throw Error('Missing target file')
-  if (kind==='rust' && !before.some(item=>item.file.endsWith('.rs') && item.hash)) throw Error('Select the Rust test source in files or batch')
   const startedAt=new Date().toISOString()
   const out=await execute()
   if ('error' in out) throw new Error(out.error)
-  const checkKind=program?.marker?'function':kind==='process'?'process':'tests'
-  const process=interpretRun(out,program ? (program.marker?'process':'cargo') : kind)
-  const run=program ? (process.status==='passed' && (out.stdoutTruncated || out.stderrTruncated)
-    ? unknown('target output truncated') : targetResult(program,out.stdout,process)) : process
+  const checkKind=kind==='process'?'process':'tests'
+  const process=interpretRun(out,kind)
   const changed=await changedInputs(root,before,missing,exec)
   const recipeId=hash(JSON.stringify([kind,args.command,args.target,args.argsJson,args.expectJson,args.suite])), id=newRecordId()
-  const status=changed.length ? 'stale' : run.status
-  const reason=changed.length ? 'inputs changed during execution' : run.reason
+  const status=changed.length ? 'stale' : process.status
+  const reason=changed.length ? 'inputs changed during execution' : process.reason
   const limitation=[scope.unresolved ? scope.unresolved+' unresolved imports.' : '',
     scope.limited ? 'Incomplete dependency scan.' : '', 'Local JS/TS and Python imports only. Other dependencies can change.'].filter(Boolean).join(' ')
   const tracked=before.map(item=>item.file)
   const check:CheckResult={id:kind,kind:checkKind,status,reason,
     coverage:{files:tracked.length,limitation},
-    ...(run.passed !== undefined ? {tests:{passed:run.passed,failed:run.failed ?? 0,skipped:run.skipped ?? 0}} : {}),
-    findings:run.status==='failed' ? [{code:kind,message:run.reason ?? 'tests failed'}] : [],
+    ...(process.passed !== undefined ? {tests:{passed:process.passed,failed:process.failed ?? 0,skipped:process.skipped ?? 0}} : {}),
+    findings:process.status==='failed' ? [{code:kind,message:process.reason ?? 'tests failed'}] : [],
     execution:{callId:(exec as {callId?:string})?.callId ?? id,recipeId,exitCode:out.exitCode,output:outputDigest(out)}}
   const record:VerificationRecord={schema:VERIFICATION_SCHEMA,id,workspaceId:workspaceKey(root),batchIds:batch?[batch]:[],
     afterHashes:before,dependencyScope:scope,missingCandidates:missing,checks:[check],requiredChecks:[kind],startedAt,finishedAt:new Date().toISOString(),
     provenance:'host-execution',recipeId,exitCode:out.exitCode}
   const saved=await appendRecord(store,root,record)
-  const details=!program || status==='passed' || run.returned ? undefined : (out.stderr+'\n'+out.stdout).trim().slice(-1800)
-  const verification={ ...run,status,kind,process:out.status,exitCode:out.exitCode,archived:saved.ok,inputs:tracked.length,files:tracked,dependencyScope:scope,limitation,
-    ...(program?{target:args.target}:{}),
+  const verification={ ...process,status,kind,process:out.status,exitCode:out.exitCode,archived:saved.ok,inputs:tracked.length,files:tracked,dependencyScope:scope,limitation,
     ...(saved.ok ? {recordId:saved.id} : {archiveError:saved.detail}),...(batch?{batch}:{}),
-    ...(reason?{reason}:{}),...(details?{details}:{}),...(changed.length?{changed}:{}),
+    ...(reason?{reason}:{}),...(changed.length?{changed}:{}),
     ...('outputRef' in out && out.outputRef ? {outputRef:out.outputRef}:{}),
   }
   return {out,verification}

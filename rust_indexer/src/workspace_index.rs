@@ -951,6 +951,44 @@ fn to_forward_slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+#[cfg(any(windows, test))]
+fn component_eq_case_insensitive(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            pa.as_os_str().to_string_lossy().to_lowercase()
+                == pb.as_os_str().to_string_lossy().to_lowercase()
+        }
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::CurDir, Component::CurDir) => true,
+        (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => {
+            na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn strip_prefix_case_insensitive(root: &Path, path: &Path) -> Option<String> {
+    let mut root_comps = root.components().filter(|c| !matches!(c, Component::CurDir));
+    let mut path_comps = path.components().filter(|c| !matches!(c, Component::CurDir));
+    for rc in &mut root_comps {
+        let pc = path_comps.next()?;
+        if !component_eq_case_insensitive(rc, pc) {
+            return None;
+        }
+    }
+    let mut tail = Vec::new();
+    for pc in path_comps {
+        match pc {
+            Component::Normal(seg) => tail.push(seg.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(tail.join("/"))
+}
+
 fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
     if path.is_relative() {
         let mut parts: Vec<String> = Vec::new();
@@ -971,20 +1009,9 @@ fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
 
     #[cfg(windows)]
     {
-        let root_str = canonical_workspace_key(&root.to_string_lossy());
-        let path_raw = clean_path.to_string_lossy().replace('/', "\\");
-        let path_low = path_raw.to_lowercase();
-        if path_low == root_str {
-            return Some(String::new());
-        }
-        let prefix = if root_str.ends_with('\\') {
-            root_str
-        } else {
-            format!("{root_str}\\")
-        };
-        if path_low.starts_with(&prefix) {
-            let tail = &path_raw[prefix.len()..];
-            return Some(tail.replace('\\', "/"));
+        let clean_root = strip_verbatim_prefix(root.to_path_buf());
+        if let Some(rel) = strip_prefix_case_insensitive(&clean_root, &clean_path) {
+            return Some(rel);
         }
     }
 
@@ -992,6 +1019,13 @@ fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
         let canon = strip_verbatim_prefix(canon);
         if let Ok(stripped) = canon.strip_prefix(root) {
             return Some(to_forward_slash(stripped));
+        }
+        #[cfg(windows)]
+        {
+            let clean_root = strip_verbatim_prefix(root.to_path_buf());
+            if let Some(rel) = strip_prefix_case_insensitive(&clean_root, &canon) {
+                return Some(rel);
+            }
         }
     }
 
@@ -1505,5 +1539,42 @@ mod tests {
 
         let old_cands = candidate_files(&root_str, &["before_external_edit"], false).unwrap();
         assert!(!old_cands.contains(&f));
+    }
+
+    #[test]
+    fn normalize_rel_path_handles_unicode_case_folding_without_panicking() {
+        // U+0130 ('İ', 2 UTF-8 bytes) folds to "i\u{0307}" (3 UTF-8 bytes) and
+        // U+212A ('K', 3 UTF-8 bytes) folds to "k" (1 UTF-8 byte).
+        let root = Path::new("/Users/\u{0130}stanbul/\u{212A}ey/Repo");
+        let child = Path::new("/users/i\u{0307}stanbul/kEy/repo/src/lib.rs");
+        assert_eq!(
+            strip_prefix_case_insensitive(root, child).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            strip_prefix_case_insensitive(root, Path::new("/users/i\u{0307}stanbul/key/repo"))
+                .as_deref(),
+            Some("")
+        );
+        assert!(strip_prefix_case_insensitive(
+            root,
+            Path::new("/users/i\u{0307}stanbul/key/repo2/src/lib.rs")
+        )
+        .is_none());
+
+        #[cfg(windows)]
+        {
+            let win_root = Path::new(r"C:\Users\İstanbul\Key\Repo");
+            let win_child = Path::new("c:\\users\\i\u{0307}stanbul\\key\\repo\\src\\mod.rs");
+            assert_eq!(
+                normalize_rel_path(win_root, win_child).as_deref(),
+                Some("src/mod.rs")
+            );
+            let win_same_case_fold = Path::new(r"c:\users\İstanbul\Key\repo\src\a.rs");
+            assert_eq!(
+                normalize_rel_path(win_root, win_same_case_fold).as_deref(),
+                Some("src/a.rs")
+            );
+        }
     }
 }

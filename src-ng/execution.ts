@@ -18,8 +18,8 @@ async function withWorkspaceWrite<T>(workspace: string, operation: () => Promise
     if (workspaceWriteTails.get(key) === current) workspaceWriteTails.delete(key)
   }
 }
-import { canonicalTarget } from './fs-paths.ts'
-import { resolveWorkdir, type WorkingDirectories, type ForgeExec } from './exec.ts'
+import { canonicalTarget } from '../src/fs-paths.ts'
+import { resolveWorkdir, samePath, type NativeWriteOptions, type WorkingDirectories, type ForgeExec } from './exec.ts'
 
 interface FsTarget { targetKey: unknown; displayPath: string }
 export interface ForgeSandboxPolicy { mode: 'read-only' | 'workspace-write' | 'danger-full-access'; workspaceRoot: string; additionalWritableRoots?: string[] }
@@ -51,14 +51,17 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
     }
     const cwd = await resolveWorkdir(exec, workingDirectories)
     const policy = provider.sandboxMode === undefined ? undefined : policyService?.resolve({ session: exec?.agent?.session })
+    const sandboxMode: ForgeExec['sandboxMode'] = policy?.mode
+      ?? (provider.sandboxMode === 'read-only' || provider.sandboxMode === 'workspace-write' || provider.sandboxMode === 'danger-full-access'
+        ? provider.sandboxMode : undefined)
     const authorizeNativePaths = async (files: readonly string[]) => {
       for (const file of files) {
         exec?.signal?.throwIfAborted()
         const absolute = path.resolve(file)
         const mapped = provider.processPathFromHostPath(absolute)
         const target = await provider.resolve(absolute, { cwd, signal: exec?.signal })
-        if (!mapped || canonicalTarget(path.resolve(mapped)) !== canonicalTarget(absolute)
-          || canonicalTarget(path.resolve(provider.processPath(target))) !== canonicalTarget(absolute)) {
+        if (!mapped || !samePath(canonicalTarget(path.resolve(mapped)), canonicalTarget(absolute))
+          || !samePath(canonicalTarget(path.resolve(provider.processPath(target))), canonicalTarget(absolute))) {
           throw new Error('forge native target is not shared with this DSH execution world; use provider-backed DSH file tools')
         }
       }
@@ -72,7 +75,7 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
       const prefix = wildcard < 0 ? raw : raw.slice(0, wildcard).replace(/[^\\/]*$/, '') || '.'
       await authorizeNativePaths([path.resolve(cwd, prefix)])
     }
-    const prepareNativeWrite = async (files: readonly string[]) => {
+    const prepareNativeWrite = async (files: readonly string[], options?: NativeWriteOptions) => {
       await authorizeNativePaths(files)
       for (const file of [...new Set(files)]) {
         exec?.signal?.throwIfAborted()
@@ -80,9 +83,9 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
         if (provider.sandboxMode !== undefined) {
           if (!policy || !provider.checkedTarget) throw new Error('forge requires the DSH sandbox policy and canonical mutation fence for this provider')
           const checked = await provider.checkedTarget(target, policy)
-          if (canonicalTarget(provider.processPath(checked)) !== canonicalTarget(file)) throw new Error('DSH sandbox target changed while preparing the write')
+          if (!samePath(canonicalTarget(provider.processPath(checked)), canonicalTarget(file))) throw new Error('DSH sandbox target changed while preparing the write')
         }
-        if (!events.waterfall) continue
+        if (options?.skipWriteIntent || !events.waterfall) continue
         if (!provider.stat) throw new Error('DSH write-intent requires provider.stat')
         const intent = await events.waterfall('fs/write-intent', target, exec, () => undefined)
         if (intent === undefined) continue
@@ -93,7 +96,7 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
         }
       }
     }
-    const withNativeWrite = async <T>(files: readonly string[], operation: () => Promise<T> | T): Promise<T> => {
+    const withNativeWrite = async <T>(files: readonly string[], operation: () => Promise<T> | T, options?: NativeWriteOptions): Promise<T> => {
       return withWorkspaceWrite(cwd, async () => {
         await authorizeNativePaths(files)
         if (provider.sandboxMode !== undefined && !provider.withLock) throw new Error('forge requires the DSH shared-local provider transaction lock')
@@ -103,13 +106,17 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
           if (index < keys.length && provider.withLock) return provider.withLock(keys[index], () => lock(index + 1))
           const current = await Promise.all(files.map(file => provider.resolve(file, { cwd, signal: exec?.signal })))
           if (current.some((target, i) => target.targetKey !== targets[i].targetKey)) throw new Error('native target changed while waiting for the DSH provider lock')
-          await prepareNativeWrite(files)
+          await prepareNativeWrite(files, options)
           exec?.signal?.throwIfAborted()
           const result = await operation()
           if (provider.stat && events.emit) {
             for (const target of current) {
-              const state = await provider.stat(target)
-              events.emit('fs/observed', target, state ? { kind: 'present', version: state.version } : { kind: 'absent' }, exec)
+              try {
+                const state = await provider.stat(target)
+                events.emit('fs/observed', target, state ? { kind: 'present', version: state.version } : { kind: 'absent' }, exec)
+              } catch {
+                // Post-commit observation failure must never fail a committed write.
+              }
             }
           }
           return result
@@ -134,6 +141,6 @@ export function createExecutionGuard(hostProvider: ForgeFileSystem | undefined, 
       // return before the finish check (ABA). DSH's readText uses it too.
       return { path: provider.processPath(target), finish }
     }
-    return { ...exec, cwd, authorizeNativePaths, prepareNativeWrite, withNativeWrite, beginNativeRead }
+    return { ...exec, cwd, ...(sandboxMode ? { sandboxMode } : {}), authorizeNativePaths, prepareNativeWrite, withNativeWrite, beginNativeRead }
   }
 }

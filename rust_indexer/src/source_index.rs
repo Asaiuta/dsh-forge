@@ -53,7 +53,7 @@ impl ParsedSource {
         let fact_weight = *self.trace_weight.get_or_init(|| {
             result
                 .as_ref()
-                .map_or(0, |(facts, _)| facts.to_string().len())
+                .map_or(0, |(facts, _)| crate::budget::json_bytes(facts))
         });
         let mut cache = index()
             .lock()
@@ -265,6 +265,7 @@ pub fn load(path: &Path, language: &'static str) -> Result<Arc<ParsedSource>, V2
         if let Some(entry) = cache.files.get_mut(&key) {
             if entry.stamp == before && entry.language == language {
                 entry.last_used = Instant::now();
+                crate::metrics::source(true);
                 return Ok(Arc::clone(&entry.value));
             }
         }
@@ -276,6 +277,7 @@ pub fn load(path: &Path, language: &'static str) -> Result<Arc<ParsedSource>, V2
         (generation, InflightLoad { path: key.clone() })
     };
 
+    crate::metrics::source(false);
     let (source, revision) = read_source(&path.to_string_lossy())?;
     let syntax = FileSyntax::parse(path, &source, language)
         .ok_or_else(|| V2Error::eio("source parser returned no tree", "retry the query"))?;

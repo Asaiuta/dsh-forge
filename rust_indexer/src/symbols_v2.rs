@@ -6,10 +6,13 @@ use crate::guard::sha256_hex;
 use crate::lang;
 use crate::symbol::Symbol;
 use crate::v2::CursorStore;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-fn string_arg<'a>(req: &'a Value, name: &str) -> Result<Option<&'a str>, V2Error> {
+pub(crate) fn string_arg<'a>(
+    req: &'a Map<String, Value>,
+    name: &str,
+) -> Result<Option<&'a str>, V2Error> {
     match req.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.trim())),
@@ -20,6 +23,129 @@ fn string_arg<'a>(req: &'a Value, name: &str) -> Result<Option<&'a str>, V2Error
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineDetail {
+    Summary,
+    Full,
+}
+
+impl OutlineDetail {
+    pub fn parse(detail: Option<&str>) -> Result<Self, V2Error> {
+        match detail {
+            None | Some("summary") => Ok(Self::Summary),
+            Some("full") => Ok(Self::Full),
+            _ => Err(V2Error::eparam(
+                "outline detail must be summary or full",
+                "choose summary or full",
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SymbolMode {
+    Exact,
+    Fuzzy,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SymbolView {
+    Outline {
+        path: String,
+        detail: OutlineDetail,
+    },
+    Definitions {
+        path: Option<String>,
+        name: String,
+        mode: SymbolMode,
+    },
+    References {
+        path: Option<String>,
+        name: String,
+        target_file: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SymbolSpec {
+    pub view: SymbolView,
+    pub cursor: Option<String>,
+}
+
+impl SymbolSpec {
+    /// Both front ends resolve their own selector spelling before this boundary.
+    pub fn compile(
+        args: &Map<String, Value>,
+        view: &str,
+        symbol: Option<&str>,
+        target_file: Option<&str>,
+    ) -> Result<Self, V2Error> {
+        let detail = string_arg(args, "detail")?;
+        if detail.is_some() && view != "outline" {
+            return Err(V2Error::eparam("detail is only valid for outline", "choose outline"));
+        }
+        let mode = match string_arg(args, "mode")? {
+            None | Some("exact") => SymbolMode::Exact,
+            Some("fuzzy") if view == "definitions" => SymbolMode::Fuzzy,
+            Some("fuzzy") => return Err(V2Error::eparam(
+                "fuzzy mode applies only to definitions",
+                r#"use symbols("render", view="definitions", mode="fuzzy") or omit mode"#,
+            )),
+            _ => return Err(V2Error::eparam(
+                "mode must be exact or fuzzy",
+                "use exact for identity lookup or fuzzy for ranked candidates",
+            )),
+        };
+        if target_file.is_some() && view != "references" {
+            return Err(V2Error::eparam("targetFile is only valid for references", "choose references"));
+        }
+        let path = string_arg(args, "path")?.map(str::to_owned);
+        let cursor = string_arg(args, "cursor")?.map(str::to_owned);
+        let view = match view {
+            "outline" => {
+                let (Some(path), None) = (path, symbol) else {
+                    return Err(V2Error::eparam(
+                        "outline requires path and takes no symbol",
+                        "use path for one source file",
+                    ));
+                };
+                SymbolView::Outline { path, detail: OutlineDetail::parse(detail)? }
+            }
+            "definitions" | "references" => {
+                let name = symbol.ok_or_else(|| V2Error::eparam(
+                    "definitions/references require symbol",
+                    "pass an exact name or qualified name",
+                ))?;
+                if name.len() > 512 {
+                    return Err(V2Error::eparam("symbol exceeds 512 bytes", "pass a shorter exact name"));
+                }
+                if view == "definitions" {
+                    SymbolView::Definitions { path, name: name.to_owned(), mode }
+                } else {
+                    let needle = reference_needle(name);
+                    if needle.is_empty() || !needle.chars().all(identifier_char) {
+                        return Err(V2Error::eparam(
+                            "references needs an identifier or qualified identifier",
+                            "pass the symbol name without a call or signature",
+                        ));
+                    }
+                    SymbolView::References {
+                        path,
+                        name: name.to_owned(),
+                        target_file: target_file.map(str::to_owned),
+                    }
+                }
+            }
+            _ => return Err(V2Error::eparam(
+                "view must be outline, definitions or references",
+                "pick one symbol view",
+            )),
+        };
+        Ok(Self { view, cursor })
+    }
+}
+
 fn display_path(root: &Path, file: &Path) -> String {
     file.strip_prefix(root)
         .unwrap_or(file)
@@ -27,13 +153,15 @@ fn display_path(root: &Path, file: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn definition_rows(
+fn definition_rows<'a>(
     symbols: &[Symbol],
     query: Option<&str>,
-    mode: &str,
+    query_normalized: Option<&[char]>,
+    mode: SymbolMode,
     file: &str,
     revision: &str,
-    lines: &[&str],
+    source: &'a str,
+    lines: &mut Option<Vec<&'a str>>,
     depth: usize,
     summary: bool,
     rows: &mut Vec<Value>,
@@ -41,8 +169,9 @@ fn definition_rows(
     for symbol in symbols {
         let qualified = symbol.qualified_name.replace("::", ".");
         let score = query.map(|name| {
-            if mode == "fuzzy" {
-                fuzzy_symbol_score(name, &symbol.name).max(fuzzy_symbol_score(name, &qualified))
+            if mode == SymbolMode::Fuzzy {
+                let q = query_normalized.unwrap_or(&[]);
+                fuzzy_symbol_score(q, &symbol.name).max(fuzzy_symbol_score(q, &qualified))
             } else if name == symbol.name || name == qualified {
                 Some(1_000)
             } else {
@@ -54,14 +183,20 @@ fn definition_rows(
         let hidden = summary && (symbol.kind == "field"
             || (symbol.kind == "object" && symbol.list_member == Some(true)));
         if !hidden && (query.is_none() || score.is_some_and(|score| score.is_some())) {
+            let line_slice = lines.get_or_insert_with(|| source.split('\n').collect());
+            let sig = line_slice
+                .get(symbol.start_line.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("")
+                .trim();
             let mut row = json!({
                 "path": file, "name": symbol.name, "qualifiedName": symbol.qualified_name,
                 "kind": symbol.kind, "startLine": symbol.start_line, "endLine": symbol.end_line,
                 "commentStartLine": symbol.comment_start_line, "depth": depth,
-                "signature": clip_line(lines.get(symbol.start_line.saturating_sub(1) as usize).copied().unwrap_or("")),
+                "signature": clip_line(sig),
                 "revision": revision, "evidence": "definition",
             });
-            if mode == "fuzzy" {
+            if mode == SymbolMode::Fuzzy {
                 row["matchScore"] = json!(score.flatten().unwrap_or(0));
             }
             rows.push(row);
@@ -69,9 +204,11 @@ fn definition_rows(
         definition_rows(
             &symbol.children,
             query,
+            query_normalized,
             mode,
             file,
             revision,
+            source,
             lines,
             depth + 1,
             summary,
@@ -91,16 +228,15 @@ fn normalize_symbol_match(value: &str) -> Vec<char> {
 /// Exact, prefix, substring, then ordered-subsequence matching. The score is
 /// deterministic and used only for candidate ordering, never as proof of
 /// symbol identity.
-fn fuzzy_symbol_score(query: &str, candidate: &str) -> Option<u32> {
-    let query = normalize_symbol_match(query);
+fn fuzzy_symbol_score(query: &[char], candidate: &str) -> Option<u32> {
     let candidate = normalize_symbol_match(candidate);
     if query.is_empty() || candidate.is_empty() {
         return None;
     }
-    if query == candidate {
+    if candidate.as_slice() == query {
         return Some(1_000);
     }
-    if candidate.starts_with(&query) {
+    if candidate.starts_with(query) {
         return Some(900 + (100 * query.len() / candidate.len()) as u32);
     }
     if candidate.windows(query.len()).any(|window| window == query) {
@@ -109,7 +245,7 @@ fn fuzzy_symbol_score(query: &str, candidate: &str) -> Option<u32> {
     let mut cursor = 0usize;
     let mut first = None;
     let mut last = 0usize;
-    for wanted in &query {
+    for wanted in query {
         let relative = candidate[cursor..].iter().position(|ch| ch == wanted)?;
         let found = cursor + relative;
         first.get_or_insert(found);
@@ -119,6 +255,11 @@ fn fuzzy_symbol_score(query: &str, candidate: &str) -> Option<u32> {
     let span = last.saturating_sub(first.unwrap_or(last)) + 1;
     let gaps = span.saturating_sub(query.len());
     Some(600u32.saturating_sub((gaps.min(599)) as u32))
+}
+
+fn reference_needle(name: &str) -> &str {
+    let leaf = name.rsplit_once('.').map_or(name, |(_, leaf)| leaf);
+    leaf.split("::").last().unwrap_or(leaf)
 }
 
 fn identifier_char(c: char) -> bool {
@@ -248,33 +389,23 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             ));
         }
     }
-    let view = string_arg(req, "view")?.unwrap_or("");
-    if !["outline", "definitions", "references"].contains(&view) {
-        return Err(V2Error::eparam(
-            "view must be outline, definitions or references",
-            "pick one symbol view",
-        ));
-    }
-    let detail = string_arg(req, "detail")?;
-    if detail.is_some() && (view != "outline" || !matches!(detail, Some("summary" | "full"))) {
-        return Err(V2Error::eparam("detail is only valid for outline", "choose summary or full"));
-    }
-    let summary = view == "outline" && detail != Some("full");
-    let mode = string_arg(req, "mode")?.unwrap_or("exact");
-    if !["exact", "fuzzy"].contains(&mode) {
-        return Err(V2Error::eparam(
-            "mode must be exact or fuzzy",
-            "use exact for identity lookup or fuzzy for ranked candidates",
-        ));
-    }
-    if mode == "fuzzy" && view != "definitions" {
-        return Err(V2Error::eparam(
-            "fuzzy mode applies only to definitions",
-            r#"use symbols("render", view="definitions", mode="fuzzy") or omit mode"#,
-        ));
-    }
-    let root_arg = string_arg(req, "root")?
+    let spec = SymbolSpec::compile(
+        object,
+        string_arg(object, "view")?.unwrap_or(""),
+        string_arg(object, "symbol")?,
+        string_arg(object, "targetFile")?,
+    )?;
+    let root = string_arg(object, "root")?
         .ok_or_else(|| V2Error::eparam("root is required", "pass the workspace root"))?;
+    query_symbols(&spec, root, cursors, &mut Default::default())
+}
+
+pub fn query_symbols(
+    spec: &SymbolSpec,
+    root_arg: &str,
+    cursors: &mut CursorStore,
+    batch: &mut crate::semantic_index::QueryBatch,
+) -> Result<(Value, String), V2Error> {
     let root = PathBuf::from(root_arg);
     if !root.is_absolute() {
         return Err(V2Error::eparam(
@@ -282,41 +413,34 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             "pass the resolved workspace root",
         ));
     }
-    let path_arg = string_arg(req, "path")?;
-    let query = string_arg(req, "symbol")?;
-    let target_file=string_arg(req,"targetFile")?;
-    let binding_name=query.map(|symbol|symbol.split(&['.',':'][..]).next().unwrap_or(symbol)).unwrap_or("");
-
-    if target_file.is_some() && view!="references" {
-        return Err(V2Error::eparam("targetFile is only valid for references","choose references"));
-    }
-    if view == "outline" && (path_arg.is_none() || query.is_some()) {
-        return Err(V2Error::eparam(
-            "outline requires path and takes no symbol",
-            "use path for one source file",
-        ));
-    }
-    if view != "outline" && query.is_none() {
-        return Err(V2Error::eparam(
-            "definitions/references require symbol",
-            "pass an exact name or qualified name",
-        ));
-    }
-    if query.is_some_and(|name| name.len() > 512) {
-        return Err(V2Error::eparam(
-            "symbol exceeds 512 bytes",
-            "pass a shorter exact name",
-        ));
-    }
+    // Keep the protocol-v2 cursor identity independent of the DSL spelling.
+    let (view, path_arg, query, mode, target_file) = match &spec.view {
+        SymbolView::Outline { path, .. } => {
+            ("outline", Some(path.as_str()), None, SymbolMode::Exact, None)
+        }
+        SymbolView::Definitions { path, name, mode } => {
+            ("definitions", path.as_deref(), Some(name.as_str()), *mode, None)
+        }
+        SymbolView::References { path, name, target_file } => (
+            "references",
+            path.as_deref(),
+            Some(name.as_str()),
+            SymbolMode::Exact,
+            target_file.as_deref(),
+        ),
+    };
+    let summary = matches!(spec.view, SymbolView::Outline { detail: OutlineDetail::Summary, .. });
+    let references = matches!(spec.view, SymbolView::References { .. });
+    let outline = matches!(spec.view, SymbolView::Outline { .. });
     let key = format!(
         "symbols:{}",
         sha256_hex(
-            json!([root_arg, view, path_arg, query, mode,target_file,summary])
+            json!([root_arg, view, path_arg, query, mode, target_file, summary])
                 .to_string()
                 .as_bytes()
         )
     );
-    if let Some(cursor) = string_arg(req, "cursor")? {
+    if let Some(cursor) = spec.cursor.as_deref() {
         let payload = cursors.take(cursor, &key)?;
         let rows = payload["items"]
             .as_array()
@@ -333,7 +457,7 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
         );
     }
     let scope = path_arg
-        .map(|p| crate::query_contract::workspace_scope(&root, p))
+        .map(|p| crate::paths::workspace_scope(&root, p))
         .transpose()?
         .unwrap_or_else(|| root.clone());
     if !scope.exists() {
@@ -342,7 +466,7 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             r#"check the path with files("src/*.ts")"#,
         ));
     }
-    if view == "outline" && !scope.is_file() {
+    if outline && !scope.is_file() {
         return Err(V2Error::eparam(
             "outline requires a regular source file",
             "definitions/references accept a directory",
@@ -356,45 +480,45 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
     } else { crate::walk_code_files_with_errors(&scope.to_string_lossy()) };
     files.sort();
     files.dedup();
-    let normalized_query = query.map(|name| name.replace("::", "."));
-    let needle = normalized_query
-        .as_deref()
-        .unwrap_or("")
-        .rsplit('.')
-        .next()
-        .unwrap_or("");
-    if view == "references" && (needle.is_empty() || !needle.chars().all(identifier_char)) {
-        return Err(V2Error::eparam(
-            "references needs an identifier or qualified identifier",
-            "pass the symbol name without a call or signature",
-        ));
-    }
+    let normalized_query = query.filter(|_| !references).map(|name| name.replace("::", "."));
+    let normalized_fuzzy = (mode == SymbolMode::Fuzzy)
+        .then(|| normalized_query.as_deref().map(normalize_symbol_match))
+        .flatten();
+    let (needle, binding_name) = match &spec.view {
+        SymbolView::References { name, .. } => (
+            reference_needle(name),
+            name.split(['.', ':']).next().unwrap_or(""),
+        ),
+        _ => ("", ""),
+    };
     let mut rows = Vec::new();
     let (mut scanned, mut skipped, mut partial) = (0, 0, 0);
     let mut heuristic = false;
     let mut bytes = 0;
     let mut syntax_limited=0usize;
     let mut resolver=crate::bindings::Resolver::new(&root,target,&files);
-    let mut cache=(view!="references").then(||crate::semantic_index::Batch::new(&root));
+    let mut cache = (!references).then(|| batch.get(&root));
     for file in files {
         let shown = display_path(&root, Path::new(&file));
         let previous = rows.len();
         let Some(language) = lang::detect_lang(&file).filter(|language| lang::supported(language))
         else {
-            if view != "references" && crate::geo::detect_geo_lang(&file).is_some() {
+            if !references && crate::geo::detect_geo_lang(&file).is_some() {
                 match crate::read_v2::read_source(&file) {
                     Ok((text, revision)) => {
-                        let lines: Vec<&str> = text.split('\n').collect();
+                        let mut lines: Option<Vec<&str>> = None;
                         let geo_rows = crate::geo::extract(&file, &text);
                         for item in geo_rows {
                             let before_len = rows.len();
                             definition_rows(
                                 std::slice::from_ref(&item.symbol),
                                 normalized_query.as_deref(),
+                                normalized_fuzzy.as_deref(),
                                 mode,
                                 &shown,
                                 &revision,
-                                &lines,
+                                &text,
+                                &mut lines,
                                 0,
                                 false,
                                 &mut rows,
@@ -424,7 +548,7 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             }
             continue;
         };
-        if let Some(cache) = &mut cache {
+        if let Some(cache) = cache.as_deref_mut() {
             let parsed=match cache.load(Path::new(&file),language,false) {
                 Ok((summary,_))=>summary,
                 Err(error) if scope.is_file()=>return Err(error),
@@ -433,7 +557,7 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             partial+=usize::from(parsed.partial);
             let text = parsed.source.as_str();
             let revision = parsed.revision.as_str();
-            let lines: Vec<&str> = text.split('\n').collect();
+            let mut lines: Option<Vec<&str>> = None;
             if parsed.partial && parsed.symbols.is_empty() {
                 // Broken-AST geometric fallback when Tree-sitter loses all declarations.
                 let geo_rows = crate::geo::extract(&file, text);
@@ -444,10 +568,12 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
                         definition_rows(
                             std::slice::from_ref(&item.symbol),
                             normalized_query.as_deref(),
+                            normalized_fuzzy.as_deref(),
                             mode,
                             &shown,
                             revision,
-                            &lines,
+                            text,
+                            &mut lines,
                             0,
                             false,
                             &mut rows,
@@ -462,10 +588,12 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
                 definition_rows(
                     &parsed.symbols,
                     normalized_query.as_deref(),
+                    normalized_fuzzy.as_deref(),
                     mode,
                     &shown,
                     revision,
-                    &lines,
+                    text,
+                    &mut lines,
                     0,
                     summary && matches!(language, "javascript" | "typescript" | "tsx"),
                     &mut rows,
@@ -482,12 +610,12 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             syntax_limited+=usize::from(!complete);
         }
         scanned += 1;
-        if view!="references" {bytes += rows[previous..].iter().map(json_bytes).sum::<usize>();}
+        if !references {bytes += rows[previous..].iter().map(json_bytes).sum::<usize>();}
         if bytes > CURSOR_TOTAL_BYTES {
             return Err(result_too_large());
         }
     }
-    if mode == "fuzzy" {
+    if mode == SymbolMode::Fuzzy {
         rows.sort_by(|left, right| {
             right["matchScore"]
                 .as_u64()
@@ -510,14 +638,14 @@ pub fn symbols(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String)
             "{partial} source file(s) had parse errors; definitions may be incomplete"
         )));
     }
-    if view=="references"{
+    if references {
         notes.push(json!("Syntax candidates only. Import evidence follows local JS/TS declarations. Runtime dispatch and absence remain unknown. Use search for comments and strings."));
     }
     let complete=skipped+partial+walk_errors+syntax_limited==0 && !walk_truncated && !resolver.limited;
     if walk_errors+syntax_limited>0 || walk_truncated || resolver.limited {notes.push(json!("Some files or bindings could not be scanned. See coverage."));}
     let mut coverage=json!({"view":view,"scanComplete":complete,"scannedFiles":scanned,"skippedFiles":skipped,"parseErrors":partial,
         "walkErrors":walk_errors,"walkTruncated":walk_truncated,"nodeLimitFiles":syntax_limited,"moduleLimitHit":resolver.limited,"heuristic":heuristic,"scope":path_arg.unwrap_or(".")});
-    if view == "outline" {
+    if outline {
         coverage["detail"] = json!(if summary { "summary" } else { "full" });
     }
     let total=rows.len();
@@ -732,6 +860,34 @@ const text = "local target ns.target";
         }
         assert!(page_count > 1);
         assert_eq!(names.len(), 600);
+    }
+
+    #[test]
+    fn reference_cursor_keeps_v2_identity_across_rpc_and_dsl() {
+        let ws = Workspace::new();
+        let body = format!("export function f() {{}}\n{}", "f();\n".repeat(300));
+        std::fs::write(ws.0.join("a.ts"), body).unwrap();
+        let mut cursors = CursorStore::default();
+        let request = ws.request(json!({
+            "view": "references", "path": "a.ts", "targetFile": "a.ts", "symbol": "f",
+            "mode": null, "cursor": null,
+        }));
+        let (page, _) = symbols(&request, &mut cursors).unwrap();
+        let cursor = page["nextCursor"].as_str().unwrap();
+        let root = ws.0.to_str().unwrap();
+        let resume = |selector: &str, store: &mut CursorStore| {
+            let dsl = format!("refs('{selector}',path='a.ts',cursor='{cursor}')");
+            let steps = crate::dsl::parse_query(&dsl).unwrap();
+            let crate::dsl::QueryStep::Refs(spec) = &steps[0] else { unreachable!() };
+            query_symbols(spec, root, store, &mut Default::default())
+        };
+        assert_eq!(resume("f", &mut cursors).unwrap_err().code, "ECURSOR");
+        assert_eq!(resume("other.ts#f", &mut cursors).unwrap_err().code, "ECURSOR");
+        let (next, _) = resume("a.ts#f", &mut cursors).unwrap();
+        assert_eq!(next["total"], page["total"]);
+        assert_eq!(next["semanticComplete"], false);
+        assert_eq!(next["items"][0]["startLine"], page["items"].as_array().unwrap().len() + 1);
+        assert_eq!(resume("a.ts#f", &mut cursors).unwrap_err().code, "ECURSOR");
     }
 
     #[test]

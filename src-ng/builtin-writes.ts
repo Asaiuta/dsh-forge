@@ -1,7 +1,7 @@
 /** Reversible, per-agent masks over inherited file and shell tools. Public SDK APIs only. */
 import path from 'node:path'
-import { canonicalTarget } from './fs-paths.ts'
-import { workdirOf, type ForgeExec } from './exec.ts'
+import { canonicalTarget } from '../src/fs-paths.ts'
+import { samePath, workdirOf, type ForgeExec } from './exec.ts'
 import type { NgConfig } from './config.ts'
 import type { ForgeFileSystem, ForgePolicyService } from './execution.ts'
 
@@ -31,21 +31,34 @@ function scopedView(tools: Registry, scope: unknown): ScopedView | undefined {
   return view && view.visible instanceof Map && view.restrictableNames instanceof Set
     ? { visible: view.visible, restrictable: view.restrictableNames } : undefined
 }
-const builtins = { edit: 'forge_edit', write: 'forge_file', apply_patch: 'forge_edit', read: 'forge_query', glob: 'forge_query', grep: 'forge_query' } as const
+const builtins = { edit: 'forge_edit', write: 'forge_edit', apply_patch: 'forge_edit', read: 'forge_query', glob: 'forge_query', grep: 'forge_query' } as const
 const overlap = { ops_read_files: 'forge_query', ops_inspect_local_file: 'forge_query' } as const
 const replacements = { ...builtins, ...overlap, pwsh: 'forge_bash' } as const
 type Name = keyof typeof replacements
 interface Mask { lift: () => void }
-interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string>; engineUnavailable?: boolean }
+interface SharedCheckCache { cwd: string; mapped: string; ok: boolean }
+interface Entry { masks: Map<Name, Mask>; reasons: Map<Name, string>; engineUnavailable?: boolean; sharedCheck?: SharedCheckCache }
+
+const MAX_TRACKED_AGENTS = 128
+const TRANSPORT_FAILURE_RE = /(?:forge-core.*(?:binary missing|exited|timed out|startup|disposed|invalid response|output closed|ENOENT|spawn)|(?:ENOENT|spawn).*forge-core)/i
 
 /** Diagnostics share masking readiness; never create an index or write files. */
-function providerReason(agent: Agent, mutates: boolean): string | undefined {
+function providerReason(agent: Agent, mutates: boolean, entry: Entry): string | undefined {
   if (!agent.ctx) return 'agent services unavailable'
   const fs = agent.ctx.get('fs') as ForgeFileSystem | undefined
   if (!fs || !['resolve', 'processPath', 'processPathFromHostPath', 'stat'].every(key => typeof fs[key as keyof ForgeFileSystem] === 'function')) return 'shared-local filesystem unavailable'
   const cwd = path.resolve(workdirOf({ agent }))
   const mapped = fs.processPathFromHostPath(cwd)
-  if (!mapped || canonicalTarget(path.resolve(mapped)) !== canonicalTarget(cwd)) return 'filesystem is not shared-local'
+  if (!mapped) return 'filesystem is not shared-local'
+  const resolvedMapped = path.resolve(mapped)
+  let sharedOk: boolean
+  if (entry.sharedCheck && entry.sharedCheck.cwd === cwd && entry.sharedCheck.mapped === resolvedMapped) {
+    sharedOk = entry.sharedCheck.ok
+  } else {
+    sharedOk = samePath(canonicalTarget(resolvedMapped), canonicalTarget(cwd))
+    entry.sharedCheck = { cwd, mapped: resolvedMapped, ok: sharedOk }
+  }
+  if (!sharedOk) return 'filesystem is not shared-local'
   if (fs.sandboxMode !== undefined) {
     const policy = agent.ctx.get('sandboxPolicy') as ForgePolicyService | undefined
     if (!policy || !fs.checkedTarget || !fs.withLock) return 'sandbox mutation fence unavailable'
@@ -78,14 +91,23 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
     // this runs inside a host lifecycle listener, where an exception is a crash.
     if (!enabled || stopped || reconciling || typeof agent?.ctx?.get !== 'function') return
     reconciling = true
-    const entry = entries.get(agent) ?? { masks: new Map<Name, Mask>(), reasons: new Map<Name, string>() }
-    entries.set(agent, entry)
+    let entry = entries.get(agent)
+    if (!entry) {
+      while (entries.size >= MAX_TRACKED_AGENTS) {
+        const oldest = entries.entries().next().value as [Agent, Entry] | undefined
+        if (!oldest) break
+        entries.delete(oldest[0])
+        for (const name of [...oldest[1].masks.keys()]) release(oldest[1], name)
+      }
+      entry = { masks: new Map<Name, Mask>(), reasons: new Map<Name, string>() }
+      entries.set(agent, entry)
+    }
     try {
       const scoped = agent.ctx.get('tools') as Registry | undefined
       const common = new Map<Name, string | undefined>()
       for (const mutates of [false, true]) {
         let reason: string | undefined
-        try { reason = providerReason(agent, mutates) } catch { reason = 'filesystem readiness unavailable' }
+        try { reason = providerReason(agent, mutates, entry) } catch { reason = 'filesystem readiness unavailable' }
         for (const name of (mutates ? ['edit', 'write', 'apply_patch'] : ['read', 'glob', 'grep', ...Object.keys(overlap)]) as Name[]) common.set(name, reason)
       }
       // Restrict only in a native root that actually declares our reader. A
@@ -104,9 +126,6 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
           const replacement = replacements[name]
           if (!view || !scoped?.restrict) reason = 'scoped restriction API unavailable'
           else if (!owned.has(replacement) || view.visible.get(replacement) !== owned.get(replacement)) reason = `${replacement} unavailable or conditional`
-          // A patch can also add, move and delete files. Require both live
-          // replacements and the same write policy used for edit and write.
-          else if (name === 'apply_patch' && (!owned.has('forge_file') || view.visible.get('forge_file') !== owned.get('forge_file'))) reason = 'file operations unavailable'
           else if (Object.hasOwn(overlap, name) && (!native?.has(owned.get('forge_query')) || (!entry.masks.has(name) && !native.has(view.visible.get(name))))) reason = 'native overlap unconfirmed'
           else if (!view.restrictable.has(name)) reason = view.visible.has(name) ? 'own-scope tool cannot be hidden' : 'built-in absent'
           if (reason) { release(entry, name); entry.reasons.set(name, reason); continue }
@@ -142,11 +161,7 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
         const [exec, result] = args
         const agent = exec?.agent as Agent | undefined, entry = agent && entries.get(agent)
         if (!agent || !entry || !owned.has(exec.name) || exec.name === 'forge_bash') return
-        if (exec.name === 'forge_discover') {
-          if (result && !result.isError) reconcile(agent)
-          return
-        }
-        const transportFailure = result?.isError && /forge-core.*(?:binary missing|exited|timed out|startup|disposed|invalid response)/i.test(String(result.error?.message ?? ''))
+        const transportFailure = result?.isError && TRANSPORT_FAILURE_RE.test(String(result.error?.message ?? ''))
         if (transportFailure) { entry.engineUnavailable = true; reconcile(agent) }
         else if (result && !result.isError && entry.engineUnavailable) { entry.engineUnavailable = false; reconcile(agent) }
       } else if (event === 'agent/disposed') {
@@ -159,12 +174,26 @@ export function installBuiltinWrites(host: BuiltinWritesHost, config: NgConfig, 
       } else if (event === 'agent/created' || event === 'agent/status' || event === 'agent/inbox/claimed') {
         const agent = args[0]?.agent as Agent | undefined
         if (agent) reconcile(agent)
-      } else if (event === 'tools/change' || event === 'session/event') reconcileAll()
+      } else if (event === 'tools/change') {
+        reconcileAll()
+      } else if (event === 'session/event') {
+        const [session, change] = args
+        const type = change?.type
+        // Only react to session events that can change sandbox policy or cwd.
+        // Discovered packs remain monotonic for the agent lifetime to preserve KV cache.
+        if (type === 'sandbox/mode' || type === 'cwd/changed' || type === 'working-directory/changed') {
+          const agents = host.get?.('agents') as { list?(): Agent[] } | undefined
+          for (const agent of new Set([...(agents?.list?.() ?? []), ...entries.keys()])) {
+            if (!session || agent.session === session) reconcile(agent)
+          }
+        }
+      }
     }, { global: true, prepend: true })
     if (typeof off === 'function') listeners.push(off)
     reconcileAll()
   }
   return {
+    reconcile,
     status(agent?: Agent): string {
       if (!enabled) return '工具路由：关闭'
       if (!host.on) return '内置工具隐藏：宿主缺少生命周期事件，保留内置工具'

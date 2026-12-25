@@ -242,12 +242,16 @@ export function ledgerList(workspace: string, options: number | LedgerListOption
   const lineChanges = emptyLineStats(), files = new Set<string>(), deltas = new Map<number, LineStats>()
   let changes = 0
   for (const batch of matchingSnapshot) {
-    const delta = emptyLineStats()
-    for (const node of batch.nodes) { changes++; files.add(node.file); addLineStats(delta, nodeLineStats(store, node)) }
-    addLineStats(lineChanges, delta); deltas.set(batch.id, delta)
+    for (const node of batch.nodes) { changes++; files.add(node.file) }
   }
   const matches = matchingSnapshot.filter(batch => batch.id < before)
   const batches = matches.slice(0, count)
+  for (const batch of batches) {
+    const delta = emptyLineStats()
+    for (const node of batch.nodes) addLineStats(delta, nodeLineStats(store, node))
+    addLineStats(lineChanges, delta)
+    deltas.set(batch.id, delta)
+  }
   let nextCursor: string | undefined
   if (matches.length > batches.length) {
     nextCursor = randomBytes(24).toString('base64url')
@@ -308,12 +312,14 @@ export interface LedgerSnapshotPage {
 export function ledgerNodeSnapshot(workspace: string, address: string, side: 'before' | 'after', offset = 0, limit = 32768, sessionScope?: Pick<DshSessionScope, 'rootSessionId' | 'rootAgentId'>): LedgerSnapshotPage {
  if (side !== 'before' && side !== 'after') throw new LedgerApiError('side must be before or after')
  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 65536) throw new LedgerApiError('invalid snapshot offset/limit')
+ const store = storeFor(workspace)
+ const batches = readLedgerTail(store, Number.MAX_SAFE_INTEGER)
  if (sessionScope) {
   const batchId = /^b([1-9]\d*):n(?:0|[1-9]\d*)$/.exec(address)?.[1]
-  const batch = batchId ? readLedgerTail(storeFor(workspace), Number.MAX_SAFE_INTEGER).find(item => item.id === Number(batchId)) : undefined
+  const batch = batchId ? batches.find(item => item.id === Number(batchId)) : undefined
   if (!batch || !ledgerBatchVisibleToSession(batch, sessionScope)) throw new LedgerApiError('ledger batch not found', 409)
  }
- const store = storeFor(workspace), { node } = readNode(store, address), hash = node[side]
+ const { node } = readNode(store, address, batches), hash = node[side]
  const base: LedgerSnapshotPage = { node: address, file: node.file, side, hash, status: 'absent', bytes: 0, total: 0, offset, nextOffset: null }
  if (hash === null) return base
  const bytes = getBlob(store, hash)

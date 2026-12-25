@@ -172,7 +172,7 @@ fn clause(hit: &(String, bool), matches: usize, truncated: bool) -> String {
     if hit.1 {
         let segment = hit.0.split('/').next().unwrap_or("");
         return format!(
-            "[ffind lists files only: \"{shown}/\" is a directory{rest} — search inside it with path=\"{segment}\"{partial}]",
+            "[files() lists files only: \"{shown}/\" is a directory{rest} — search inside it with path=\"{segment}\"{partial}]",
         );
     }
     format!("[no match, but \"{shown}\" exists on disk{rest} — the pattern matches case-sensitively{partial}]")

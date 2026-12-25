@@ -2,9 +2,9 @@
 import { statSync } from 'node:fs'
 import { isBuiltin } from 'node:module'
 import path from 'node:path'
-import { canonicalTarget, readBoundedFile, within } from './fs-paths.ts'
+import { canonicalTarget, readBoundedFile, within } from '../src/fs-paths.ts'
 import { sha256Bytes, matchesInput, type DependencyScope } from '../src/verification.ts'
-import type { ForgeExec } from './exec.ts'
+import { normalizePathKey, samePath, type ForgeExec } from './exec.ts'
 
 const MiB = 1024 * 1024
 const MAX_DEPENDENCIES = 64
@@ -17,6 +17,10 @@ type Input = { file:string, hash:string|null, bytes?:number }
 type Import = { spec:string, require:boolean, names?:string[] }
 type Source = { file:string, content:Buffer, depth:number, pythonRoot?:string }
 type Follow = (target:string, depth:number, pythonRoot?:string) => Promise<boolean>
+
+// Only a confirmed absence permits trying a lower-priority candidate.
+// Denial, I/O failure and exhaustion stop this import, preserving other imports.
+const unavailable = Symbol('unavailable dependency')
 
 async function firstFile(files:string[], depth:number, follow:Follow):Promise<boolean> {
   for (const file of files) if (await follow(file,depth)) return true
@@ -49,7 +53,7 @@ async function javascriptImport(root:string, source:Source, entry:Import, follow
   if (entry.require) {
     const manifest=path.join(file,'package.json')
     if (await follow(manifest,depth)) {
-      const bytes=manifests.get(manifest)
+      const bytes=manifests.get(normalizePathKey(manifest))
       if (!bytes || bytes.length>MAX_SOURCE) {scope.limited=true; return false}
       let main:unknown
       try { main=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)).main }
@@ -81,7 +85,7 @@ async function pythonImport(root:string, source:Source, entry:Import, follow:Fol
   const bases=level ? [path.resolve(dir,'../'.repeat(level-1))] : [...new Set([origin,root])]
   for (const base of bases) {
     if (!within(root,base)) continue
-    const probe=(target:string)=>follow(target,source.depth+1,level ? origin : base)
+    const probe=(target:string)=>follow(target,source.depth+1,origin)
     let pkg=base
     for (const part of parts.slice(0,-1)) {
       pkg=path.join(pkg,part)
@@ -101,20 +105,36 @@ async function pythonImport(root:string, source:Source, entry:Import, follow:Fol
 }
 
 async function authorize(root:string, target:string, exec?:ForgeExec) {
-  if (!within(root,target) || canonicalTarget(target)!==target) throw Error('verification requires workspace files without aliases')
+  if (!within(root,target) || !samePath(canonicalTarget(target), target)) throw Error('verification requires workspace files without aliases')
   await exec?.authorizeNativePaths?.([target])
   exec?.signal?.throwIfAborted()
 }
 
-export async function captureInputs(root:string, files:string[], expected:ReadonlyMap<string,string|null>, exec?:ForgeExec) {
+export async function captureInputs(root:string, files:string[], expected:ReadonlyMap<string,string|null>, exec?:ForgeExec, pythonEntry?:string) {
   if (!files.length || files.length>64) throw Error('verification requires 1–64 input files or a batch')
+  const normalizedFiles:string[] = []
+  const dedup = new Set<string>()
+  for (const raw of files) {
+    if (!raw.trim() || path.isAbsolute(raw)) throw Error('use workspace-relative verification inputs')
+    const target = path.resolve(root, raw)
+    await authorize(root, target, exec)
+    const normalized = path.relative(root, target).split(path.sep).join('/')
+    if (!normalized) throw Error('use workspace-relative verification inputs')
+    const key = normalizePathKey(target)
+    if (dedup.has(key)) continue
+    dedup.add(key)
+    normalizedFiles.push(normalized)
+  }
   const hashes:Input[] = []
   const queue:Source[] = []
   const missing:string[] = []
-  const scope:DependencyScope = {selected:files.length, added:0, unresolved:0, limited:false}
+  const scope:DependencyScope = {selected:normalizedFiles.length, added:0, unresolved:0, limited:false}
   const seen = new Map<string, boolean>()
   const manifests = new Map<string,Buffer>()
   const engine=exec?.verificationIndexer
+  // The function runner prepends the target's directory to sys.path once.
+  // Extra selected modules and imports found under cwd share that origin.
+  const pythonOrigin=pythonEntry ? path.dirname(path.resolve(root,pythonEntry)) : undefined
   let selectedBytes=0, addedBytes=0, probes=0
   function capture(file:string, content:Buffer|null, depth:number, pythonRoot?:string) {
     const hash=content && sha256Bytes(content)
@@ -123,20 +143,19 @@ export async function captureInputs(root:string, files:string[], expected:Readon
     }
     hashes.push({file,hash,bytes:content?.length})
     const target=path.resolve(root,file)
-    seen.set(target,content!==null)
-    if (content && path.basename(target)==='package.json') manifests.set(target,content)
+    const targetKey = normalizePathKey(target)
+    seen.set(targetKey,content!==null)
+    if (content && path.basename(target).toLowerCase()==='package.json') manifests.set(targetKey,content)
     if (!content || !canParse.test(file)) return
     if (content.length>MAX_SOURCE || !engine) {scope.limited=true; return}
     queue.push({file,content,depth,pythonRoot})
   }
-  for (const file of files) {
-    if (!file.trim() || path.isAbsolute(file)) throw Error('use workspace-relative verification inputs')
+  for (const file of normalizedFiles) {
     const target=path.resolve(root,file)
-    await authorize(root,target,exec)
     try {
       const content=readBoundedFile(target,Math.min(8*MiB,32*MiB-selectedBytes))
       selectedBytes+=content.length
-      capture(file,content,0)
+      capture(file,content,0,pythonOrigin)
     } catch(error) {
       if ((error as NodeJS.ErrnoException).code!=='ENOENT') throw error
       capture(file,null,0)
@@ -145,23 +164,22 @@ export async function captureInputs(root:string, files:string[], expected:Readon
   if (!engine) return {hashes,missing,scope}
 
   async function follow(target:string, depth:number, pythonRoot?:string) {
-    if (seen.has(target)) return seen.get(target)!
-    if (depth>MAX_DEPTH || scope.added>=MAX_DEPENDENCIES || ++probes>MAX_PROBES) {
-      scope.limited=true
-      return false
-    }
+    exec?.signal?.throwIfAborted()
+    const targetKey = normalizePathKey(target)
+    if (seen.has(targetKey)) return seen.get(targetKey)!
+    if (depth>MAX_DEPTH || scope.added>=MAX_DEPENDENCIES || ++probes>MAX_PROBES) throw unavailable
     const file=path.relative(root,target).split(path.sep).join('/')
-    if (!within(root,target) || !file || file.split('/').some(p=>['.git','.dsh','node_modules'].includes(p.toLowerCase()))) return false
+    if (!within(root,target) || !file || file.split('/').some(p=>['.git','.dsh','node_modules'].includes(p.toLowerCase()))) throw unavailable
     try {
       await authorize(root,target,exec)
       const info=statSync(target,{throwIfNoEntry:false})
       if (!info?.isFile()) {
         // A newly created higher-priority candidate can change resolution.
         missing.push(file)
-        seen.set(target,false)
+        seen.set(targetKey,false)
         return false
       }
-      if (info.size>8*MiB-addedBytes) {scope.limited=true; return false}
+      if (info.size>8*MiB-addedBytes) throw unavailable
       const content=readBoundedFile(target,8*MiB-addedBytes)
       addedBytes+=content.length
       scope.added++
@@ -169,12 +187,30 @@ export async function captureInputs(root:string, files:string[], expected:Readon
       return true
     } catch {
       exec?.signal?.throwIfAborted()
-      scope.limited=true
-      return false
+      throw unavailable
+    }
+  }
+
+  // A nearer manifest can change a .js module from CommonJS to ESM even
+  // when no import or source byte changes. Stop at the workspace boundary.
+  async function packageScope(source:Source) {
+    let dir=path.dirname(path.resolve(root,source.file))
+    while (within(root,dir)) {
+      if (await follow(path.join(dir,'package.json'),source.depth+1)) break
+      const parent=path.dirname(dir)
+      if (parent===dir) break
+      dir=parent
     }
   }
   for (const source of queue) {
     exec?.signal?.throwIfAborted()
+    if (/\.js$/i.test(source.file)) {
+      try { await packageScope(source) }
+      catch (error) {
+        if (error!==unavailable) throw error
+        scope.limited=true
+      }
+    }
     let value:Record<string,unknown>
     try {
       const text=new TextDecoder('utf-8',{fatal:true}).decode(source.content)
@@ -188,9 +224,15 @@ export async function captureInputs(root:string, files:string[], expected:Readon
     scope.limited ||= value.partial===true
     scope.unresolved+=Number(value.unresolved ?? 0)
     for (const entry of value.imports as Import[]) {
-      const resolved=source.file.toLowerCase().endsWith('.py')
-        ? await pythonImport(root,source,entry,follow)
-        : await javascriptImport(root,source,entry,follow,manifests,scope)
+      let resolved=false
+      try {
+        resolved=source.file.toLowerCase().endsWith('.py')
+          ? await pythonImport(root,source,entry,follow)
+          : await javascriptImport(root,source,entry,follow,manifests,scope)
+      } catch (error) {
+        if (error!==unavailable) throw error
+        scope.limited=true
+      }
       if (!resolved) scope.unresolved++
     }
   }

@@ -45,27 +45,46 @@ pub fn rows(parsed:&ParsedSource,language:&str,absolute:&Path,path:&str,needle:&
     let aliases=if bindings::is_js(language) && !parsed.partial {
         Bindings::build(root,source,absolute,binding_name,resolver)
     } else {Bindings::default()};
-    let finished=walk_tree(root,200_000,|node|{
-        let is_key=matches!(node.kind(),"string"|"string_literal") &&
-            node.parent().is_some_and(|p|matches!(p.kind(),"subscript_expression"|"subscript"|"element_access_expression") ||
-             p.kind()=="pair" && p.child_by_field_name("key")==Some(node));
-        if !is_identifier(node.kind()) && !is_key {return Visit::Continue;}
-        let raw=source.get(node.byte_range()).unwrap_or("");
-        let actual=if is_key {raw.strip_prefix(['\'','"']).and_then(|s|s.strip_suffix(['\'','"'])).unwrap_or("")} else {raw};
-        if actual.len()>512 {return Visit::Continue;}
-        let kind=if is_key {"dispatch_key"} else {role(node)};
-        let binding=match aliases.classify(node,source,binding_name) {
-            Match::Bound(value)=>Some(value),
-            Match::Shadowed if kind!="declaration"=>return Visit::Continue,
-            _=>None,
-        };
-        if actual!=needle && binding.is_none(){return Visit::Continue;}
-        // A qualified target may be imported under a local alias. Keep that
-        // row when the binding resolver proved the alias, while dropping
-        // unrelated same-spelled syntax from other files.
-        if target_file && !resolver.target_matches(absolute) && binding.is_none() {
+    const NODE_LIMIT: usize = 200_000;
+    let needs_binding = target_file && !resolver.target_matches(absolute);
+    // Resolve imports first: a renamed re-export need not contain the needle.
+    // With no possible row, the walk would never prune a subtree.
+    if !aliases.has_bindings() && (needs_binding || !source.contains(needle)) {
+        return Ok(!aliases.incomplete && root.descendant_count() <= NODE_LIMIT);
+    }
+    let finished = walk_tree(root, NODE_LIMIT, |node| {
+        let kind = node.kind();
+        let is_key = matches!(kind, "string" | "string_literal");
+        if !is_key && !is_identifier(kind) {
             return Visit::Continue;
         }
+        let raw = source.get(node.byte_range()).unwrap_or("");
+        let actual = if is_key {
+            // Strings never participate in Bindings::classify.
+            let key = raw.strip_prefix(['\'', '"']).and_then(|s| s.strip_suffix(['\'', '"']));
+            if key != Some(needle) || needs_binding || !node.parent().is_some_and(|p| {
+                matches!(p.kind(), "subscript_expression" | "subscript" | "element_access_expression")
+                    || p.kind() == "pair" && p.child_by_field_name("key") == Some(node)
+            }) {
+                return Visit::Continue;
+            }
+            needle
+        } else {
+            raw
+        };
+        if actual.len() > 512 || (actual != needle && !aliases.has_bindings()) {
+            return Visit::Continue;
+        }
+        let binding = aliases.classify(node, source, binding_name);
+        if (actual != needle || needs_binding) && !matches!(binding, Match::Bound(_)) {
+            return Visit::Continue;
+        }
+        let kind = if is_key { "dispatch_key" } else { role(node) };
+        let binding = match binding {
+            Match::Bound(value) => Some(value),
+            Match::Shadowed if kind != "declaration" => return Visit::Continue,
+            _ => None,
+        };
         let start=node.start_position();
         let confidence=if parsed.partial {"candidate"} else if kind=="declaration" {"resolved"}
             else if binding.is_some() {"likely"} else {"candidate"};

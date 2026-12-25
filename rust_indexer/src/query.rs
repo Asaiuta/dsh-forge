@@ -1,60 +1,61 @@
-//! Bounded, in-process composition for protocol v2 query primitives.
+//! Pure read-only, strongly typed execution engine for `forge_query({ q })`.
 //!
-//! Intermediate values stay inside Rust. A query can run one primitive and
-//! then filter, project, or limit its rows before returning a single compact
-//! result to the host.
+//! Parses DSL once via `crate::dsl::parse_query`, validates everything before
+//! touching disk, runs bounded in-process pipelines, and emits compact
+//! model-facing text via `crate::compact_render`.
 
 use crate::budget::{json_bytes, BatchBudget, V2Error, PAGE_BYTES};
+use crate::compact_render;
+use crate::dsl::{
+    valid_git_path, BatchTarget, DiffSpec, FilterOp, FilterSpec, GitDiffSpec, GitScope, QueryStep,
+    node_source, with_example, NodeSource, MAX_BATCH_TARGETS,
+};
+use crate::govern::dependencies::BridgeFilter;
+use crate::paths::provider_path;
+use crate::revisions::is_sha256;
+use crate::search_v2::{self, SearchReduction, SearchSpec};
+use crate::symbols_v2::{query_symbols, SymbolSpec, SymbolView};
+use crate::semantic_index::QueryBatch;
 use crate::v2::CursorStore;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+pub(crate) mod adjacency;
+mod bridges;
 pub(crate) mod transform;
 pub(crate) mod traversal;
 
-const MAX_STEPS: usize = 16;
+use bridges::bridge_groups;
+
 pub(crate) const MAX_ROWS: usize = 20_000;
-const MAX_STAGED_EDITS: usize = 256;
-const MAX_STAGED_FILES: usize = 64;
-const MAX_STEPS_PER_FILE: usize = 100;
 const MAX_GIT_DIFF_ROWS: usize = 2_000;
+const MAX_GIT_PATCH_BYTES: usize = 12 * 1024;
 
-fn dot_git_segment(segment: &str) -> bool {
-    let name = segment
-        .split(':')
-        .next()
-        .unwrap_or(segment)
-        .trim_end_matches(['.', ' '])
-        .to_ascii_lowercase();
-    name == ".git"
-        || name.strip_prefix("git~").is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+pub(crate) fn field<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
+    row.get(path)
+        .or_else(|| path.split('.').try_fold(row, |value, key| value.get(key)))
 }
 
-fn field<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
-    row.get(path).or_else(||path.split('.').try_fold(row, |value, key| value.get(key)))
-}
-
-fn validate_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 256
-        && path.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
-}
-
-fn missing_fields(rows: &[Value], missing: &[&str]) -> V2Error {
+pub(crate) fn missing_fields(rows: &[Value], missing: &[&str]) -> V2Error {
     let mut available = std::collections::BTreeSet::new();
     for row in rows.iter().filter_map(Value::as_object) {
-        for key in row.keys().filter(|key| validate_path(key)) {
+        for key in row.keys().filter(|key| crate::dsl::validate_field_path(key)) {
             available.insert(key.as_str());
-            if available.len() >= 24 { break; }
+            if available.len() >= 24 {
+                break;
+            }
         }
-        if available.len() >= 24 { break; }
+        if available.len() >= 24 {
+            break;
+        }
     }
-    let names = missing.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+    let names = missing
+        .iter()
+        .take(4)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
     let fields = available.into_iter().collect::<Vec<_>>().join(", ");
     V2Error::eparam(
         format!("fields absent from every input row: {names}"),
@@ -62,36 +63,13 @@ fn missing_fields(rows: &[Value], missing: &[&str]) -> V2Error {
     )
 }
 
-pub(crate) fn project(rows: &[Value], fields: &Value) -> Result<Vec<Value>, V2Error> {
-    let fields = fields.as_array().ok_or_else(|| {
-        V2Error::eparam(
-            "project.fields must be an array",
-            r#"use search("TODO") | project(path, line, text)"#,
-        )
-    })?;
-    if fields.is_empty() || fields.len() > 64 {
-        return Err(V2Error::eparam(
-            "project.fields must contain 1-64 paths",
-            "narrow the projected fields",
-        ));
-    }
-    let paths: Vec<&str> = fields
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|path| validate_path(path))
-                .ok_or_else(|| {
-                    V2Error::eparam(
-                        "project field paths must be nonempty dotted names",
-                        "pass object field paths",
-                    )
-                })
-        })
-        .collect::<Result<_, _>>()?;
+pub(crate) fn project_fields(rows: &[Value], fields: &[String]) -> Result<Vec<Value>, V2Error> {
     if !rows.is_empty() {
-        let missing: Vec<_> = paths.iter().copied()
-            .filter(|key| !rows.iter().any(|row| field(row, key).is_some())).collect();
+        let missing: Vec<&str> = fields
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !rows.iter().any(|row| field(row, key).is_some()))
+            .collect();
         if !missing.is_empty() {
             return Err(missing_fields(rows, &missing));
         }
@@ -100,9 +78,9 @@ pub(crate) fn project(rows: &[Value], fields: &Value) -> Result<Vec<Value>, V2Er
         .iter()
         .map(|row| {
             let mut out = Map::new();
-            for path in &paths {
+            for path in fields {
                 if let Some(value) = field(row, path) {
-                    out.insert((*path).to_string(), value.clone());
+                    out.insert(path.clone(), value.clone());
                 }
             }
             Value::Object(out)
@@ -110,68 +88,39 @@ pub(crate) fn project(rows: &[Value], fields: &Value) -> Result<Vec<Value>, V2Er
         .collect())
 }
 
-pub(crate) fn filter(rows: Vec<Value>, spec: &Value) -> Result<Vec<Value>, V2Error> {
-    let path = spec
-        .get("field")
-        .and_then(Value::as_str)
-        .filter(|path| validate_path(path))
-        .ok_or_else(|| {
-            V2Error::eparam(
-                "filter.field must be a dotted field path",
-                "pass a field present in the current rows",
-            )
-        })?;
-    let op = spec.get("op").and_then(Value::as_str).unwrap_or("eq");
-    let decoded;
-    let expected = if let Some(raw) = spec.get("valueJson") {
-        if spec.get("value").is_some() {
-            return Err(V2Error::eparam(
-                "conflicting filter values",
-                r#"use files() | filter(path == "a.ts")"#,
-            ));
-        }
-        decoded = serde_json::from_str::<Value>(raw.as_str().unwrap_or("")).map_err(|_| {
-            V2Error::eparam(
-                "invalid filter valueJson",
-                "use a JSON literal, such as 42, true or null",
-            )
-        })?;
-        Some(&decoded)
-    } else {
-        spec.get("value")
-    };
-    if op != "exists" && expected.is_none() {
-        return Err(V2Error::eparam(
-            "filter.value is required for this operator",
-            "pass a JSON value",
-        ));
-    }
-    if !["eq", "ne", "contains", "prefix", "exists"].contains(&op) {
-        return Err(V2Error::eparam(
-            format!("unsupported filter operator: {op}"),
-            r#"use ==, !=, ~=, ^= or exists, e.g. files() | filter(path ^= "src/")"#,
-        ));
-    }
-    if op != "exists" && !rows.is_empty() && !rows.iter().any(|row| field(row, path).is_some()) {
+pub(crate) fn filter_rows(rows: Vec<Value>, spec: &FilterSpec) -> Result<Vec<Value>, V2Error> {
+    let path = spec.field.as_str();
+    if spec.op != FilterOp::Exists
+        && !rows.is_empty()
+        && !rows.iter().any(|row| field(row, path).is_some())
+    {
         return Err(missing_fields(&rows, &[path]));
     }
-    Ok(rows.into_iter().filter(|row| {
-        let actual = field(row, path);
-        match op {
-            "exists" => actual.is_some(),
-            "eq" => actual == expected,
-            // A missing field is unknown to the projection and cannot prove
-            // that the row is unequal to an expected value.
-            "ne" => actual.is_some_and(|value| Some(value) != expected),
-            "contains" => match actual {
-                Some(Value::String(text)) => expected.and_then(Value::as_str).is_some_and(|needle| text.contains(needle)),
-                Some(Value::Array(items)) => expected.is_some_and(|needle| items.iter().any(|item| item == needle)),
-                _ => false,
-            },
-            "prefix" => matches!((actual.and_then(Value::as_str), expected.and_then(Value::as_str)), (Some(text), Some(prefix)) if text.starts_with(prefix)),
-            _ => false,
-        }
-    }).collect())
+    let expected = spec.value.as_ref();
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            let actual = field(row, path);
+            match spec.op {
+                FilterOp::Exists => actual.is_some(),
+                FilterOp::Eq => actual == expected,
+                FilterOp::Ne => actual.is_some_and(|value| Some(value) != expected),
+                FilterOp::Contains => match actual {
+                    Some(Value::String(text)) => expected
+                        .and_then(Value::as_str)
+                        .is_some_and(|needle| text.contains(needle)),
+                    Some(Value::Array(items)) => {
+                        expected.is_some_and(|needle| items.iter().any(|item| item == needle))
+                    }
+                    _ => false,
+                },
+                FilterOp::Prefix => matches!(
+                    (actual.and_then(Value::as_str), expected.and_then(Value::as_str)),
+                    (Some(text), Some(prefix)) if text.starts_with(prefix)
+                ),
+            }
+        })
+        .collect())
 }
 
 fn rows_from(value: Value) -> Result<(Vec<Value>, bool), V2Error> {
@@ -210,29 +159,30 @@ fn rows_from(value: Value) -> Result<(Vec<Value>, bool), V2Error> {
         files
             .into_iter()
             .map(|file| match file {
-                Value::String(path) => json!({"path":path}),
+                Value::String(path) => json!({"path": path}),
                 row => row,
             })
             .collect()
     } else if let Some(Value::Array(counts)) = object.remove("counts") {
         counts
             .into_iter()
-            .map(|row| json!({"path":row.get("file"),"count":row.get("count")}))
+            .map(|row| json!({"path": row.get("file"), "count": row.get("count")}))
             .collect()
     } else if object.get("outputMode").and_then(Value::as_str) == Some("summary") {
-        vec![
-            json!({"summary":true,"totalMatched":object.get("totalMatched"),"filesMatched":object.get("filesMatched"),"scanComplete":object.get("scanComplete")}),
-        ]
+        vec![json!({
+            "summary": true,
+            "totalMatched": object.get("totalMatched"),
+            "filesMatched": object.get("filesMatched"),
+            "scanComplete": object.get("scanComplete")
+        })]
+    } else if object.get("action").and_then(Value::as_str) == Some("stat") {
+        vec![Value::Object(std::mem::take(object))]
     } else {
         return Err(V2Error::eparam(
             "query primitive did not return an item array",
             "use a row-producing search/read/symbols view",
         ));
     };
-    // The underlying content-search primitive calls this field `file`, while
-    // the ProjectForge Query row contract uses `path`. Keep the original field
-    // for callers that need the primitive shape and add the common path key so
-    // a following outline/read/unit step can fan out over search results.
     let rows: Vec<Value> = rows
         .into_iter()
         .map(|mut row| {
@@ -255,9 +205,6 @@ fn rows_from(value: Value) -> Result<(Vec<Value>, bool), V2Error> {
     Ok((rows, complete))
 }
 
-/// Keep evidence metadata that cannot be represented by rows alone. In
-/// particular, `slice`'s unknown/presence/source status and bounded scan
-/// coverage must survive Query composition.
 fn source_metadata(op: &str, value: &Value) -> Option<Value> {
     let mut metadata = Map::new();
     metadata.insert("op".into(), json!(op));
@@ -309,64 +256,27 @@ fn source_metadata(op: &str, value: &Value) -> Option<Value> {
     (metadata.len() > 1).then_some(Value::Object(metadata))
 }
 
-fn host_git_diff_rows(args: &Value, target: &str) -> Result<(Value, String), V2Error> {
-    let object = args.as_object().ok_or_else(|| {
+fn string_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn host_git_diff_rows(
+    spec: &GitDiffSpec,
+    snapshot: &Value,
+) -> Result<(Value, String), V2Error> {
+    let target = spec.target.as_str();
+    let include_patch = spec.include_patch.unwrap_or(false);
+    let max_files = spec.max_files.unwrap_or(40);
+
+    let host = snapshot.as_object().ok_or_else(|| {
         V2Error::eparam(
-            "q.diff args must be an object",
-            "pass target and optional filters",
+            "q.diff Git view requires the DSH host adapter",
+            "use the mounted forge_query tool",
         )
     })?;
-    // query_contract validates the arguments before any step runs. Recheck
-    // workspace boundaries and filter the host snapshot here.
-    let include_patch = args["includePatch"] == true;
-    let mut exact = std::collections::BTreeSet::new();
-    for value in args["paths"].as_array().into_iter().flatten() {
-        let path = value.as_str().unwrap_or_default().trim().replace('\\', "/");
-        if path.starts_with('/')
-            || path.contains('\0')
-            || path.as_bytes().get(1) == Some(&b':')
-            || path.split('/').any(|part| part == ".." || dot_git_segment(part))
-        {
-            return Err(V2Error::eparam(
-                "q.diff paths must stay inside the active workspace",
-                "pass workspace-relative file paths",
-            ));
-        }
-        let normalized = path
-            .split('/')
-            .filter(|part| !part.is_empty() && *part != ".")
-            .collect::<Vec<_>>()
-            .join("/");
-        if normalized.is_empty() || path.ends_with('/') {
-            return Err(V2Error::eparam(
-                "each entry in q.diff paths must name a file",
-                "pass workspace-relative file paths",
-            ));
-        }
-        exact.insert(normalized);
-    }
-    let max_files = match object.get("maxFiles") {
-        None => 40,
-        Some(value) => value
-            .as_u64()
-            .filter(|value| (1..=200).contains(value))
-            .ok_or_else(|| {
-                V2Error::eparam(
-                    "q.diff maxFiles must be from 1 to 200",
-                    "use a bounded file count",
-                )
-            })? as usize,
-    };
-
-    let host = object
-        .get("_dshGitDiff")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            V2Error::eparam(
-                "q.diff Git view requires the DSH host adapter",
-                "use the mounted forge_query tool",
-            )
-        })?;
     if host.get("target").and_then(Value::as_str) != Some(target) {
         return Err(V2Error::eparam(
             "q.diff Git snapshot target did not match the query",
@@ -414,33 +324,9 @@ fn host_git_diff_rows(args: &Value, target: &str) -> Result<(Value, String), V2E
         ));
     }
 
-    let mut patterns = Vec::new();
-    if let Some(glob) = args["glob"].as_str() {
-        for raw in glob
-            .split(',')
-            .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
-        {
-            let (exclude, pattern) = raw
-                .strip_prefix('!')
-                .map_or((false, raw), |pattern| (true, pattern));
-            let basename = !pattern.contains('/');
-            let matcher = globset::GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .case_insensitive(cfg!(windows))
-                .build()
-                .map_err(|error| {
-                    V2Error::eparam(
-                        format!("invalid q.diff glob: {error}"),
-                        "fix the glob pattern",
-                    )
-                })?
-                .compile_matcher();
-            patterns.push((matcher, exclude, basename));
-        }
-    }
-    let has_positive = patterns.iter().any(|(_, exclude, _)| !exclude);
     let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut patch_truncated = false;
     for row in host_rows {
         let Some(path) = row.get("path").and_then(Value::as_str) else {
             return Err(V2Error::eparam(
@@ -449,48 +335,49 @@ fn host_git_diff_rows(args: &Value, target: &str) -> Result<(Value, String), V2E
             ));
         };
         let path = path.replace('\\', "/");
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.as_bytes().get(1) == Some(&b':')
-            || path
-                .split('/')
-                .any(|part| part == ".." || dot_git_segment(part))
+        if !valid_git_path(&path)
+            || row.get("origPath").is_some_and(|original| {
+                original.as_str().is_none_or(|s| !valid_git_path(&s.replace('\\', "/")))
+            })
         {
             return Err(V2Error::eparam(
                 "q.diff Git snapshot contains an unsafe path",
                 "rerun the query through the mounted forge tool",
             ));
         }
-        if !exact.is_empty() && !exact.contains(&path) {
-            continue;
+        if row.get("target").is_some_and(|value| value != target) {
+            return Err(V2Error::eparam(
+                "q.diff Git snapshot row target did not match the query",
+                "rerun the query through the mounted forge tool",
+            ));
         }
-        if !patterns.is_empty() {
-            let include = !has_positive
-                || patterns.iter().any(|(matcher, exclude, basename)| {
-                    !exclude
-                        && matcher.is_match(if *basename {
-                            path.rsplit('/').next().unwrap_or(&path)
-                        } else {
-                            &path
-                        })
-                });
-            let excluded = patterns.iter().any(|(matcher, exclude, basename)| {
-                *exclude
-                    && matcher.is_match(if *basename {
-                        path.rsplit('/').next().unwrap_or(&path)
-                    } else {
-                        &path
-                    })
-            });
-            if !include || excluded {
-                continue;
-            }
+        if row.get("patch").is_some_and(|patch| {
+            !include_patch || patch.as_str().is_none_or(|s| s.len() > MAX_GIT_PATCH_BYTES)
+        }) {
+            return Err(V2Error::eparam(
+                "q.diff Git snapshot contains an unexpected or invalid patch",
+                "request patches for exact paths only, up to 12 KiB per file",
+            ));
+        }
+        match &spec.scope {
+            GitScope::Paths(paths) if !paths.contains(&path) => continue,
+            GitScope::Glob(globs) if !globs.keeps(&path) => continue,
+            _ => {}
+        }
+        if include_patch && row.get("patch").is_none() {
+            return Err(V2Error::eparam(
+                "q.diff Git snapshot is missing a requested patch",
+                "rerun the query through the mounted forge tool",
+            ));
+        }
+        patch_truncated |= row.get("patchTruncated") == Some(&Value::Bool(true));
+        if rows.len() == max_files {
+            truncated = true;
+            continue;
         }
         rows.push(row.clone());
     }
-    let truncated = rows.len() > max_files;
-    rows.truncate(max_files);
-    let mut complete = host_complete && !truncated;
+    let mut complete = host_complete && !truncated && !patch_truncated;
     if truncated {
         notes.push(format!(
             "q.diff returned {max_files} files. Raise maxFiles or narrow the selection with paths or glob"
@@ -512,20 +399,18 @@ fn host_git_diff_rows(args: &Value, target: &str) -> Result<(Value, String), V2E
                 "narrow the query and retry",
             )
         })?;
-        // Leave space for the outer Query source receipt and project ID.
         if rendered.len() <= PAGE_BYTES - 512 {
             break (value, rendered);
         }
         complete = false;
-        // Keep file identities when a batch of patches outgrows the page.
-        // A caller can request just the omitted patches in a smaller batch.
         if include_patch {
             if let Some(row) = rows.iter_mut().rev().find(|row| row.get("patch").is_some()) {
                 if let Some(fields) = row.as_object_mut() {
                     fields.remove("patch");
                     fields.insert("patchOmitted".into(), json!(true));
                 }
-                let note = "q.diff exceeded the 32 KiB page. Retry patchOmitted paths in smaller groups.";
+                let note =
+                    "q.diff exceeded the 32 KiB page. Retry patchOmitted paths in smaller groups.";
                 if !notes.iter().any(|n| n == note) {
                     notes.push(note.into());
                 }
@@ -546,817 +431,468 @@ fn host_git_diff_rows(args: &Value, target: &str) -> Result<(Value, String), V2E
     Ok((value, rendered))
 }
 
-fn string_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+struct Sources<'a> {
+    root: &'a str,
+    rev_scope: &'a str,
+    root_session: Option<&'a Value>,
+    git_diffs: Option<&'a Map<String, Value>>,
+    cursors: Option<&'a mut CursorStore>,
+    batch: QueryBatch,
+    notes: Vec<Value>,
+    metadata: Vec<Value>,
+    observed: BTreeMap<String, String>,
 }
 
-fn staged_file_rows(
-    staged: &std::collections::BTreeMap<String, (Option<String>, Vec<Value>)>,
-    root: &str,
-) -> Vec<Value> {
-    staged
-        .iter()
-        .map(|(path, (_, steps))| {
-            let shown = std::path::Path::new(path)
-                .strip_prefix(root)
-                .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| path.replace('\\', "/"));
-            json!({"path":shown,"count":steps.len()})
-        })
-        .collect()
-}
-
-fn stage_row(
-    staged: &mut std::collections::BTreeMap<String, (Option<String>, Vec<Value>)>,
-    path: String,
-    revision: Option<String>,
-    step: Value,
-) -> Result<(), V2Error> {
-    let count = staged.values().map(|(_, steps)| steps.len()).sum::<usize>();
-    if count >= MAX_STAGED_EDITS {
-        return Err(V2Error::epage(
-            format!("stageEdit exceeds the {MAX_STAGED_EDITS}-step limit"),
-            "split the edit into smaller batches",
-        ));
-    }
-    if !staged.contains_key(&path) && staged.len() >= MAX_STAGED_FILES {
-        return Err(V2Error::epage(
-            format!("stageEdit exceeds the {MAX_STAGED_FILES}-file edit-plan limit"),
-            "narrow the selected nodes or split the edit into smaller batches",
-        ));
-    }
-    let entry = staged
-        .entry(path)
-        .or_insert_with(|| (revision.clone(), Vec::new()));
-    if entry.1.len() >= MAX_STEPS_PER_FILE {
-        return Err(V2Error::epage(
-            format!("stageEdit exceeds {MAX_STEPS_PER_FILE} steps for one file"),
-            "split the edit into smaller batches",
-        ));
-    }
-    if let (Some(current), Some(next)) = (&entry.0, &revision) {
-        if current != next {
-            return Err(V2Error::erev(
-                "the same file was selected from different source revisions",
-                "rerun the source query and stage edits against one revision",
-            ));
-        }
-    } else if entry.0.is_none() {
-        entry.0 = revision;
-    }
-    entry.1.push(step);
-    Ok(())
-}
-
-pub(crate) mod adjacency;
-mod bridges;
-use bridges::bridge_groups;
-
-fn source_request(
-    op: &str,
-    args: &Value,
-    root: &str,
-    root_session: Option<&Value>,
-    cursors: &mut CursorStore,
-) -> Result<(Value, String), V2Error> {
-    let mut req = serde_json::Map::new();
-    req.insert("root".into(), json!(root));
-    // The public strict schema has a single selection shape. Only read
-    // accepts ranges. Static primitives receive a list of path strings.
-    let mut flattened;
-    let args = if matches!(op, "unitCallers" | "slice") && args["files"].is_array() {
-        let paths = args["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|file| {
-                if let Some(path) = file.as_str() {
-                    return Ok(json!(path));
-                }
-                if file.as_object().is_some_and(|obj| obj.len() == 1) && file["path"].is_string() {
-                    return Ok(file["path"].clone());
-                }
-                Err(V2Error::eparam(
-                    format!("q.{op} accepts only paths in files"),
-                    r#"pass paths only, e.g. files=["a.ts","b.ts"]"#,
-                ))
+impl Sources<'_> {
+    fn execute_one(
+        &mut self,
+        step: &QueryStep,
+        path: Option<&str>,
+        step_index: usize,
+        reduction: Option<SearchReduction>,
+    ) -> Result<(Value, String), V2Error> {
+        let root = self.root;
+        let cursors = self.cursors.as_deref_mut();
+        let batch = &mut self.batch;
+        let target = || {
+            path.ok_or_else(|| {
+                V2Error::eparam(
+                    format!("{} requires a file", step.op_name()),
+                    "pass an explicit target",
+                )
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        flattened = args.clone();
-        flattened["files"] = Value::Array(paths);
-        &flattened
-    } else {
-        args
-    };
-    match op {
-        "files" => {
-            if let Some(path) = args.get("path") {
-                req.insert("rel".into(), path.clone());
-            }
-            for key in ["limit", "cursor", "rel"] {
-                if let Some(value) = args.get(key) {
-                    req.insert(key.into(), value.clone());
-                }
-            }
-            req.insert("method".into(), json!("search"));
-            req.insert("what".into(), json!("path"));
-            if let Some(glob) = string_arg(args, "glob") {
-                req.insert(
-                    "globs".into(),
-                    json!(glob
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()),
-                );
-            }
-            crate::search_v2::search(&Value::Object(req), cursors)
-        }
-        "search" => {
-            req.insert("method".into(), json!("search"));
-            let options = args.get("options").and_then(Value::as_object);
-            let what = string_arg(args, "what").unwrap_or("content");
-            req.insert("what".into(), json!(what));
-            if let Some(path) = string_arg(args, "path") {
-                req.insert("rel".into(), json!(path));
-            }
-            // Do not trim multiline literal data. The search engine normalizes
-            // only line-oriented patterns after it has resolved multiline.
-            let multiline = args
-                .get("multiline")
-                .or_else(|| options?.get("multiline"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            if let Some(pattern) = ["query", "pattern"]
-                .iter()
-                .filter_map(|key| args.get(*key)?.as_str())
-                .find(|s| {
-                    if multiline {
-                        !s.is_empty()
-                    } else {
-                        !s.trim().is_empty()
-                    }
-                })
-            {
-                req.insert("pattern".into(), json!(pattern));
-            }
-            if let Some(patterns) = args.get("patterns") {
-                req.insert("patterns".into(), patterns.clone());
-            }
-            if let Some(glob) = args
-                .get("glob")
-                .or_else(|| options.and_then(|o| o.get("glob")))
-            {
-                req.insert(
-                    "globs".into(),
-                    match glob {
-                        Value::String(value) => json!(value
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()),
-                        Value::Array(values) => Value::Array(values.clone()),
-                        _ => {
-                            return Err(V2Error::eparam(
-                                "q.search glob must be a string or string array",
-                                "pass one or more project-relative glob patterns",
-                            ))
-                        }
+        };
+        match step {
+            QueryStep::Files {
+                globs,
+                dir,
+                limit,
+                cursor,
+            } => search_v2::query_search(
+                SearchSpec::paths(dir.clone(), globs.clone(), *limit, cursor.clone()),
+                root,
+                CursorStore::require(cursors)?,
+                None,
+            ),
+            QueryStep::Search(spec) => search_v2::query_search(spec.clone(), root, CursorStore::require(cursors)?, reduction),
+            QueryStep::Read(spec) => crate::query_read::read(
+                spec,
+                root,
+                self.rev_scope,
+                cursors,
+                BatchBudget::Composed,
+                batch,
+                path,
+            ),
+            QueryStep::Outline { cursor, detail, .. } => query_symbols(
+                &SymbolSpec {
+                    view: SymbolView::Outline {
+                        path: target()?.to_owned(),
+                        detail: *detail,
                     },
-                );
+                    cursor: cursor.clone(),
+                },
+                root,
+                CursorStore::require(cursors)?,
+                batch,
+            ),
+            QueryStep::Symbols(spec) | QueryStep::Refs(spec) => query_symbols(spec, root, CursorStore::require(cursors)?, batch),
+            QueryStep::Diagnostics { targets } => crate::diagnostics::inspect(
+                targets
+                    .paths()
+                    .ok_or_else(|| V2Error::eparam("diagnostics needs files", "pass explicit paths"))?,
+                root,
+            ),
+            QueryStep::Stat { .. } => crate::fileops::stat_for_query(target()?, root),
+            QueryStep::Unit {
+                targets,
+                symbol,
+                deep,
+                snippet,
+            } => {
+                let path = target()?;
+                // Upstream path values are literal filenames, never inline selectors.
+                let (path, wanted) = if targets.is_inherited() {
+                    (path, symbol.as_deref())
+                } else {
+                    path.split_once('#')
+                        .map_or((path, symbol.as_deref()), |(file, name)| {
+                            (file.trim(), Some(name.trim()))
+                        })
+                };
+                crate::static_query::query_unit(path, wanted, *deep, *snippet, root, batch)
             }
-            for (direct, option, target) in [
-                ("mode", "mode", "mode"),
-                ("limit", "limit", "limit"),
-                ("before", "before", "before"),
-                ("after", "after", "after"),
-                ("beforeContext", "before", "before"),
-                ("afterContext", "after", "after"),
-                ("outputMode", "outputMode", "outputMode"),
-                ("multiline", "multiline", "multiline"),
-                ("cursor", "cursor", "cursor"),
-            ] {
-                if let Some(value) = args
-                    .get(direct)
-                    .or_else(|| options.and_then(|o| o.get(option)))
-                {
-                    req.insert(target.into(), value.clone());
+            QueryStep::UnitCallers(spec) => crate::static_query::unit_callers(spec, root),
+            QueryStep::Slice(spec) => crate::static_query::slice(spec, root),
+            QueryStep::History(spec) => {
+                crate::govern::query_history(spec, root, ledger_session(self.root_session)?)
+            }
+            QueryStep::Diff(DiffSpec::Git(spec)) => {
+                let snapshot = self
+                    .git_diffs
+                    .and_then(|m| m.get(&step_index.to_string()))
+                    .ok_or_else(|| {
+                        V2Error::eparam(
+                            "q.diff Git view requires the DSH host adapter",
+                            "use the mounted forge_query tool",
+                        )
+                    })?;
+                host_git_diff_rows(spec, snapshot)
+            }
+            QueryStep::Diff(DiffSpec::Ledger(spec)) => {
+                let (mut detail, rendered) =
+                    crate::govern::batch_diff(spec, root, ledger_session(self.root_session)?)?;
+                if let Some(symbols) = detail.get_mut("symbols").and_then(Value::as_array_mut) {
+                    let mut rows = std::mem::take(symbols);
+                    if let Some(lines) = detail.get_mut("hunks").and_then(Value::as_array_mut) {
+                        rows.append(lines);
+                    }
+                    detail["items"] = Value::Array(rows);
                 }
+                Ok((detail, rendered))
             }
-            crate::search_v2::query_search(&Value::Object(req), cursors, args["_grouped"]==true)
+            QueryStep::Bridges {
+                scope,
+                kind,
+                key,
+                issues,
+            } => {
+                let filter = BridgeFilter::new(kind.map(|k| k.as_str()), key.as_deref(), *issues);
+                let scan = adjacency::scan(root, scope, Some(filter), batch)?;
+                if scan.files.is_empty() {
+                    let mut value = scan.metadata(false);
+                    value["items"] = json!([]);
+                    return Ok((value, String::new()));
+                }
+                let mut truncated = scan.bridge_truncated;
+                let mut groups = if *issues {
+                    bridges::bridge_issues(&scan.files, &mut truncated, key.as_deref())
+                } else {
+                    bridge_groups(&scan.files, &mut truncated)
+                };
+                groups.retain(|row| {
+                    kind.is_none_or(|k| row["kind"] == k.candidate())
+                        && key.as_deref().is_none_or(|k| row["key"] == k)
+                });
+                Ok((
+                    json!({
+                        "items": groups,
+                        "scanComplete": scan.complete && !truncated,
+                        "semanticComplete": false,
+                        "bridgeFactsTruncated": truncated,
+                        "stats": {"scanned": scan.files.len(), "walkErrors": scan.walk_errors}
+                    }),
+                    String::new(),
+                ))
+            }
+            QueryStep::Graph {
+                scope,
+                globs,
+                include_bridges,
+            } => {
+                let matchers = crate::search_v2::glob_filters(globs).map_err(|error| {
+                    V2Error::eparam(
+                        error.message,
+                        format!("Example: {}", crate::dsl::op_example("graph")),
+                    )
+                })?;
+                let filter = include_bridges.then(|| BridgeFilter::new(None, None, false));
+                let scan = adjacency::scan(root, scope, filter, batch)?;
+                let traced = &scan.files;
+                if traced.is_empty() {
+                    let mut value = scan.metadata(false);
+                    value["items"] = json!([]);
+                    return Ok((value, String::new()));
+                }
+                let mut bridge_facts_truncated = scan.bridge_truncated;
+                let mut bridge_groups = if *include_bridges {
+                    bridge_groups(traced, &mut bridge_facts_truncated)
+                } else {
+                    Vec::new()
+                };
+                let mut bytes = 0;
+                bridge_groups.retain(|group| {
+                    bytes += json_bytes(group) + 1;
+                    if bytes > 8192 {
+                        bridge_facts_truncated = true;
+                        return false;
+                    }
+                    true
+                });
+                let mut rows = adjacency::rows(root, traced);
+                // Filter after building reverse edges, not before tracing the scan scope.
+                if !matchers.is_empty() {
+                    rows.retain(|row| {
+                        let path = row.get("path").and_then(Value::as_str).unwrap_or("");
+                        crate::search_v2::glob_keeps(&matchers, path, Path::new(path))
+                    });
+                }
+                let mut value = scan.metadata(bridge_facts_truncated);
+                value["items"] = Value::Array(rows);
+                value["bridgeGroups"] = Value::Array(bridge_groups);
+                Ok((value, String::new()))
+            }
+            _ => Err(V2Error::eparam(
+                format!("unsupported source primitive: {}", step.op_name()),
+                "use a supported query source primitive",
+            )),
         }
-        "read" => crate::query_read::read(args, root, cursors, BatchBudget::Composed),
-        "outline" | "symbols" | "refs" => {
-            for key in ["path", "cursor", "mode", "detail"] {
-                if let Some(value) = args.get(key) {
-                    req.insert(key.into(), value.clone());
+    }
+}
+
+/// Output of running a parsed read-only query pipeline, reused by both
+/// `forge_query` and `forge_ops rewrite(from=...)`.
+pub(crate) struct PipelineOutput {
+    pub rows: Vec<Value>,
+    pub notes: Vec<Value>,
+    pub sources: Vec<Value>,
+    pub complete: bool,
+    pub node_source: Option<NodeSource>,
+    pub observed_files: BTreeMap<String, String>,
+}
+
+fn record_observed(observed: &mut BTreeMap<String, String>, root: &str, rows: &[Value]) {
+    for row in rows {
+        if row.get("error").is_some() {
+            continue;
+        }
+        let (Some(p), Some(r)) = (
+            row.get("path").and_then(Value::as_str),
+            row.get("revision").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if is_sha256(r) || r == "absent" {
+            observed.insert(provider_path(root, p), r.to_ascii_lowercase());
+        }
+    }
+}
+
+impl Sources<'_> {
+    /// Explicit paths, inherited paths and join lookups share delivery. An
+    /// explicit read batch stays one call with its own budget and cursor.
+    fn run(
+        &mut self,
+        step: &QueryStep,
+        index: usize,
+        input: &[Value],
+        join_right: bool,
+        reduction: Option<SearchReduction>,
+    ) -> Result<(Vec<Value>, bool), V2Error> {
+        let op = step.op_name();
+        let mut complete = true;
+        let mut collected = Vec::new();
+        let targets = step.fanout_targets();
+        let fanout = matches!(targets, Some(BatchTarget::Many(_) | BatchTarget::Inherited));
+        let many: Vec<_>;
+        let paths: &[Option<&str>] = match targets {
+            None => &[None],
+            Some(BatchTarget::Single(path)) => &[Some(path.as_str())],
+            Some(BatchTarget::Many(paths)) => {
+                many = paths.iter().map(|s| Some(s.as_str())).collect();
+                &many
+            }
+            Some(BatchTarget::Inherited) => {
+                let mut seen = HashSet::new();
+                let mut paths = Vec::new();
+                for path in input.iter().filter_map(|row| row.get("path")?.as_str()) {
+                    if !seen.insert(path) {
+                        continue;
+                    }
+                    if paths.len() == MAX_BATCH_TARGETS {
+                        complete = false;
+                        self.notes.push(json!(format!("per-file fanout stopped after {MAX_BATCH_TARGETS} paths; narrow the source first")));
+                        break;
+                    }
+                    paths.push(Some(path));
+                }
+                if paths.is_empty() && !input.is_empty() {
+                    return Err(V2Error::eparam(
+                        format!("steps[{index}] {op} needs path values from the preceding rows"),
+                        "keep path in the projection",
+                    ));
+                }
+                if matches!(step, QueryStep::Read(_)) && input.iter().any(|row| row.get("line").is_some()) {
+                    self.notes.push(json!(r#"read() inherits distinct paths only. Use search("needle", before=1, after=1) for context around matching lines."#));
+                }
+                many = paths;
+                &many
+            }
+        };
+        for &path in paths {
+            let (value, _) = self.execute_one(step, path, index, reduction)?;
+            if let Some(notes) = value.get("notes").and_then(Value::as_array) {
+                self.notes.extend(notes.iter().cloned());
+            }
+            if !fanout || value.get("nextCursor").is_some() || value.get("nextOffset").is_some() {
+                let mut meta = source_metadata(op, &value);
+                if join_right {
+                    meta.get_or_insert_with(|| json!({ "op": op }))["joinRight"] = json!(true);
+                }
+                if let Some(mut meta) = meta {
+                    if fanout {
+                        meta["path"] = json!(path);
+                    }
+                    if matches!(step, QueryStep::Read(_)) && value.get("successComplete").is_some() {
+                        meta["deliveredIndexes"] = Value::Array(
+                            value["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|item| item.get("error").is_none())
+                                .filter_map(|item| item.get("index").cloned())
+                                .collect(),
+                        );
+                    }
+                    self.metadata.push(meta);
                 }
             }
-            req.insert("method".into(), json!("symbols"));
-            let view = match op {
-                "outline" => "outline",
-                "refs" => "references",
-                _ => string_arg(args, "view").unwrap_or("definitions"),
-            };
-            if !["outline", "definitions", "references"].contains(&view) {
-                return Err(V2Error::eparam(
-                    "q.symbols view must be outline, definitions, or references",
-                    "choose a symbols view",
+            let (mut rows, ok) = rows_from(value)?;
+            complete &= ok;
+            if fanout && matches!(step, QueryStep::Read(_)) {
+                for row in &mut rows {
+                    if let Some(fields) = row.as_object_mut() {
+                        fields.entry("path").or_insert_with(|| json!(path));
+                    }
+                }
+            }
+            if matches!(step, QueryStep::Read(_) | QueryStep::Stat { .. }) {
+                record_observed(&mut self.observed, self.root, &rows);
+            }
+            if collected.len() + rows.len() > MAX_ROWS {
+                return Err(V2Error::epage(
+                    "query fanout exceeds the row limit",
+                    "narrow the source before fanout",
                 ));
             }
-            req.insert("view".into(), json!(view));
-            if op == "refs" || (op == "symbols" && view == "references") {
-                let name=match (string_arg(args,"name"),string_arg(args,"target")) {
-                    (Some(name),None)=>name,
-                    (None,Some(target))=>{
-                        let (file,name)=target.rsplit_once('#').filter(|(file,name)|!file.trim().is_empty() && !name.trim().is_empty())
-                            .ok_or_else(||V2Error::eparam("invalid refs target","pass file#symbol"))?;
-                        req.insert("targetFile".into(),json!(file));
-                        name
-                    }
-                    _=>return Err(V2Error::eparam("q.refs needs one selector","pass name or target file#symbol")),
-                };
-                req.insert("symbol".into(),json!(name));
-            } else if op == "symbols" && view != "outline" {
-                if let Some(name) = string_arg(args, "name").or_else(|| string_arg(args, "query")) {
-                    req.insert("symbol".into(), json!(name));
-                }
-            }
-            crate::symbols_v2::symbols(&Value::Object(req), cursors)
-        }
-        "slice" | "unit" | "unitCallers" => crate::static_query::run(op, args, root),
-        "history" => {
-            for key in [
-                "batch",
-                "content", "since", "until", "todoId", "projectId", "node",
-                "pathContains",
-                "keyword",
-                "actor",
-                "kind",
-                "limit",
-                "teamId",
-                "teamTaskId",
-                "agentName",
-                "parentAgentName",
-            ] {
-                if let Some(value) = args.get(key) {
-                    req.insert(key.into(), value.clone());
-                }
-            }
-            req.insert("method".into(), json!("history"));
-            if let Some(session) = root_session {
-                req.insert("rootSessionId".into(), session.clone());
-            }
-            crate::govern::history(&Value::Object(req), root)
-        }
-        "diff" => {
-            let target = string_arg(args, "target").ok_or_else(|| {
-                V2Error::eparam(
-                    "q.diff requires a target",
-                    "pass bN, worktree, staged, or head",
-                )
-            })?;
-            if matches!(target, "worktree" | "staged" | "head") {
-                return host_git_diff_rows(args, target);
-            }
-            let batch = if let Some((id, _)) = crate::govern::node_address(target) {
-                req.insert("node".into(), json!(target));
-                id
+            if collected.is_empty() {
+                collected = rows;
             } else {
-                target.strip_prefix('b').unwrap_or(target).parse::<u64>().map_err(|_| {
-                    V2Error::eparam("invalid q.diff target", "pass bN, bN:nI, worktree, staged, or head")
-                })?
-            };
-            if batch == 0 {
-                return Err(V2Error::eparam("q.diff batch must be positive", "pass bN"));
+                collected.append(&mut rows);
             }
-            req.insert("method".into(), json!("history"));
-            req.insert("batch".into(), json!(batch));
-            if let Some(view) = args.get("view") {
-                req.insert("view".into(),view.clone());
-            }
-            if let Some(session) = root_session {
-                req.insert("rootSessionId".into(), session.clone());
-            }
-            let (mut detail, rendered) = crate::govern::history(&Value::Object(req), root)?;
-            if let Some(symbols) = detail.get_mut("symbols").and_then(Value::as_array_mut) {
-                let mut rows = std::mem::take(symbols);
-                if let Some(lines) = detail.get_mut("hunks").and_then(Value::as_array_mut) {
-                    rows.append(lines);
-                }
-                detail["items"] = Value::Array(rows);
-            }
-            Ok((detail, rendered))
         }
-        "diagnostics" => crate::diagnostics::inspect(args,root),
-        "graph" | "bridges" => {
-            let issues = match string_arg(args, "view") {
-                None | Some("pairs") => false,
-                Some("issues") => true,
-                _ => return Err(V2Error::eparam("unknown bridges view", "choose pairs or issues")),
-            };
-            let include_bridges = match args.get("includeBridges") {
-                None => true,
-                Some(Value::Bool(value)) => *value,
-                _ => {
-                    return Err(V2Error::eparam(
-                        "q.graph includeBridges must be a boolean",
-                        "use true or false",
-                    ))
-                }
-            };
-            let scan = adjacency::scan(args, root, include_bridges)?;
-            let traced = &scan.files;
-            if traced.is_empty() {
-                let mut value = scan.metadata(false);
-                value["items"] = json!([]);
-                return Ok((value, String::new()));
+        if fanout {
+            let mut coverage = json!({ "op": op, "fanout": true, "files": paths.len() });
+            if matches!(step, QueryStep::Unit { .. }) {
+                coverage["semanticComplete"] = json!(false);
             }
-            let mut bridge_facts_truncated = scan.bridge_truncated;
-            let mut bridge_groups = if issues {
-                bridges::bridge_issues(traced, &mut bridge_facts_truncated, string_arg(args,"key"))
-            } else if include_bridges {
-                bridge_groups(traced, &mut bridge_facts_truncated)
-            } else {
-                Vec::new()
-            };
-            if op=="bridges" {
-                let kind=match string_arg(args,"kind") {
-                    Some("ipc")=>Some("ipc_channel_candidate"),Some("ffi")=>Some("ffi_symbol_candidate"),
-                    Some("preload")=>Some("preload_api_candidate"),Some("global")=>Some("global_candidate"),
-                    None=>None,_=>return Err(V2Error::eparam("unknown bridge kind", "choose ipc, preload, global or ffi")),
-                };
-                bridge_groups.retain(|row|kind.is_none_or(|k|row["kind"]==k) && string_arg(args,"key").is_none_or(|k|row["key"]==k));
-                let complete=scan.complete && !bridge_facts_truncated;
-                return Ok((json!({"items":bridge_groups,"scanComplete":complete,"semanticComplete":false,
-                    "bridgeFactsTruncated":bridge_facts_truncated,"stats":{"scanned":traced.len(),"walkErrors":scan.walk_errors}}),String::new()));
+            if join_right {
+                coverage["joinRight"] = json!(true);
             }
-            // Graph metadata survives projection. Keep it separately bounded so
-            // a large bridge list cannot defeat a narrow path projection.
-            let mut bytes=0;
-            bridge_groups.retain(|group| {
-                bytes+=json_bytes(group)+1;
-                if bytes>8192 {bridge_facts_truncated=true;return false;} true
-            });
-            let mut rows = adjacency::rows(root, traced);
-            if let Some(glob) = string_arg(args, "glob") {
-                let patterns: Vec<&str> = glob
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|pattern| !pattern.is_empty())
-                    .collect();
-                let compiled: Vec<_> = patterns
-                    .iter()
-                    .map(|pattern| {
-                        globset::Glob::new(pattern.strip_prefix('!').unwrap_or(pattern))
-                            .map(|glob| glob.compile_matcher())
-                            .map_err(|error| {
-                                V2Error::eparam(
-                                    format!("invalid q.graph glob: {error}"),
-                                    "fix the glob pattern",
-                                )
-                            })
-                    })
-                    .collect::<Result<_, _>>()?;
-                rows.retain(|row| {
-                    let path = row.get("path").and_then(Value::as_str).unwrap_or("");
-                    let positive = patterns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, pattern)| !pattern.starts_with('!'))
-                        .collect::<Vec<_>>();
-                    let include = positive.is_empty()
-                        || positive
-                            .iter()
-                            .any(|(index, _)| compiled[*index].is_match(path));
-                    include
-                        && !patterns.iter().enumerate().any(|(index, pattern)| {
-                            pattern.starts_with('!') && compiled[index].is_match(path)
-                        })
-                });
-            }
-            let mut value = scan.metadata(bridge_facts_truncated);
-            value["items"] = Value::Array(rows);
-            value["bridgeGroups"] = Value::Array(bridge_groups);
-            Ok((value, String::new()))
+            self.metadata.push(coverage);
         }
-        _ => Err(V2Error::eparam(
-            format!("unsupported ProjectForge primitive: {op}"),
-            "use files/search/read/outline/symbols/refs/graph/history/diff/slice/unit/unitCallers",
-        )),
+        Ok((collected, complete))
     }
 }
 
-fn plan_key(req: &Value) -> String {
-    format!(
-        "query-edit:{}",
-        json!([req["root"], req["actor"], req["dsh"]])
-    )
-}
-
-pub fn commit(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
-    let id = string_arg(req, "plan")
-        .ok_or_else(|| V2Error::eparam("query plan is required", "rerun the query"))?;
-    let plan = cursors.take(id, &plan_key(req))?;
-    if plan["files"]
-        .as_array()
-        .is_none_or(|files| files.is_empty())
-        || plan["method"] != "edit"
-    {
-        return Err(V2Error::eparam(
-            "invalid query edit plan",
-            "rerun the query",
-        ));
-    }
-    let root = req["root"].as_str().unwrap_or("");
-    let project_id=crate::project::project_id(root)?;
-    let (mut receipt, _) = crate::edit_tool::edit(&plan, root)?;
-    let ok = receipt["status"] == "ok";
-    if ok {
-        receipt.as_object_mut().unwrap().remove("reports");
-    }
-    let mut result = json!({"projectId":project_id,"items":[],"count":1,"complete":ok,"notes":[],"sources":[{"op":"stageEdit","direct":true}]});
-    result["items"] = Value::Array(vec![receipt]);
-    if json_bytes(&result) > PAGE_BYTES {
-        let item = &mut result["items"][0];
-        item.as_object_mut().unwrap().retain(|key, _| {
-            matches!(
-                key.as_str(),
-                "batch" | "status" | "written" | "applied" | "skipped" | "ticket" | "reason"
-            )
-        });
-        result["complete"] = json!(false);
-        result["notes"] =
-            json!(["receipt clipped; inspect the recorded batch or refine ambiguous targets"]);
-    }
-    let rendered = result.to_string();
-    Ok((result, rendered))
-}
-
-/// Execute a bounded query pipeline. Primitive responses are converted to rows
-/// immediately, so their rendered strings and unused metadata are discarded.
-pub fn query(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
-    let steps = req
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| V2Error::eparam("query.steps must be an array", "pass a query pipeline"))?;
-    if steps.is_empty() || steps.len() > MAX_STEPS {
-        return Err(V2Error::eparam(
-            format!("query needs 1-{MAX_STEPS} steps"),
-            "shorten the pipeline",
-        ));
-    }
-    crate::query_contract::validate(steps)?;
-    let root_arg=string_arg(req,"root").ok_or_else(||V2Error::eparam("query root is required","pass the active workspace root"))?;
-    let run = |store: &mut CursorStore| {
-        crate::ledger::with_consistent_read(&crate::ledger::store_for(root_arg), || {
-            execute_query(req, steps, root_arg, store)
-        })
-    };
-    if steps.iter().any(|step| step["op"] == "stageEdit") {
-        run(cursors)
-    } else {
-        cursors.read_page(run)
-    }
-}
-
-fn execute_query(
-    req: &Value,
-    steps: &[Value],
-    root_arg: &str,
-    cursors: &mut CursorStore,
-) -> Result<(Value, String), V2Error> {
-    let project_id=crate::project::project_id(root_arg)?;
+pub(crate) fn run_pipeline(
+    steps: &[QueryStep],
+    root: &str,
+    rev_scope: &str,
+    root_session: Option<&Value>,
+    git_diffs: Option<&Map<String, Value>>,
+    cursors: Option<&mut CursorStore>,
+) -> Result<PipelineOutput, V2Error> {
     let mut rows: Vec<Value> = Vec::new();
-    let mut notes: Vec<Value> = Vec::new();
-    let mut sources: Vec<Value> = Vec::new();
-    let mut staged_files: std::collections::BTreeMap<String, (Option<String>, Vec<Value>)> =
-        std::collections::BTreeMap::new();
-    let direct = req.get("reason").is_some();
-    if direct
-        && (string_arg(req, "reason").is_none() || !steps.iter().any(|s| s["op"] == "stageEdit"))
-    {
-        return Err(V2Error::eparam(
-            "reason requires a nonempty string and a stageEdit step",
-            "omit reason for read-only queries or capsule review",
-        ));
-    }
-    // Single-step reads, including batches, keep the native renderer. A read
-    // feeding transforms shares the smaller composed result budget.
-    if steps.len() == 1 && steps[0]["op"] == "read" {
-        let root = string_arg(req, "root").ok_or_else(|| {
-            V2Error::eparam("query root is required", "pass the active workspace root")
-        })?;
-        let (mut value, rendered) = crate::query_read::read(
-            &steps[0]["args"], root, cursors, BatchBudget::Standalone,
-        )?;
-        let count = value["items"].as_array().map_or(0, Vec::len);
-        let meta = source_metadata("read", &value).unwrap_or_else(|| json!({"op":"read"}));
-        value["sources"] = json!([meta]);
-        value["count"] = json!(count);
-        value["projectId"]=json!(project_id);
-        if value.get("notes").is_none() {
-            value["notes"] = json!([]);
-        }
-        return Ok((value, rendered));
-    }
-    let mut node_source = false;
-    let mut node_deep = false;
-    let mut node_mode = None;
-    let mut started = false;
+    let mut sources = Sources {
+        root,
+        rev_scope,
+        root_session,
+        git_diffs,
+        cursors,
+        batch: QueryBatch::default(),
+        notes: Vec::new(),
+        metadata: Vec::new(),
+        observed: BTreeMap::new(),
+    };
     let mut complete = true;
     let mut reduced_search = false;
+
     for (index, step) in steps.iter().enumerate() {
-        let op = step.get("op").and_then(Value::as_str).unwrap_or("");
-        if index==1 && reduced_search {continue;}
-        match op {
-            op if traversal::supports(op) => {
-                let (items,meta,ok) = if started {
-                    // Piped rows may have been filtered or projected.
-                    traversal::walk(step,root_arg,&rows)?
+        if index == 1 && reduced_search {
+            continue;
+        }
+        match step {
+            QueryStep::Traversal {
+                kind,
+                from,
+                to,
+                max_depth,
+                scope,
+            } => {
+                let (items, meta, ok) = if index != 0 {
+                    traversal::walk(kind, from, to.as_deref(), *max_depth, root, &rows)
+                        .map_err(|e| with_example(step.op_name(), e))?
                 } else {
-                    let scan = adjacency::scan(&step["args"],root_arg,false)?;
-                    if let Some(meta)=source_metadata("graph",&scan.metadata(false)) {sources.push(meta);}
+                    let scan = adjacency::scan(root, scope, None, &mut sources.batch)
+                        .map_err(|e| with_example(step.op_name(), e))?;
+                    if let Some(meta) = source_metadata("graph", &scan.metadata(false)) {
+                        sources.metadata.push(meta);
+                    }
                     complete &= scan.complete;
-                    adjacency::walk(step,root_arg,&scan.files)?
+                    adjacency::walk(kind, from, to.as_deref(), *max_depth, root, &scan.files)
+                        .map_err(|e| with_example(step.op_name(), e))?
                 };
-                rows=items;
+                rows = items;
                 complete &= ok;
-                sources.push(meta);
-                started=true;
-                node_source=false;
+                sources.metadata.push(meta);
             }
-            "join" => {
-                let lookup=&step["args"]["source"];
-                let right_op=lookup["op"].as_str().unwrap();
-                let (value,_)=source_request(right_op,&lookup["args"],root_arg,None,cursors)?;
-                if let Some(source_notes)=value["notes"].as_array(){notes.extend(source_notes.iter().cloned());}
-                let mut meta=source_metadata(right_op,&value).unwrap_or_else(||json!({"op":right_op}));
-                meta["joinRight"]=json!(true);
-                sources.push(meta);
-                let (right,ok)=rows_from(value)?;
+            QueryStep::Join {
+                source,
+                on,
+                right,
+                kind,
+            } => {
+                let (right_rows, ok) = sources
+                    .run(source, index, &[], true, None)
+                    .map_err(|e| with_example(source.op_name(), e))?;
                 complete &= ok;
-                rows=transform::join(rows,right,&step["args"])?;
-                node_source=false;
+                rows = transform::join(rows, right_rows, on, right.as_deref(), kind)
+                    .map_err(|e| with_example(step.op_name(), e))?;
             }
-            op if transform::supports(op) => {
-                rows=transform::reduce(rows,step)?;
-                node_source=false;
+            QueryStep::Filter(spec) => {
+                rows = filter_rows(rows, spec).map_err(|e| with_example(step.op_name(), e))?;
             }
-            "files" | "search" | "read" | "outline" | "symbols" | "refs" | "graph" | "bridges" | "diagnostics" | "history" | "diff" | "slice" | "unit" | "unitCallers" => {
-                let empty_args = serde_json::Map::new();
-                let args = match step.get("args") {
-                    None | Some(Value::Null) => &empty_args,
-                    Some(Value::Object(args)) => args,
-                    _ => return Err(V2Error::eparam(format!("steps[{index}].args must be an object"), "pass arguments for the selected primitive")),
-                };
-                let root = req.get("root").and_then(Value::as_str).unwrap_or("");
-                if root.is_empty() {
-                    return Err(V2Error::eparam("query root is required", "pass the active workspace root"));
-                }
-                node_source = matches!(op, "unit" | "unitCallers");
-                node_deep = args.get("deep").and_then(Value::as_bool)==Some(true);
-                // Contract validation guarantees that every subsequent source
-                // consumes the previous rows, even when the result is empty.
-                if started {
-                    let mut seen = std::collections::HashSet::new();
-                    let mut paths: Vec<String> = rows.iter().filter_map(|row| row.get("path").and_then(Value::as_str)).filter(|path| seen.insert(*path)).take(201).map(str::to_owned).collect();
-                    let fanout_truncated = paths.len() > 200;
-                    paths.truncate(200);
-                    if fanout_truncated { complete = false; notes.push(json!("per-file fanout stopped after 200 paths; narrow the source first")); }
-                    let fanout_count = paths.len();
-                    if fanout_count == 0 && !rows.is_empty() {
-                        return Err(V2Error::eparam(
-                            format!("steps[{index}] {op} needs path values from the preceding rows"),
-                            r#"keep path in the projection, e.g. files("src/*.ts") | project(path) | read(limit=10)"#,
-                        ));
-                    }
-                    let mut collected = Vec::new();
-                    for path in paths {
-                        let mut per_file = args.clone();
-                        if op == "unit" { per_file.insert("target".into(), json!(path)); }
-                        else { per_file.insert("path".into(), json!(path)); }
-                        let (value, _) = source_request(op, &Value::Object(per_file), root, req.get("rootSessionId"), cursors)?;
-                        if let Some(source_notes) = value.get("notes").and_then(Value::as_array) { notes.extend(source_notes.iter().cloned()); }
-                        if value.get("nextCursor").is_some() || value.get("nextOffset").is_some() {
-                            if let Some(mut metadata) = source_metadata(op, &value) {
-                                metadata["path"] = json!(path);
-                                sources.push(metadata);
-                            }
-                        }
-                        let (mut file_rows, source_complete) = rows_from(value)?;
-                        if op == "read" {
-                            for row in &mut file_rows {
-                                if let Some(object) = row.as_object_mut() {
-                                    object.entry("path").or_insert_with(|| json!(path));
-                                }
-                            }
-                        }
-                        collected.append(&mut file_rows);
-                        complete &= source_complete;
-                        if collected.len() > MAX_ROWS { return Err(V2Error::epage("query fanout exceeds the row limit", "narrow files before outline/read")); }
-                    }
-                    let mut coverage = json!({"op":op,"fanout":true,"files":fanout_count});
-                    if op == "read" && rows.iter().any(|row| row.get("line").is_some()) {
-                        notes.push(json!(r#"read() inherits distinct paths only. Use search("needle", before=1, after=1) for context around matching lines."#));
-                    }
-                    if op == "unit" { coverage["semanticComplete"] = json!(false); }
-                    sources.push(coverage);
-                    rows = collected;
-                } else {
-                    let mut params=Value::Object(args.clone());
-                    // Unpaged search reductions use scan totals, never the retained excerpts.
-                    // An explicit cursor or limit intentionally reduces that page only.
-                    if op=="search" && steps.len()>1 && params["what"].as_str().unwrap_or("content")=="content"
-                        && ["outputMode","limit","cursor"].iter()
-                            .all(|k|params.get(*k).is_none() && params["options"].get(*k).is_none()) {
-                        if steps[1]["op"]=="count" {
-                            params["outputMode"]=json!("summary"); reduced_search=true;
-                        } else if steps[1]["op"]=="groupBy" && steps[1]["fields"]==json!(["path"]) {
-                            params["outputMode"]=json!("count"); params["_grouped"]=json!(true); reduced_search=true;
-                        }
-                        if reduced_search {
-                            // Counting does not render lines. Context must not switch
-                            // a full-scan reduction to a count of the first page.
-                            for key in ["before", "after", "beforeContext", "afterContext"] {
-                                params.as_object_mut().unwrap().remove(key);
-                                if let Some(options) = params.get_mut("options").and_then(Value::as_object_mut) {
-                                    options.remove(key);
-                                }
-                            }
-                        }
-                    }
-                    let (value, _) = source_request(op, &params, root, req.get("rootSessionId"), cursors)?;
-                    if let Some(source_notes) = value.get("notes").and_then(Value::as_array) { notes.extend(source_notes.iter().cloned()); }
-                    if let Some(mut metadata) = source_metadata(op, &value) {
-                        if op == "read" && value.get("successComplete").is_some() {
-                            metadata["deliveredIndexes"] = Value::Array(value["items"].as_array()
-                                .into_iter().flatten().filter(|item|item.get("error").is_none())
-                                .filter_map(|item|item.get("index").cloned()).collect());
-                        }
-                        sources.push(metadata);
-                    }
-                    let (source_rows, source_complete) = rows_from(value)?;
-                    rows = source_rows;
-                    if reduced_search && steps[1]["op"]=="count" {
-                        rows=vec![json!({"count":rows[0]["totalMatched"]})];
-                    }
-                    complete &= source_complete;
-                }
-                started = true;
-            }
-            "filter" => {
-                if !started {
-                    return Err(V2Error::eparam(
-                        "filter must follow a source primitive",
-                        "move it after search, read, or symbols",
-                    ));
-                }
-                rows = filter(rows, step.get("where").unwrap_or(&Value::Null))?;
-            }
-            "project" => {
-                if !started {
-                    return Err(V2Error::eparam(
-                        "project must follow a source primitive",
-                        "move it after search, read, or symbols",
-                    ));
-                }
-                node_source = false;
-                let projected = project(&rows, &step["fields"])?;
-                if rows.iter().any(|row| row.get("context").is_some())
-                    && !projected.iter().any(|row| row.get("context").is_some()) {
-                    notes.push(json!("project removed the requested context. Omit project or use project(path, line, text, context) to keep it."));
+            QueryStep::Project(fields) => {
+                let had_context = rows.iter().any(|row| row.get("context").is_some());
+                let projected = project_fields(&rows, fields).map_err(|e| with_example(step.op_name(), e))?;
+                if had_context && !projected.iter().any(|row| row.get("context").is_some()) {
+                    sources.notes.push(json!("project removed the requested context. Omit project or use project(path, line, text, context) to keep it."));
                 }
                 rows = projected;
             }
-            "limit" => {
-                if !started {
-                    return Err(V2Error::eparam(
-                        "limit must follow a source primitive",
-                        "move it after search, read, or symbols",
-                    ));
-                }
-                let count = step
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .filter(|count| *count <= MAX_ROWS as u64)
-                    .ok_or_else(|| {
-                        V2Error::eparam(
-                            "limit.count must be an integer from 0 to 20000",
-                            "use a bounded row count",
-                        )
-                    })? as usize;
-                rows.truncate(count);
+            QueryStep::Limit(count) => {
+                rows.truncate(*count);
             }
-            "stageEdit" => {
-                let root = req.get("root").and_then(Value::as_str).unwrap_or("");
-                if root.is_empty() {
-                    return Err(V2Error::eparam("query root is required", "pass the active workspace root"));
-                }
-                let empty_args = serde_json::Map::new();
-                let args = match step.get("args") {
-                    None | Some(Value::Null) => &empty_args,
-                    Some(Value::Object(args)) => args,
-                    _ => return Err(V2Error::eparam(format!("steps[{index}].args must be an object"), "pass path and step for stageEdit")),
-                };
-                let use_nodes = !args.contains_key("path");
-                if node_mode.replace(use_nodes).is_some_and(|mode| mode != use_nodes) {
-                    return Err(V2Error::eparam("cannot mix node and text edits in one query", "use separate batches"));
-                }
-                if args.keys().any(|key| if use_nodes { !matches!(key.as_str(),"node"|"step") } else { !matches!(key.as_str(),"path"|"step"|"revision") }) { return Err(V2Error::eparam("unexpected stageEdit arguments","use path/step/revision or node/step")); }
-                if !use_nodes && args.get("path").and_then(Value::as_str).is_none_or(|s|s.trim().is_empty()) {
-                    return Err(V2Error::eparam("stageEdit path must be nonempty", "omit path for a node edit"));
-                }
-                if args.get("revision").is_some_and(|v|v.as_str().is_none_or(|r|r.len()!=64 || !r.bytes().all(|b|b.is_ascii_hexdigit()))) {
-                    return Err(V2Error::eparam("invalid stageEdit revision", "pass the source SHA-256"));
-                }
-                let step = args
-                    .get("step")
-                    .ok_or_else(|| V2Error::eparam("stageEdit requires step", "pass one ProjectForge edit step"))?;
-                if let Some(path) = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                {
-                    let file = crate::static_query::canonical_file_for_query(std::path::Path::new(root), path)?;
-                    let low_level = if let Some(object) = step.as_object() {
-                        if object.keys().any(|key| key == "target" || key == "replace") {
-                            if object.keys().any(|key| !matches!(key.as_str(), "target" | "replace" | "symbol" | "nearLine"))
-                                || !object.contains_key("target")
-                                || !object.contains_key("replace")
-                                || object.get("target").and_then(Value::as_str).is_none_or(str::is_empty)
-                                || object.get("replace").and_then(Value::as_str).is_none()
-                            {
-                                return Err(V2Error::eparam(
-                                    "path stageEdit target form requires nonempty target and string replace",
-                                    r#"use stageEdit("a.ts", target="old", replace="new"). An empty replacement deletes the target"#,
-                                ));
-                            }
-                            let mut mapped = json!({"find":object["target"],"replaceWith":object["replace"]});
-                            for key in ["symbol", "nearLine"] { if let Some(value) = object.get(key) { mapped[key] = value.clone(); } }
-                            mapped
-                        } else {
-                            step.clone()
-                        }
-                    } else {
-                        step.clone()
-                    };
-                    let object = low_level.as_object().ok_or_else(|| {
-                        V2Error::eparam("path stageEdit step must be an edit object", "pass find/replaceWith or line fields")
-                    })?;
-                    if object.is_empty() || object.keys().any(|key| ![
-                        "op", "start", "end", "after", "append", "find", "replaceWith", "text", "expect", "inline", "symbol", "nearLine", "drift", "beforeSymbol", "afterSymbol",
-                    ].contains(&key.as_str())) {
-                        return Err(V2Error::eparam(
-                            "path stageEdit step must use the Rust text-edit fields",
-                            "use find/replaceWith, start/end/text, or after/text",
-                        ));
-                    }
-                    stage_row(&mut staged_files, file.to_string_lossy().into_owned(), args.get("revision").and_then(Value::as_str).map(str::to_string), low_level)?;
-                } else {
-                    if !node_source {
-                        return Err(V2Error::eparam(
-                            "node stageEdit must follow unit or unitCallers rows",
-                            "query a definition or static caller before staging a node edit",
-                        ));
-                    }
-                    if !complete {
-                        return Err(V2Error::eambig(
-                            "cannot stage node edits from an incomplete source scan",
-                            "narrow or complete the source query, then inspect its candidates",
-                        ));
-                    }
-                    let selector=args.get("node").map(|v|v.as_str().ok_or_else(||V2Error::eparam("node must be a selector string","omit node to edit the whole definition or call"))).transpose()?;
-                    let mut grouped=std::collections::BTreeMap::<&str,Vec<&Value>>::new();
-                    if rows.len()>MAX_STAGED_EDITS {return Err(V2Error::epage("too many selected nodes", "filter the query first"));}
-                    for row in &rows {
-                        let path=row["path"].as_str().ok_or_else(||V2Error::eparam("missing syntax row path","use original rows"))?;
-                        grouped.entry(path).or_default().push(row);
-                    }
-                    for group in grouped.values() {
-                        let (path,revision,edits)=crate::static_query::node_edits(group,step,std::path::Path::new(root),selector,node_deep)?;
-                        for edit in edits {stage_row(&mut staged_files,path.clone(),Some(revision.clone()),edit)?;}
-                    }
-                }
-
-                started = true;
-            }
-            "stagedEdits" => {
-                node_source = false;
-                let root = req.get("root").and_then(Value::as_str).unwrap_or("");
-                rows = vec![json!({"count":staged_files.values().map(|(_, steps)| steps.len()).sum::<usize>(),
-                    "files":staged_file_rows(&staged_files, root)})];
-                started = true;
+            QueryStep::Count
+            | QueryStep::Distinct(_)
+            | QueryStep::GroupBy(_)
+            | QueryStep::SortBy { .. }
+            | QueryStep::Top { .. }
+            | QueryStep::Aggregate { .. } => {
+                rows = transform::reduce(rows, step).map_err(|e| with_example(step.op_name(), e))?;
             }
             _ => {
-                return Err(V2Error::eparam(
-                    format!("unsupported query operation: {op}"),
-                    "use files/search/read/outline/symbols/refs/graph/history/diff/slice/unit/unitCallers, filter, project, or limit",
-                ))
+                let reduction = match (step, steps.get(1)) {
+                    (QueryStep::Search(spec), Some(QueryStep::Count)) if spec.can_reduce() => {
+                        Some(SearchReduction::Count)
+                    }
+                    (QueryStep::Search(spec), Some(QueryStep::GroupBy(fields)))
+                        if spec.can_reduce() && fields.as_slice() == ["path"] =>
+                    {
+                        Some(SearchReduction::GroupByPath)
+                    }
+                    _ => None,
+                };
+                reduced_search = reduction.is_some();
+                let (items, ok) = sources
+                    .run(step, index, &rows, false, reduction)
+                    .map_err(|e| with_example(step.op_name(), e))?;
+                rows = items;
+                if reduction == Some(SearchReduction::Count) {
+                    rows = vec![json!({ "count": rows[0]["totalMatched"] })];
+                }
+                complete &= ok;
             }
         }
         if rows.len() > MAX_ROWS {
@@ -1366,102 +902,202 @@ fn execute_query(
             ));
         }
     }
-    let mut staged_capsule: Option<String> = None;
-    if node_mode.is_some() && !complete {
-        return Err(V2Error::eambig(
-            "cannot stage from an incomplete query",
-            "narrow the scan before editing",
-        ));
+
+    Ok(PipelineOutput {
+        rows,
+        notes: sources.notes,
+        sources: sources.metadata,
+        complete,
+        node_source: node_source(steps),
+        observed_files: sources.observed,
+    })
+}
+
+/// Only this serialized request crosses the host boundary, not the compiled matchers.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitDiffRequest<'a> {
+    step_index: usize,
+    target: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    glob: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_patch: Option<bool>,
+}
+
+fn missing_git_diffs<'a>(
+    steps: &'a [QueryStep],
+    git_diffs: Option<&Map<String, Value>>,
+) -> Vec<GitDiffRequest<'a>> {
+    let mut needed = Vec::new();
+    for (step_index, step) in steps.iter().enumerate() {
+        let QueryStep::Diff(DiffSpec::Git(spec)) = step else { continue };
+        if git_diffs.is_some_and(|m| m.contains_key(&step_index.to_string())) {
+            continue;
+        }
+        let (paths, glob) = match &spec.scope {
+            GitScope::All => (None, None),
+            GitScope::Paths(paths) => (Some(paths.as_slice()), None),
+            GitScope::Glob(patterns) => (None, Some(patterns.csv.as_str())),
+        };
+        needed.push(GitDiffRequest {
+            step_index, target: spec.target.as_str(), paths, glob,
+            max_files: spec.max_files, include_patch: spec.include_patch,
+        });
     }
-    if node_mode.is_some() && staged_files.is_empty() {
-        rows = vec![json!({"status":"skipped","written":false,"count":0,"files":[]})];
-    }
-    if !staged_files.is_empty() {
-        let root = req.get("root").and_then(Value::as_str).unwrap_or("");
-        let canonical_root = std::path::Path::new(root).canonicalize().map_err(|e| {
-            V2Error::eio(
-                format!("cannot resolve workspace: {e}"),
-                "check the workspace path",
+    needed
+}
+
+fn ledger_session(session: Option<&Value>) -> Result<&str, V2Error> {
+    session.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        V2Error::eparam(
+            "an active DSH Agent session is required for ledger history and diff",
+            "run inside an active DSH session",
+        )
+    })
+}
+
+/// Pure read-only `query` RPC entry point.
+pub fn query(req: &Value, cursors: &CursorStore) -> Result<(Value, String), V2Error> {
+    run_parsed(req, &parse(req)?, Some(cursors))
+}
+
+pub(crate) fn parse(req: &Value) -> Result<Vec<QueryStep>, V2Error> {
+    let dsl = req
+        .get("dsl")
+        .or_else(|| req.get("q"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            V2Error::eparam(
+                "query.dsl is required",
+                r#"pass a query pipeline such as read("a.ts:1-30") or search("TODO")"#,
             )
         })?;
-        let files = staged_file_rows(&staged_files, &canonical_root.to_string_lossy());
-        let stage_count = staged_files
-            .values()
-            .map(|(_, steps)| steps.len())
-            .sum::<usize>();
-        let mut file_plans = Vec::with_capacity(staged_files.len());
-        for (path, (revision, steps)) in staged_files {
-            let rel = std::path::Path::new(&path)
-                .strip_prefix(&canonical_root)
-                .map_err(|_| V2Error::eparam("edit outside workspace", "use a project file"))?;
-            let path = std::path::Path::new(root)
-                .join(rel)
-                .to_string_lossy()
-                .into_owned();
-            let revision = match revision {
-                Some(rev) => rev,
-                None => crate::read_v2::read_source(&path)?.1,
-            };
-            file_plans.push(json!({"path":path,"steps":steps,"revision":revision}));
+    crate::dsl::parse_query(dsl)
+}
+
+/// Even first pages can publish cursors. A symbol selector also opens a semantic snapshot.
+pub(crate) fn is_light(steps: &[QueryStep]) -> bool {
+    use crate::dsl::{ReadSource, ReadSpec, ReadWindow};
+    use crate::read_dispatch::ReadFormat;
+    match steps {
+        [QueryStep::Stat { targets: BatchTarget::Single(_) }] => true,
+        [QueryStep::Read(ReadSpec::Single {
+            source: ReadSource::Target(path) | ReadSource::Path(path), options,
+        })] => {
+            !path.contains('#') && !matches!(options.window, ReadWindow::Symbol(_))
+                && options.revision.is_none() && options.char_offset.is_none()
+                && options.sheet.is_none() && options.encoding.is_none() && !options.no_header
+                // Range suffixes are resolved against the workspace only during execution.
+                && path.split(':').all(|part| options.format.select(Path::new(part.trim())) == ReadFormat::Text)
         }
-        let mut edit_request = json!({
-            "method":"edit", "root":root, "actor":req["actor"].as_str().unwrap_or("unknown"), "dsh":req["dsh"]
-        });
-        edit_request["files"] = Value::Array(file_plans);
-        if direct {
-            // The host acquires DSH write locks between these RPCs. Never re-run
-            // the query against a different set of files or persist a capsule.
-            edit_request["reason"] = req["reason"].clone();
-            let checks: Vec<_> = edit_request["files"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|f| json!({"path":f["path"],"sha256":f["revision"]}))
-                .collect();
-            let key = plan_key(req);
-            let plan = cursors.put(key, edit_request)?;
-            return Ok((json!({"plan":plan,"checks":checks}), String::new()));
-        }
-        if edit_request["dsh"].is_null() {
-            edit_request.as_object_mut().unwrap().remove("dsh");
-        }
-        let (staged, _) = crate::edit_tool::edit(&edit_request, root)?;
-        let mut source = json!({"op":"stageEdit","status":staged.get("status"),"staged":{"count":stage_count,"files":files}});
-        if let Some(capsule_id) = staged.get("capsuleId").and_then(Value::as_str) {
-            staged_capsule = Some(capsule_id.to_string());
-            source["capsuleId"] = json!(capsule_id);
-            if let Some(pinned) = staged.get("files") {
-                source["revisions"] = pinned.clone();
-            }
-            if let Some(diff) = staged.get("diff") {
-                source["preview"] = diff.clone();
-            }
-            rows = vec![
-                json!({"status":"staged","written":false,"capsuleId":capsule_id,"count":stage_count,"files":files}),
-            ];
-            if let Some(stage_notes) = staged.get("notes").and_then(Value::as_array) {
-                notes.extend(stage_notes.iter().cloned());
-            }
-        } else {
-            complete = false;
-            if let Some(diff) = staged.get("diff") {
-                source["preview"] = diff.clone();
-            }
-            rows = vec![staged.clone()];
-            notes.push(json!(
-                "edit plan did not receive a complete preview capsule; no project file was modified"
-            ));
-        }
-        sources.push(source);
+        _ => false,
     }
-    let count = rows.len();
-    let value = json!({ "projectId":project_id,"items": rows, "count": count, "complete": complete, "notes": notes, "sources": sources });
+}
+
+pub(crate) fn run_parsed(
+    req: &Value,
+    steps: &[QueryStep],
+    cursors: Option<&CursorStore>,
+) -> Result<(Value, String), V2Error> {
+    if let [QueryStep::BashOutput(slice)] = steps {
+        return Ok((json!({ "needsBashOutput": slice }), String::new()));
+    }
+    let root_arg = string_arg(req, "root").ok_or_else(|| {
+        V2Error::eparam("query root is required", "pass the active workspace root")
+    })?;
+    let rev_scope = req.get("revScope").and_then(Value::as_str).unwrap_or("");
+    let git_diffs = req.get("gitDiffs").and_then(Value::as_object);
+
+    // Fast handshake: if any Git diff step needs host git subprocess snapshots,
+    // return the exact list without running any workspace scan yet.
+    let needed = missing_git_diffs(steps, git_diffs);
+    if !needed.is_empty() {
+        return Ok((json!({ "needsGitDiff": needed }), String::new()));
+    }
+    if matches!(steps.first(), Some(QueryStep::History(_) | QueryStep::Diff(DiffSpec::Ledger(_)))) {
+        ledger_session(req.get("rootSessionId")).map_err(|e| with_example(steps[0].op_name(), e))?;
+    }
+
+    let consistent = |store: Option<&mut CursorStore>| {
+        crate::ledger::with_consistent_read(&crate::ledger::store_for(root_arg), || {
+            execute_query(req, steps, root_arg, rev_scope, git_diffs, store)
+        })
+    };
+    match cursors {
+        Some(store) => store.read_page(|pending| consistent(Some(pending))),
+        None if is_light(steps) => consistent(None),
+        None => Err(V2Error::eio("unexpected query on light lane", "report an invalid query dispatch")),
+    }
+}
+
+fn execute_query(
+    req: &Value,
+    steps: &[QueryStep],
+    root_arg: &str,
+    rev_scope: &str,
+    git_diffs: Option<&Map<String, Value>>,
+    cursors: Option<&mut CursorStore>,
+) -> Result<(Value, String), V2Error> {
+    let project_id = crate::project::project_id(root_arg)?;
+
+    // Single-step standalone read preserves the full standalone byte budget and native reader.
+    if steps.len() == 1 {
+        if let QueryStep::Read(spec) = &steps[0] {
+            let (mut value, raw_rendered) = crate::query_read::read(
+                spec, root_arg, rev_scope, cursors, BatchBudget::Standalone, &mut QueryBatch::default(), None,
+            ).map_err(|e| with_example("read", e))?;
+            let mut observed = BTreeMap::new();
+            if let Some(items) = value.get("items").and_then(Value::as_array) {
+                record_observed(&mut observed, root_arg, items);
+            }
+            let count = value["items"].as_array().map_or(0, Vec::len);
+            let mut meta = source_metadata("read", &value).unwrap_or_else(|| json!({"op": "read"}));
+            meta["directRead"] = json!(true);
+            value["sources"] = json!([meta]);
+            value["count"] = json!(count);
+            value["projectId"] = json!(project_id);
+            if value.get("notes").is_none() {
+                value["notes"] = json!([]);
+            }
+            compact_render::attach_rev_handles(&mut value, rev_scope, root_arg);
+            let rendered = compact_render::render_query(steps, &value, raw_rendered);
+            if !observed.is_empty() {
+                let obs: Vec<Value> = observed
+                    .into_iter()
+                    .map(|(path, sha256)| json!({ "path": path, "sha256": sha256 }))
+                    .collect();
+                value["_observedFiles"] = Value::Array(obs);
+            }
+            return Ok((value, rendered));
+        }
+    }
+
+    let out = run_pipeline(
+        steps,
+        root_arg,
+        rev_scope,
+        req.get("rootSessionId"),
+        git_diffs,
+        cursors,
+    )?;
+
+    let count = out.rows.len();
+    let mut value = json!({
+        "projectId": project_id,
+        "items": out.rows,
+        "count": count,
+        "complete": out.complete,
+        "notes": out.notes,
+        "sources": out.sources,
+    });
     let bytes = json_bytes(&value);
     if bytes > PAGE_BYTES {
-        if let Some(capsule_id) = staged_capsule {
-            crate::ledger::delete_ticket(&capsule_id);
-        }
-        let recover = if steps.iter().any(|step| step["op"] == "read") {
+        let recover = if steps.iter().any(|step| matches!(step, QueryStep::Read(_))) {
             r#"shrink the read itself, e.g. read("a.ts:1-20") or files("src/*.ts") | read(limit=2). A later limit(1) cannot shorten text inside a row"#
         } else {
             r#"project fewer fields or limit rows, e.g. outline("a.ts") | project(name, kind, startLine, endLine) | limit(20)"#
@@ -1471,16 +1107,84 @@ fn execute_query(
             recover,
         ));
     }
-    // The model-facing renderer must include the actual selected rows. A
-    // summary-only renderer makes a successful Query appear empty even though
-    // the structured host value contains the records.
-    let rendered = serde_json::to_string(&value).map_err(|error| {
+    compact_render::attach_rev_handles(&mut value, rev_scope, root_arg);
+    let raw_rendered = serde_json::to_string(&value).map_err(|error| {
         V2Error::eio(
             format!("cannot render composed query result: {error}"),
             "narrow the query and retry",
         )
     })?;
+    let rendered = compact_render::render_query(steps, &value, raw_rendered);
+    if !out.observed_files.is_empty() {
+        let obs: Vec<Value> = out
+            .observed_files
+            .into_iter()
+            .map(|(path, sha256)| json!({ "path": path, "sha256": sha256 }))
+            .collect();
+        value["_observedFiles"] = Value::Array(obs);
+    }
     Ok((value, rendered))
+}
+
+#[cfg(test)]
+mod history_diff_tests {
+    use super::*;
+
+    #[test]
+    fn history_and_diff_preflight_separates_host_snapshots_from_session_scope() {
+        let mut cursors = CursorStore::default();
+        for dsl in ["history()", "history(1)", "diff('b1:n0')"] {
+            let request = json!({"root":"missing", "dsl":dsl, "rootSessionId":"  ", "gitDiffs":{"0":{}}});
+            let err = query(&request, &mut cursors).unwrap_err();
+            assert!(err.message.contains("active DSH Agent session"), "{dsl}: {}", err.message);
+        }
+        let dsl = r#"diff(target=" staged ",paths=["./b.ts","a.ts","b.ts"],includePatch=true,maxFiles=1) | count()"#;
+        let request = json!({"root":"missing", "dsl":dsl, "gitDiffs":{"1":{}}});
+        let (value, rendered) = query(&request, &mut cursors).unwrap();
+        assert!(rendered.is_empty());
+        assert_eq!(value, json!({"needsGitDiff":[{
+            "stepIndex":0, "target":"staged", "paths":["b.ts","a.ts"], "includePatch":true, "maxFiles":1
+        }]}));
+        let steps = crate::dsl::parse_query(dsl).unwrap();
+        let snapshots = json!({"0":{"target":"staged", "notes":[], "complete":true,
+            "items":[{"path":"b.ts", "patch":"first"},{"path":"a.ts", "patch":"second"}]}});
+        let out = run_pipeline(&steps, "missing", "", None, snapshots.as_object(), Some(&mut cursors)).unwrap();
+        assert_eq!(out.rows, [json!({"count":1})]);
+        assert!(!out.complete && out.node_source.is_none());
+        assert_eq!(out.sources[0]["target"], "staged");
+        assert_eq!(out.sources[0]["truncated"], true);
+    }
+
+    #[test]
+    fn history_and_diff_recheck_git_snapshot_paths_patches_and_caps() {
+        let steps = crate::dsl::parse_query("diff('head', glob=['*.{ts,js}', '!vendor/**'])").unwrap();
+        let QueryStep::Diff(DiffSpec::Git(spec)) = &steps[0] else { panic!() };
+        let snapshot = |items: Vec<Value>| json!({"target":"head","complete":true,"notes":[],"items":items});
+        let items = ["vendor/a.ts", "src/vendor/a.ts", "src/b.js", "src/c.rs"]
+            .map(|path| json!({"path":path}));
+        let (value, _) = host_git_diff_rows(spec, &snapshot(items.to_vec())).unwrap();
+        assert_eq!(value["items"], json!([items[1], items[2]]));
+        for item in [
+            json!({"path":"x.ts", "patch":"unsolicited"}), json!({"path":"../bad"}),
+            json!({"path":"x.ts", "origPath":".git/config"}), json!({"path":"a\0b.ts"}),
+            json!({"path":"x.ts", "target":"worktree"}),
+        ] {
+            assert_eq!(host_git_diff_rows(spec, &snapshot(vec![item])).unwrap_err().code, "EPARAM");
+        }
+        let too_many = snapshot(vec![json!({"path":"a.ts"}); 2001]);
+        assert_eq!(host_git_diff_rows(spec, &too_many).unwrap_err().code, "EPAGE");
+        let steps = crate::dsl::parse_query("diff('head',paths='a.ts',includePatch=true)").unwrap();
+        let QueryStep::Diff(DiffSpec::Git(spec)) = &steps[0] else { panic!() };
+        let patch = "文".repeat(4096);
+        let valid = snapshot(vec![json!({"path":"a.ts", "patch":patch})]);
+        assert_eq!(host_git_diff_rows(spec, &valid).unwrap().0["items"], valid["items"]);
+        let clipped = snapshot(vec![json!({"path":"a.ts", "patch":patch, "patchTruncated":true})]);
+        assert_eq!(host_git_diff_rows(spec, &clipped).unwrap().0["complete"], false);
+        let missing = snapshot(vec![json!({"path":"a.ts"})]);
+        assert_eq!(host_git_diff_rows(spec, &missing).unwrap_err().code, "EPARAM");
+        let oversized = snapshot(vec![json!({"path":"a.ts", "patch":patch + "x"})]);
+        assert_eq!(host_git_diff_rows(spec, &oversized).unwrap_err().code, "EPARAM");
+    }
 }
 
 #[cfg(test)]
@@ -1505,10 +1209,73 @@ mod bridge_group_tests {
         assert_eq!(groups.len(), 2, "{groups:?}");
         assert!(groups
             .iter()
-            .any(|group| { group["kind"] == "ipc_channel_candidate" && group["key"] == "save" }));
-        assert!(groups.iter().any(|group| {
-            group["kind"] == "ffi_symbol_candidate" && group["key"] == "native_open"
-        }));
-        assert!(!groups.iter().any(|group| group["key"] == "dynamic"));
+            .any(|group| group["kind"] == "ipc_channel_candidate" && group["key"] == "save"));
+        assert!(groups
+            .iter()
+            .any(|group| group["kind"] == "ffi_symbol_candidate" && group["key"] == "native_open"));
+    }
+
+    #[test]
+    fn light_queries_match_the_full_path_without_a_cursor_store() {
+        let _lock = crate::ledger::test_lock();
+        let root = std::env::temp_dir().join(format!("forge-light-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.ts"), "export const a = 1;\nsecond\nthird").unwrap();
+        let mut store = CursorStore::default();
+        for dsl in [
+            "read('a.ts:1-2')", "q.read(['a.ts'])", "read(path='a.ts',tail=1)",
+            "read('a.ts',offset=2,limit=1)", "read('a.ts:90')", "read('missing')",
+            "stat('a.ts')", "stat('missing')",
+        ] {
+            let req = json!({"q":dsl, "root":root, "revScope":"proof:a1"});
+            let steps = parse(&req).unwrap();
+            assert!(is_light(&steps), "{dsl}");
+            let expected = query(&req, &mut store).map_err(|e| e.to_value());
+            assert_eq!(expected.is_ok(), dsl != "read('missing')", "{dsl}: {expected:?}");
+            assert_eq!(run_parsed(&req, &steps, None).map_err(|e| e.to_value()), expected, "{dsl}");
+        }
+        for dsl in [
+            "read(files=['a.ts'])", "read(['a.ts','a.ts'])", "read(cursor='forge_c1')",
+            "read('a.ts#a')", "read(path='a.ts',symbol='a')", "read('a.csv:1')",
+            "read('a.ts',format='hex')", "stat(['a.ts','b.ts'])", "stat('a.ts') | count()",
+            "files() | read()", "read('a.ts') | project(path)", "refs('a')", "outline('a.ts')",
+        ] {
+            let req = json!({"dsl":dsl, "root":root});
+            let steps = parse(&req).unwrap();
+            assert!(!is_light(&steps), "{dsl}");
+            assert_eq!(run_parsed(&req, &steps, None).unwrap_err().code, "EIO", "{dsl}");
+        }
+        crate::revisions::forget("proof:a1");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn outline_and_stat_batch_arrays_execute_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("dsh-query-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "export function alpha() { return 1 }\n").unwrap();
+        std::fs::write(dir.join("b.ts"), "export function beta() { return 2 }\n").unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        let mut cursors = CursorStore::default();
+
+        let (out_val, out_text) = query(
+            &json!({ "root": root, "dsl": r#"outline(["a.ts", "b.ts"])"#, "revScope": "s:a" }),
+            &mut cursors,
+        )
+        .unwrap();
+        assert_eq!(out_val["count"], 2, "{out_val}");
+        assert!(out_text.contains("alpha") && out_text.contains("beta"), "{out_text}");
+
+        let (stat_val, stat_text) = query(
+            &json!({ "root": root, "dsl": r#"stat(["a.ts", "b.ts"])"#, "revScope": "s:a" }),
+            &mut cursors,
+        )
+        .unwrap();
+        assert_eq!(stat_val["count"], 2, "{stat_val}");
+        assert!(stat_text.contains("a.ts exists=true") && stat_text.contains("b.ts exists=true"), "{stat_text}");
+        assert!(stat_val["_observedFiles"].as_array().unwrap().len() == 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

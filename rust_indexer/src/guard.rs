@@ -53,9 +53,21 @@ pub fn check_all(checks: &[GuardCheck]) -> Result<GuardOutcome, V2Error> {
                     ))
                 }
             },
-            _ => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(V2Error::eio(
+                format!("cannot stat {}: {e}", check.path),
+                "check the file is accessible and retry",
+            )),
+            Ok(_) => return Err(V2Error::eparam(
+                format!("not a file: {}", check.path),
+                "check a regular file or an absent path",
+            )),
         };
-        let matches = actual.as_deref() == Some(check.expected.as_str());
+        let matches = if check.expected == "absent" {
+            actual.is_none()
+        } else {
+            actual.as_deref() == Some(check.expected.as_str())
+        };
         if !matches {
             mismatches.push(json!({
                 "path": check.path,
@@ -152,10 +164,10 @@ pub fn guard_method(req: &Value) -> Result<(Value, String), V2Error> {
                             .to_string(),
                         expected: row["sha256"]
                             .as_str()
-                            .filter(|s| s.len() == 64)
+                            .filter(|s| *s == "absent" || crate::revisions::is_sha256(s))
                             .ok_or_else(|| {
                                 V2Error::eparam(
-                                    "each check needs a 64-hex sha256",
+                                    "each check needs a 64-hex sha256 or absent",
                                     "copy the revision from a forge_query read receipt",
                                 )
                             })?

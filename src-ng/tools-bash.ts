@@ -1,6 +1,5 @@
 /** Execute a command in a fresh Git Bash process through DSH's subprocess service. */
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools'
-import { randomUUID } from 'node:crypto'
 import { interpretRun, runChecked } from './verify.ts'
 import { resolveWorkdir, type ForgeExec, type ToolFailure, type WorkingDirectories } from './exec.ts'
 import type { ForgePolicyService, ForgeSandboxPolicy } from './execution.ts'
@@ -9,11 +8,12 @@ const DEFAULT_TIMEOUT_MS = 120_000
 const MAX_TIMEOUT_MS = 600_000
 const MAX_OUTPUT_BYTES = 64 * 1024
 const MAX_OUTPUT_ARTIFACTS = 128
+const MAX_OUTPUT_ARTIFACTS_PER_AGENT = 32
 const MAX_OUTPUT_ARTIFACT_BYTES = 8 * 1024 * 1024
+const MAX_OUTPUT_ARTIFACT_BYTES_PER_AGENT = 2 * 1024 * 1024
 const OUTPUT_ARTIFACT_TTL_MS = 15 * 60_000
-const DEFAULT_OUTPUT_SLICE_BYTES = 8 * 1024
-const MAX_OUTPUT_SLICE_BYTES = 32 * 1024
-const MAX_COMPACT_RENDER_BYTES = 8 * 1024
+const MAX_COMPACT_RENDER_BYTES = 4 * 1024
+const AUTO_SUMMARIZE_TEST_BYTES = 1536
 const MAX_COMMAND_CHARACTERS = 64 * 1024
 
 interface ProcessHandle {
@@ -41,7 +41,7 @@ interface BashSandbox {
 
 interface BashServices {
   get?(name: string): unknown
-  admitOutputReader?(agent: object): void
+  outputStore?: BashOutputStore
 }
 
 interface BashOutput {
@@ -77,21 +77,135 @@ interface OutputArtifact {
   bytes: number
 }
 
-const outputArtifacts = new Map<string, OutputArtifact>()
-let outputArtifactBytes = 0
+/** Validated and defaulted by forge-core before the host looks up the artifact. */
+export interface BashOutputRequest {
+  outputRef: string
+  stream: 'stdout' | 'stderr'
+  offset: number
+  limit: number
+}
+
+export interface BashOutputStore {
+  hasForAgent(agent: object, now?: number): boolean
+  put(agent: object | undefined, stdout: string, stderr: string, metadata: Omit<OutputArtifact, 'agent' | 'stdout' | 'stderr' | 'expiresAt' | 'bytes'>): string | undefined
+  read(args: BashOutputRequest, agent: object | undefined): BashOutput
+  disposeForAgent(agent: object): void
+  dispose(): void
+}
+
+export function createBashOutputStore(): BashOutputStore {
+  const artifacts = new Map<string, OutputArtifact>()
+  let totalBytes = 0
+  let serial = 0
+
+  const remove = (id: string, entry: OutputArtifact) => {
+    artifacts.delete(id)
+    totalBytes -= entry.bytes
+  }
+
+  const expire = (now: number) => {
+    for (const [id, entry] of artifacts) {
+      if (entry.expiresAt <= now) remove(id, entry)
+    }
+  }
+
+  const evictForAgent = (agent: object, incomingBytes: number) => {
+    let count = 0
+    let agentBytes = 0
+    const owned: Array<[string, OutputArtifact]> = []
+    for (const pair of artifacts) {
+      if (pair[1].agent !== agent) continue
+      count++
+      agentBytes += pair[1].bytes
+      owned.push(pair)
+    }
+    for (const [id, entry] of owned) {
+      if (count < MAX_OUTPUT_ARTIFACTS_PER_AGENT && agentBytes + incomingBytes <= MAX_OUTPUT_ARTIFACT_BYTES_PER_AGENT) break
+      remove(id, entry)
+      count--
+      agentBytes -= entry.bytes
+    }
+  }
+
+  return {
+    hasForAgent(agent: object, now = Date.now()): boolean {
+      expire(now)
+      for (const entry of artifacts.values()) if (entry.agent === agent) return true
+      return false
+    },
+    put(agent, stdout, stderr, metadata) {
+      if (!agent) return undefined
+      const bytes = Buffer.byteLength(stdout) + Buffer.byteLength(stderr)
+      const now = Date.now()
+      expire(now)
+      evictForAgent(agent, bytes)
+      while (artifacts.size >= MAX_OUTPUT_ARTIFACTS || totalBytes + bytes > MAX_OUTPUT_ARTIFACT_BYTES) {
+        // Prefer evicting from the agent holding the most bytes so one noisy subagent cannot wipe another's refs.
+        const byAgent = new Map<object, { bytes: number; oldest: [string, OutputArtifact] }>()
+        for (const pair of artifacts) {
+          const prev = byAgent.get(pair[1].agent)
+          if (!prev) byAgent.set(pair[1].agent, { bytes: pair[1].bytes, oldest: pair })
+          else prev.bytes += pair[1].bytes
+        }
+        let victim: [string, OutputArtifact] | undefined
+        let heaviest = -1
+        for (const info of byAgent.values()) {
+          if (info.bytes > heaviest) {
+            heaviest = info.bytes
+            victim = info.oldest
+          }
+        }
+        if (!victim) return undefined
+        remove(victim[0], victim[1])
+      }
+      const id = 'b' + (++serial).toString(36)
+      artifacts.set(id, { ...metadata, agent, stdout, stderr, expiresAt: now + OUTPUT_ARTIFACT_TTL_MS, bytes })
+      totalBytes += bytes
+      return id
+    },
+    read({ outputRef: ref, stream, offset, limit }, agent) {
+      const artifact = artifacts.get(ref)
+      if (!artifact || artifact.expiresAt <= Date.now()) {
+        if (artifact) remove(ref, artifact)
+        throw new Error('outputRef is missing or expired; command was not re-run')
+      }
+      if (!agent || artifact.agent !== agent) throw new Error('outputRef belongs to a different agent')
+      const bytes = Buffer.from(artifact[stream], 'utf8')
+      let start = Math.min(offset, bytes.length)
+      while (start > 0 && start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start--
+      let end = Math.min(bytes.length, start + limit)
+      while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end++
+      let slice = bytes.subarray(start, end).toString('utf8')
+      if (slice.includes('\uFFFD')) slice = slice.replace(/^\uFFFD+|\uFFFD+$/g, '')
+      return {
+        status: artifact.status, exitCode: artifact.exitCode,
+        stdout: stream === 'stdout' ? slice : '', stderr: stream === 'stderr' ? slice : '',
+        stdoutTruncated: artifact.stdoutTruncated, stderrTruncated: artifact.stderrTruncated,
+        sandboxMode: artifact.sandboxMode,
+        stdoutBytes: Buffer.byteLength(artifact.stdout), stderrBytes: Buffer.byteLength(artifact.stderr),
+        stdoutLines: lineCount(artifact.stdout), stderrLines: lineCount(artifact.stderr),
+        outputRef: ref, outputStream: stream, outputOffset: start, outputNextOffset: end,
+        outputComplete: end >= bytes.length,
+      }
+    },
+    disposeForAgent(agent: object) {
+      for (const [id, artifact] of artifacts) {
+        if (artifact.agent === agent) remove(id, artifact)
+      }
+    },
+    dispose() {
+      artifacts.clear()
+      totalBytes = 0
+    },
+  }
+}
+
 
 const BASH_PARAMETERS: ParameterSchemaSpec = {
   command: { type: 'string', required: true },
   timeoutMs: { type: 'integer', description: `1-${MAX_TIMEOUT_MS}, default ${DEFAULT_TIMEOUT_MS}.` },
   outputMode: { type: 'string', enum: ['compact', 'full'] },
   check: { type: 'array', items: { type: 'string' }, description: 'Archive ["tap"|"cargo"|"process", "batch:1" and/or file paths].' },
-}
-
-const BASH_OUTPUT_READ_PARAMETERS: ParameterSchemaSpec = {
-  outputRef: { type: 'string', required: true, description: 'Read a previously captured command result without re-running it.' },
-  stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Stream to read from outputRef.' },
-  offset: { type: 'integer', description: 'Zero-based UTF-8 byte offset for outputRef reads; default 0.' },
-  limit: { type: 'integer', description: `Maximum UTF-8 bytes returned from outputRef; default ${DEFAULT_OUTPUT_SLICE_BYTES}, maximum ${MAX_OUTPUT_SLICE_BYTES}.` },
 }
 
 const BASH_OUTPUT = {
@@ -148,20 +262,20 @@ function trimUtf8(text: string, maxBytes: number, fromEnd = false): string {
   return decoded
 }
 
-function compactRender(text: string, expandable: boolean): string {
+function compactRender(text: string, outputRef?: string): string {
   if (Buffer.byteLength(text) <= MAX_COMPACT_RENDER_BYTES) return text
-  const marker = expandable
-    ? '\n[…compact output clipped. Use forge_bash_output with outputRef to inspect captured bytes.]'
-    : '\n[…compact output clipped. Full output could not be retained for expansion.]'
+  const marker = outputRef
+    ? `\n[clipped; outputRef=${outputRef}]`
+    : '\n[clipped; output unavailable]'
   return `${trimUtf8(text, MAX_COMPACT_RENDER_BYTES - Buffer.byteLength(marker))}${marker}`
 }
 
 function excerpt(label: string, text: string): string {
   const byteLength = Buffer.byteLength(text)
   const rows = text.split(/\r?\n/u)
-  const headRaw = trimUtf8(text, 1200)
+  const headRaw = trimUtf8(text, 800)
   const remainingBytes = byteLength - Buffer.byteLength(headRaw)
-  const tailRaw = remainingBytes > 0 ? trimUtf8(text, Math.min(2400, remainingBytes), true) : ''
+  const tailRaw = remainingBytes > 0 ? trimUtf8(text, Math.min(1400, remainingBytes), true) : ''
   const numbered = (body: string, firstLine: number) => body.split(/\r?\n/u)
     .map((line, index) => `${firstLine + index}: ${line}`).join('\n')
   const head = numbered(headRaw, 1)
@@ -181,72 +295,12 @@ function excerpt(label: string, text: string): string {
   return sections.join('\n')
 }
 
-function expireOutputs(now: number): void {
-  for (const [id, entry] of outputArtifacts) {
-    if (entry.expiresAt <= now) {
-      outputArtifacts.delete(id)
-      outputArtifactBytes -= entry.bytes
-    }
-  }
-}
-
-export function hasBashOutputsForAgent(agent: object, now = Date.now()): boolean {
-  expireOutputs(now)
-  for (const entry of outputArtifacts.values()) if (entry.agent === agent) return true
-  return false
-}
-
-function outputRefFor(agent: object | undefined, stdout: string, stderr: string, metadata: Omit<OutputArtifact, 'agent' | 'stdout' | 'stderr' | 'expiresAt' | 'bytes'>): string | undefined {
-  if (!agent) return undefined
-  const bytes = Buffer.byteLength(stdout) + Buffer.byteLength(stderr)
-  const now = Date.now()
-  expireOutputs(now)
-  while (outputArtifacts.size >= MAX_OUTPUT_ARTIFACTS || outputArtifactBytes + bytes > MAX_OUTPUT_ARTIFACT_BYTES) {
-    const oldest = outputArtifacts.entries().next().value as [string, OutputArtifact] | undefined
-    if (!oldest) return undefined
-    outputArtifacts.delete(oldest[0])
-    outputArtifactBytes -= oldest[1].bytes
-  }
-  const id = randomUUID()
-  outputArtifacts.set(id, { ...metadata, agent, stdout, stderr, expiresAt: now + OUTPUT_ARTIFACT_TTL_MS, bytes })
-  outputArtifactBytes += bytes
-  return id
-}
-
-function readOutputRef(args: Record<string, unknown>, agent: object | undefined): BashOutput {
-  const ref = typeof args.outputRef === 'string' ? args.outputRef : ''
-  const artifact = outputArtifacts.get(ref)
-  if (!artifact || artifact.expiresAt <= Date.now()) {
-    if (artifact) { outputArtifacts.delete(ref); outputArtifactBytes -= artifact.bytes }
-    throw new Error('outputRef is missing or expired; command was not re-run')
-  }
-  if (!agent || artifact.agent !== agent) throw new Error('outputRef belongs to a different agent')
-  const stream = args.stream ?? 'stdout'
-  if (stream !== 'stdout' && stream !== 'stderr') throw new Error('stream must be stdout or stderr')
-  const offset = args.offset ?? 0
-  const limit = args.limit ?? DEFAULT_OUTPUT_SLICE_BYTES
-  if (!Number.isSafeInteger(offset) || (offset as number) < 0) throw new Error('offset must be a non-negative integer')
-  if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_OUTPUT_SLICE_BYTES) {
-    throw new Error(`limit must be an integer from 1 to ${MAX_OUTPUT_SLICE_BYTES}`)
-  }
-  const text = stream === 'stdout' ? artifact.stdout : artifact.stderr
-  const bytes = Buffer.from(text, 'utf8')
-  let start = Math.min(offset as number, bytes.length)
-  while (start > 0 && start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start--
-  let end = Math.min(bytes.length, start + (limit as number))
-  while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end++
-  let slice = bytes.subarray(start, end).toString('utf8')
-  if (slice.includes('\uFFFD')) slice = slice.replace(/^\uFFFD+|\uFFFD+$/g, '')
-  return {
-    status: artifact.status, exitCode: artifact.exitCode,
-    stdout: stream === 'stdout' ? slice : '', stderr: stream === 'stderr' ? slice : '',
-    stdoutTruncated: artifact.stdoutTruncated, stderrTruncated: artifact.stderrTruncated,
-    sandboxMode: artifact.sandboxMode,
-    stdoutBytes: Buffer.byteLength(artifact.stdout), stderrBytes: Buffer.byteLength(artifact.stderr),
-    stdoutLines: lineCount(artifact.stdout), stderrLines: lineCount(artifact.stderr),
-    outputRef: ref, outputStream: stream, outputOffset: start, outputNextOffset: end,
-    outputComplete: end >= bytes.length,
-  }
+function passingTestReport(value: BashOutput): { format?: 'tap' | 'cargo'; tests: ReturnType<typeof interpretRun> } | undefined {
+  if (value.stdoutTruncated || value.stderrTruncated) return undefined
+  const format = /^TAP version \d+/m.test(value.stdout) ? 'tap' : /^test result: /m.test(value.stdout) ? 'cargo' : undefined
+  const tests = value.verification ?? (format ? interpretRun(value, format) : undefined)
+  if (tests?.status === 'passed' && tests.passed) return { format, tests }
+  return undefined
 }
 
 function outputStatus(value: BashOutput): string {
@@ -269,7 +323,7 @@ function capturedOutput(value: BashOutput): string {
   return lines.join('\n\n')
 }
 
-function renderOutput(args: unknown, value: BashOutput): Array<{ type: 'text'; text: string }> {
+export function renderBashOutput(args: unknown, value: BashOutput): Array<{ type: 'text'; text: string }> {
   const input = typeof args === 'object' && args !== null ? args as Record<string, unknown> : {}
   const lines = [outputStatus(value)]
   if (value.outputRef && value.outputStream) {
@@ -278,15 +332,18 @@ function renderOutput(args: unknown, value: BashOutput): Array<{ type: 'text'; t
     return [{ type: 'text', text: lines.join('\n\n') }]
   }
   const captured = capturedOutput(value)
-  if (input.outputMode === 'full' || Buffer.byteLength(captured) <= MAX_COMPACT_RENDER_BYTES) {
+  const capturedBytes = Buffer.byteLength(captured)
+  const passingTests = passingTestReport(value)
+  const autoSummarizeTests = Boolean(value.outputRef && passingTests && capturedBytes > AUTO_SUMMARIZE_TEST_BYTES)
+  if (input.outputMode === 'full' || (capturedBytes <= MAX_COMPACT_RENDER_BYTES && !autoSummarizeTests)) {
     return [{ type: 'text', text: captured }]
   }
-  if (value.outputRef) lines.push('Full captured output is available with outputRef=' + value.outputRef + '. Call forge_bash_output with stream and byte offset to read it.')
-  else lines.push('Full captured output could not be retained for expansion.')
-  const format = /^TAP version \d+/m.test(value.stdout) ? 'tap' : /^test result: /m.test(value.stdout) ? 'cargo' : undefined
-  const tests = value.verification ?? (format ? interpretRun(value, format) : undefined)
-  const summarized = value.outputRef && tests?.status === 'passed' && tests.passed && !value.stdoutTruncated && !value.stderrTruncated
-  if (summarized && !value.verification) lines.push(`${format} · ${tests.passed} passed, ${tests.failed} failed, ${tests.skipped} skipped`)
+  if (value.outputRef) lines.push(`[outputRef=${value.outputRef}; inspect slices via forge_query bashOutput("${value.outputRef}", stream="stdout", offset=0, limit=8192)]`)
+  else lines.push('[full output could not be retained for expansion]')
+  const summarized = Boolean(value.outputRef && passingTests)
+  if (summarized && !value.verification && passingTests) {
+    lines.push(`${passingTests.format} · ${passingTests.tests.passed} passed, ${passingTests.tests.failed} failed, ${passingTests.tests.skipped} skipped`)
+  }
   for (const stream of ['stdout', 'stderr'] as const) {
     if (summarized && stream === 'stdout') continue
     const text = value[stream]
@@ -295,17 +352,18 @@ function renderOutput(args: unknown, value: BashOutput): Array<{ type: 'text'; t
     const body = Buffer.byteLength(text) > MAX_COMPACT_RENDER_BYTES / 2 ? excerpt(stream, text) : stream + '\n' + text
     lines.push(body + (truncated ? '\n[collection cap reached. Unavailable bytes cannot be expanded.]' : ''))
   }
-  return [{ type: 'text', text: compactRender(lines.join('\n\n'), Boolean(value.outputRef)) }]
+  return [{ type: 'text', text: compactRender(lines.join('\n\n'), value.outputRef) }]
 }
 
 export function createBashTool(bashPath: string, host: BashServices) {
+  const store = host.outputStore ?? createBashOutputStore()
   const shellName = process.platform === 'win32' ? 'Git Bash' : 'Bash'
   return {
     name: 'forge_bash',
-    description: `${shellName}. Use pwsh for PowerShell. Long logs summarized.`,
+    description: `${shellName} shell. Long output is summarized; read slices via outputRef.`,
     parameters: BASH_PARAMETERS,
     hygiene: { zeroMeansAbsent: ['timeoutMs'] },
-    output: { schema: BASH_OUTPUT, render: (args: unknown, value: BashOutput) => renderOutput(args, value) },
+    output: { schema: BASH_OUTPUT, render: (args: unknown, value: BashOutput) => renderBashOutput(args, value) },
     isConcurrencySafe: () => false,
     async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
       if (!args.check) return run(args, exec)
@@ -327,25 +385,27 @@ export function createBashTool(bashPath: string, host: BashServices) {
     },
     // Only internal recipes supply argv. Tool arguments cannot select this
     // internal path, and user data is passed over stdin without shell parsing.
-    runProgram(argv: string[], stdin: string, timeoutMs: unknown, exec?: ForgeExec) {
-      return run({ timeoutMs }, exec, { argv, stdin })
+    runProgram(argv: string[], stdin: string, timeoutMs: unknown, exec?: ForgeExec, options?: { retainOutput?: boolean }) {
+      return run({ timeoutMs }, exec, { argv, stdin, retainOutput: options?.retainOutput })
     },
   }
 
   function retainOutputIfNeeded(args: Record<string, unknown>, value: BashOutput, exec?: ForgeExec): void {
     if (value.outputRef || args.outputMode === 'full') return
-    if (Buffer.byteLength(capturedOutput(value)) <= MAX_COMPACT_RENDER_BYTES) return
-    value.outputRef = outputRefFor(exec?.agent, value.stdout, value.stderr, {
+    const capturedBytes = Buffer.byteLength(capturedOutput(value))
+    const autoSummarizeTests = capturedBytes > AUTO_SUMMARIZE_TEST_BYTES && Boolean(passingTestReport(value))
+    if (capturedBytes <= MAX_COMPACT_RENDER_BYTES && !autoSummarizeTests) return
+    value.outputRef = store.put(exec?.agent, value.stdout, value.stderr, {
       status: value.status, exitCode: value.exitCode, sandboxMode: value.sandboxMode,
       stdoutTruncated: value.stdoutTruncated, stderrTruncated: value.stderrTruncated,
     })
-    if (value.outputRef && exec?.agent) host.admitOutputReader?.(exec.agent)
   }
 
-  async function run(args: Record<string, unknown>, exec?: ForgeExec, program?: {argv: string[], stdin: string}): Promise<BashOutput | ToolFailure> {
+  async function run(args: Record<string, unknown>, exec?: ForgeExec, program?: { argv: string[]; stdin: string; retainOutput?: boolean }): Promise<BashOutput | ToolFailure> {
+      const retainOutput = program?.retainOutput !== false
       try {
         if (args.outputRef !== undefined || args.stream !== undefined || args.offset !== undefined || args.limit !== undefined) {
-          throw new Error('use forge_bash_output to read a captured result')
+          throw new Error('use forge_query bashOutput("b1", stream="stdout", offset=0, limit=8192) to read a captured result')
         }
         if (args.outputMode !== undefined && args.outputMode !== 'compact' && args.outputMode !== 'full') {
           throw new Error('outputMode must be compact or full')
@@ -393,6 +453,7 @@ export function createBashTool(bashPath: string, host: BashServices) {
         try {
           const done = await handle.done
           await handle.waitForExit?.()
+          if (exec?.signal?.aborted) throw exec.signal.reason ?? new Error('aborted')
           const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', lossy: false }
           const stderr = handle.collected.stderr?.readFrom(0) ?? { text: '', lossy: false }
           const value: BashOutput = {
@@ -406,18 +467,24 @@ export function createBashTool(bashPath: string, host: BashServices) {
             stdoutBytes: Buffer.byteLength(stdout.text), stderrBytes: Buffer.byteLength(stderr.text),
             stdoutLines: lineCount(stdout.text), stderrLines: lineCount(stderr.text),
           }
-          retainOutputIfNeeded(args, value, exec)
+          if (retainOutput) retainOutputIfNeeded(args, value, exec)
           return value
         } catch (error) {
           if (exec?.signal?.aborted) throw exec.signal.reason ?? error
           if (timeout.aborted) {
-            return {
-              status: 'timed_out', exitCode: -1, stdout: '',
-              stderr: error instanceof Error ? error.message : String(error),
-              stdoutTruncated: false, stderrTruncated: false, sandboxMode: policy.mode,
-              stdoutBytes: 0, stderrBytes: Buffer.byteLength(error instanceof Error ? error.message : String(error)),
-              stdoutLines: 0, stderrLines: lineCount(error instanceof Error ? error.message : String(error)),
-            } satisfies BashOutput
+            await handle.waitForExit?.().catch(() => undefined)
+            const stdout = handle.collected.stdout?.readFrom(0) ?? { text: '', lossy: false }
+            const stderrCollected = handle.collected.stderr?.readFrom(0) ?? { text: '', lossy: false }
+            const stderrText = stderrCollected.text || (error instanceof Error ? error.message : String(error))
+            const value: BashOutput = {
+              status: 'timed_out', exitCode: -1, stdout: stdout.text,
+              stderr: stderrText,
+              stdoutTruncated: stdout.lossy, stderrTruncated: stderrCollected.lossy, sandboxMode: policy.mode,
+              stdoutBytes: Buffer.byteLength(stdout.text), stderrBytes: Buffer.byteLength(stderrText),
+              stdoutLines: lineCount(stdout.text), stderrLines: lineCount(stderrText),
+            }
+            if (retainOutput) retainOutputIfNeeded(args, value, exec)
+            return value
           }
           throw error
         } finally {
@@ -427,32 +494,4 @@ export function createBashTool(bashPath: string, host: BashServices) {
         return failure(error)
       }
   }
-}
-
-export function createBashOutputTool() {
-  return {
-    name: 'forge_bash_output',
-    description: 'Read a bounded slice of previously captured forge_bash stdout or stderr. This does not re-run the command.',
-    parameters: BASH_OUTPUT_READ_PARAMETERS,
-    hygiene: { zeroMeansAbsent: ['limit'] },
-    output: { schema: BASH_OUTPUT, render: (args: unknown, value: BashOutput) => renderOutput(args, value) },
-    isConcurrencySafe: () => true,
-    async execute(args: Record<string, unknown>, exec: ForgeExec | undefined) {
-      try { return readOutputRef(args, exec?.agent) }
-      catch (error) { return failure(error) }
-    },
-  }
-}
-
-export function disposeBashOutputsForAgent(agent: object): void {
-  for (const [id, artifact] of outputArtifacts) {
-    if (artifact.agent !== agent) continue
-    outputArtifacts.delete(id)
-    outputArtifactBytes -= artifact.bytes
-  }
-}
-
-export function disposeBashOutputs(): void {
-  outputArtifacts.clear()
-  outputArtifactBytes = 0
 }

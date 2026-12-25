@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 
 export function dataDir(): string {
-  const override = process.env.DSH_FORGE_DATA_DIR
-  if (override && override.trim() !== '') return path.resolve(override)
+  const override = process.env.DSH_FORGE_DATA_DIR?.trim()
+  if (override) return path.resolve(override)
   return path.join(homedir(), '.dsh', 'forge')
 }

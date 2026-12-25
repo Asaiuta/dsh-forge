@@ -26,11 +26,26 @@ function Counts({ added, removed }: { added: number | null; removed: number | nu
 }
 
 /** Highlight visible short lines only. Long lines remain complete plain text. */
-function Code({ text, file }: { text: string; file: string }) {
-  if (text.length > 2000 || !/\.(?:[cm]?[jt]sx?|rs|py|go|java|c|cpp|h|css|json|ya?ml|sh)$/.test(file)) return <>{text || ' '}</>
-  const tokens = text.split(/(\/\/.*$|#[^\n]*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:const|let|var|function|return|if|else|class|export|import|from|async|await|def|fn|pub|use|impl|struct|type|interface|true|false|null|None|self|new|throw|try|catch)\b|\b\d+(?:\.\d+)?\b)/g)
-  return <>{tokens.map((part, index) => <span key={index} className={/^(\/\/|#)/.test(part) ? 'dfg-token-comment' : /^["']/.test(part) ? 'dfg-token-string' : /^\d/.test(part) ? 'dfg-token-number' : index % 2 ? 'dfg-token-keyword' : undefined}>{part}</span>)}</>
-}
+const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|rs|py|go|java|c|cpp|h|css|json|ya?ml|sh)$/
+const HASH_COMMENT_FILE_RE = /\.(?:py|ya?ml|sh)$/
+const TOKEN_SLASH_RE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\b(?:const|let|var|function|return|if|else|class|export|import|from|async|await|def|fn|pub|use|impl|struct|type|interface|true|false|null|None|self|new|throw|try|catch)\b|\b\d+(?:\.\d+)?\b)/g
+const TOKEN_HASH_RE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#(?![0-9a-fA-F]{3,8}(?:\b|$))[^\n]*$|\b(?:const|let|var|function|return|if|else|class|export|import|from|async|await|def|fn|pub|use|impl|struct|type|interface|true|false|null|None|self|new|throw|try|catch)\b|\b\d+(?:\.\d+)?\b)/g
+
+const Code = React.memo(function Code({ text, file }: { text: string; file: string }) {
+  if (text.length > 2000 || !CODE_FILE_RE.test(file)) return <>{text || ' '}</>
+  const tokens = text.split(HASH_COMMENT_FILE_RE.test(file) ? TOKEN_HASH_RE : TOKEN_SLASH_RE)
+  return <>{tokens.map((part, index) => {
+    if (index % 2 === 0) return <span key={index}>{part}</span>
+    const className = /^["']/.test(part)
+      ? 'dfg-token-string'
+      : /^(\/\/|#)/.test(part)
+        ? 'dfg-token-comment'
+        : /^\d/.test(part)
+          ? 'dfg-token-number'
+          : 'dfg-token-keyword'
+    return <span key={index} className={className}>{part}</span>
+  })}</>
+})
 function DiffCell({ row, file, side }: { row?: PatchRow; file: string; side?: 'old' | 'new' }) {
   return <div className="dfg-git-codecell" data-kind={row?.kind} role="cell">
     {side !== 'new' ? <span className="dfg-git-lineno">{row?.oldNo ?? ''}</span> : null}
@@ -56,7 +71,7 @@ function DiffView({ review, split }: { review: GitReview; split: boolean }) {
 }
 
 /** Local review stays in this page. Repository mutations belong to the host Git tab. */
-export function GitPanel({ workspace, active, openGitTab }: { workspace: string; active: boolean; openGitTab?: () => boolean }) {
+export function GitPanel({ workspace, sessionId, active, openGitTab }: { workspace: string; sessionId: string; active: boolean; openGitTab?: () => boolean }) {
   const [state, setState] = useState<{ workspace: string; repo: Repo } | null>(null)
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [refresh, setRefresh] = useState(0)
   const [selection, setSelection] = useState<Selection | null>(null), [generation, setGeneration] = useState(0)
@@ -70,12 +85,12 @@ export function GitPanel({ workspace, active, openGitTab }: { workspace: string;
   const repo = state?.workspace === workspace ? state.repo : null
   const selectedKey = selection ? selectionKey(selection) : ''
   useEffect(() => { const timer = setTimeout(() => setFilter(search.trim().toLowerCase()), 120); return () => clearTimeout(timer) }, [search])
-  useEffect(() => { setSelection(null); setReview(null); setSearch(''); setFilter(''); setCollapsed(new Set()); setHostError(''); cache.current.clear() }, [workspace])
+  useEffect(() => { setSelection(null); setReview(null); setSearch(''); setFilter(''); setCollapsed(new Set()); setHostError(''); cache.current.clear() }, [workspace, sessionId])
   useEffect(() => {
-    if (!active || !workspace) return
+    if (!active || !workspace || !sessionId) return
     const controller = new AbortController()
     readingStatus.current = true; setBusy(true); setError('')
-    void jsonRequest<{ repo: Repo }>('/forge-git', new URLSearchParams({ workspace }).toString(), undefined, controller.signal)
+    void jsonRequest<{ repo: Repo }>('/forge-git', new URLSearchParams({ sessionId, workspace }).toString(), undefined, controller.signal)
       .then(({ repo: next }) => {
         if (controller.signal.aborted) return
         cache.current.clear(); setState({ workspace, repo: next }); setGeneration(x => x + 1)
@@ -89,15 +104,15 @@ export function GitPanel({ workspace, active, openGitTab }: { workspace: string;
       .catch(e => { if (!controller.signal.aborted) setError(String(e.message ?? e)) })
       .finally(() => { if (!controller.signal.aborted) { readingStatus.current = false; setBusy(false) } })
     return () => { controller.abort(); readingStatus.current = false }
-  }, [workspace, active, refresh])
+  }, [workspace, sessionId, active, refresh])
   useEffect(() => {
-    if (!active || !selection || !repo || busy || readingStatus.current) return
+    if (!active || !sessionId || !selection || !repo || busy || readingStatus.current) return
     const controller = new AbortController(), key = `${generation}:${selectedKey}:${context}`
     setDiffError('')
     const hit = cache.current.get(key)
     if (hit) { cache.current.delete(key); cache.current.set(key, hit); setReview({ key, value: hit }); setDiffBusy(false); return }
     setDiffBusy(true)
-    const params = new URLSearchParams({ workspace, file: selection.entry.path, view: 'review', scope: selection.scope, context })
+    const params = new URLSearchParams({ sessionId, workspace, file: selection.entry.path, view: 'review', scope: selection.scope, context })
     if (selection.entry.origPath) params.set('original', selection.entry.origPath)
     if (selection.entry.kind === 'untracked' || (selection.scope === 'worktree' && selection.entry.status === 'U')) params.set('untracked', 'true')
     void jsonRequest<unknown>('/forge-git', params.toString(), undefined, controller.signal)
@@ -115,7 +130,7 @@ export function GitPanel({ workspace, active, openGitTab }: { workspace: string;
       .catch(e => { if (!controller.signal.aborted) { cache.current.delete(key); setDiffError(String(e.message ?? e)) } })
       .finally(() => { if (!controller.signal.aborted) setDiffBusy(false) })
     return () => controller.abort()
-  }, [workspace, active, selectedKey, context, generation, busy, retry])
+  }, [workspace, sessionId, active, selectedKey, context, generation, busy, retry])
   const groups = useMemo(() => GROUPS.map(([scope, name, field]) => {
     const all = repo?.[field] ?? [], entries = filter ? all.filter(e => `${e.path}\n${e.origPath ?? ''}`.toLowerCase().includes(filter)) : all
     return { scope, name, entries, byPath: new Map(entries.map(entry => [entry.path, entry])), tree: tree ? buildChangeTree(entries) : [] }

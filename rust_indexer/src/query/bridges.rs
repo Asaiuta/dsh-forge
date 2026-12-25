@@ -439,7 +439,7 @@ fn diagnose(
             if code == "missing_exposure" {
                 row["preload"] = json!(bindings.get(page));
             }
-            for site in row["sites"].as_array_mut().unwrap() {
+            for site in row["sites"].as_array_mut().into_iter().flatten() {
                 site["pages"] = json!([page]);
             }
         }

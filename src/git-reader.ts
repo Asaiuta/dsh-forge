@@ -16,8 +16,9 @@ import path from 'node:path'
 export interface GitRunResult { exitCode: number; stdout: string; stderr: string }
 /** Executes one `git <args>`; the caller owns sandboxing, timeouts and output caps. */
 export type GitRun = (args: string[], options?: { cwd?: string }) => Promise<GitRunResult>
-/** Reads one worktree file as text; returns null when it cannot be decoded. */
-export type ReadWorktree = (absolute: string) => Promise<string | null>
+export type ReadWorktreeResult = string | null | { oversized: true; bytes: number; binary?: boolean }
+/** Reads one worktree file as text within `maxBytes`; returns null when absent. */
+export type ReadWorktree = (absolute: string, maxBytes?: number, toplevel?: string) => Promise<ReadWorktreeResult>
 
 /** A refusal or failure the Git page must show instead of guessing. */
 export class GitReadError extends Error {
@@ -71,11 +72,24 @@ export function isDotGitSegment(segment: string): boolean {
  */
 export function resolveInside(root: string, relative: string): string {
   if (typeof relative !== 'string' || !relative) throw new GitReadError('路径不能为空')
-  if (path.isAbsolute(relative) || /^[a-zA-Z]:/.test(relative)) throw new GitReadError('路径必须是仓库相对路径')
-  const normalised = path.posix.normalize(relative.replaceAll('\\', '/'))
-  if (normalised === '..' || normalised.startsWith('../')) throw new GitReadError('路径不能超出仓库根目录')
+  if (path.isAbsolute(relative) || /^[a-zA-Z]:/.test(relative) || relative.startsWith('/') || relative.startsWith('\\')) {
+    throw new GitReadError('路径必须是仓库相对路径')
+  }
+  const normalised = path.posix.normalize(relative.replaceAll('\\', '/')).replace(/\/+$/, '')
+  if (!normalised || normalised === '.' || normalised === '..' || normalised.startsWith('../') || normalised.startsWith('/')) {
+    throw new GitReadError('路径不能超出仓库根目录')
+  }
   const segments = normalised.split('/').filter(Boolean)
   if (segments.some(isDotGitSegment)) throw new GitReadError('路径不能指向 .git')
+  if (segments.length === 0 || segments.some(segment => segment === '.' || segment === '..')) {
+    throw new GitReadError('路径不能超出仓库根目录')
+  }
+  const resolvedRoot = path.resolve(root)
+  const resolvedTarget = path.resolve(resolvedRoot, ...segments)
+  const rel = path.relative(resolvedRoot, resolvedTarget)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new GitReadError('路径不能超出仓库根目录')
+  }
   return normalised
 }
 
@@ -255,12 +269,16 @@ export async function readGitDiff(
   const toplevel = path.resolve(found.stdout.trim())
   const inside = resolveInside(toplevel, relative)
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_SIDE_BYTES
-  const staged = await run(['show', `:${inside}`], { cwd: toplevel })
+  const staged = await run(['show', `:0:${inside}`], { cwd: toplevel })
   const before: GitDiffSide = staged.exitCode === 0
     ? side(staged.stdout, maxBytes)
     : ABSENT_PATTERNS.test(staged.stderr) ? { exists: false, binary: false, oversized: false, text: null, bytes: 0 }
     : (() => { throw new GitReadError(`读取 ${inside} 的索引版本失败：${staged.stderr.trim() || staged.exitCode}`) })()
-  const text = await readWorktree(path.join(toplevel, ...inside.split('/')))
-  const after: GitDiffSide = text === null ? { exists: false, binary: false, oversized: false, text: null, bytes: 0 } : side(text, maxBytes)
+  const text = await readWorktree(path.join(toplevel, ...inside.split('/')), maxBytes, toplevel)
+  const after: GitDiffSide = text === null
+    ? { exists: false, binary: false, oversized: false, text: null, bytes: 0 }
+    : typeof text === 'object'
+      ? { exists: true, binary: Boolean(text.binary), oversized: text.oversized, text: null, bytes: text.bytes }
+      : side(text, maxBytes)
   return { path: inside, before, after }
 }

@@ -23,6 +23,7 @@ use crate::edit_v2::{apply_edit_steps, EditOptions, EditOutcome, EditStep};
 use crate::guard::sha256_hex;
 use crate::lang::detect_lang;
 use crate::ledger::{self, DshLedgerOrigin, LedgerNode, StorePaths, TextEncoding};
+use crate::paths::rel_forward;
 use crate::read_v2::{normalize, resolve_symbol_exact};
 use crate::symbol::Symbol;
 use serde_json::{json, Value};
@@ -30,28 +31,6 @@ use std::path::{Path, PathBuf};
 
 /// Single create cap (legacy ff_file).
 const CREATE_MAX_BYTES: usize = 8 * 1024 * 1024;
-
-fn rel_forward(workspace: &str, abs: &str) -> String {
-    let normalized = abs.replace('\\', "/");
-    if workspace.is_empty() {
-        return normalized;
-    }
-    if let Ok(relative) = Path::new(abs).strip_prefix(Path::new(workspace)) {
-        return relative.to_string_lossy().replace('\\', "/");
-    }
-    #[cfg(windows)]
-    {
-        let root = workspace.replace('\\', "/");
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        if normalized
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-        {
-            return normalized[prefix.len()..].to_string();
-        }
-    }
-    normalized
-}
 
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
@@ -332,13 +311,13 @@ fn decode_transfer_text(bytes: &[u8], path: &Path) -> Result<(String, TextEncodi
                 "code transfer does not support binary content: {}",
                 path.display()
             ),
-            "use forge_file action=copy for raw file copies",
+            "use forge_ops copy for raw file copies",
         ));
     }
     let raw = String::from_utf8(bytes.to_vec()).map_err(|_| {
         V2Error::eparam(
             format!("code transfer requires UTF-8 text: {}", path.display()),
-            "convert the file to UTF-8 or use forge_file action=copy",
+            "convert the file to UTF-8 or use forge_ops copy",
         )
     })?;
     let encoding = ledger::detect_encoding(&raw);
@@ -404,7 +383,7 @@ fn code_transfer(
             _ => {
                 return Err(V2Error::eparam(
                     "destinationRevision must be a sha256 value or absent",
-                    "use the revision returned by forge_query read or forge_file action=stat",
+                    "use the revision returned by forge_query read or stat",
                 ))
             }
         }
@@ -521,7 +500,7 @@ fn code_transfer(
     {
         return Err(V2Error::eparam(
             "destinationRevision must be a sha256 value or absent",
-            "use the revision returned by forge_query read or forge_file action=stat",
+            "use the revision returned by forge_query read or stat",
         ));
     }
     let after_line = if let Some(value) = req.get("after").filter(|value| !value.is_null()) {
@@ -1097,7 +1076,7 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
                 revision.as_deref().ok_or_else(|| {
                     V2Error::eparam(
                         "copy requires the source revision",
-                        "use forge_file action=stat or forge_query read to obtain the source SHA-256",
+                        "use forge_query stat or read to obtain the source revision",
                     )
                 })?,
                 &reason,
@@ -1157,6 +1136,14 @@ pub fn fileops(req: &Value, workspace_root: &str) -> Result<(Value, String), V2E
         }
         _ => unreachable!("action validated above"),
     }
+}
+
+pub(crate) fn stat_for_query(raw_path: &str, workspace_root: &str) -> Result<(Value, String), V2Error> {
+    if workspace_root.trim().is_empty() {
+        return Err(V2Error::eparam("root is required", "pass the workspace root"));
+    }
+    let resolved = resolve_target(workspace_root, raw_path, "path")?;
+    stat_file(&resolved, workspace_root)
 }
 
 fn stat_file(path: &Path, workspace_root: &str) -> Result<(Value, String), V2Error> {
@@ -1679,7 +1666,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_ledger_failure_removes_new_readonly_target_and_keeps_source() {
+    fn unavailable_ledger_blocks_copy_before_publishing_readonly_target() {
         let _lock = ledger::test_lock();
         let root = temp_ws("copy-rollback");
         ledger::use_test_data_dir(&root.join("data"));
@@ -1697,10 +1684,9 @@ mod tests {
             "revision": sha256_hex(&[0, 1, 2, 255]), "reason": "induced ledger failure" }),
         )
         .unwrap_err();
-        assert!(
-            error.message.contains("restored newly copied destination"),
-            "{error}"
-        );
+        assert_eq!(error.code, "ESTOREACCESS", "{error}");
+        assert_eq!(store.dir.join("transaction.lock").metadata().unwrap().len(), 0);
+        assert!(!store.transaction_file.exists());
         assert!(!destination.exists());
         assert_eq!(std::fs::read(&source).unwrap(), [0, 1, 2, 255]);
         assert!(std::fs::metadata(&source).unwrap().permissions().readonly());
@@ -1709,24 +1695,22 @@ mod tests {
     }
 
     #[test]
-    fn ledger_failure_restores_create_remove_and_move() {
+    fn unavailable_ledger_blocks_create_remove_and_move_before_publication() {
         let _lock = ledger::test_lock();
         for action in ["create", "overwrite", "remove", "move"] {
             let root = temp_ws(&format!("ledger-failure-{action}"));
             ledger::use_test_data_dir(&root.join("data"));
             let store = ledger::store_for(root.to_str().unwrap());
-            // A readable ledger can still reject the late append. A directory is
-        // rejected before publication and is tested separately in ledger.rs.
-        #[cfg(windows)]
-        {
-            std::fs::create_dir_all(&store.dir).unwrap();
-            std::fs::write(&store.ledger_file, b"").unwrap();
-            let mut permissions = store.ledger_file.metadata().unwrap().permissions();
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&store.ledger_file,permissions).unwrap();
-        }
-        #[cfg(not(windows))]
-        std::fs::create_dir_all(&store.ledger_file).unwrap();
+            #[cfg(windows)]
+            {
+                std::fs::create_dir_all(&store.dir).unwrap();
+                std::fs::write(&store.ledger_file, b"").unwrap();
+                let mut permissions = store.ledger_file.metadata().unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&store.ledger_file, permissions).unwrap();
+            }
+            #[cfg(not(windows))]
+            std::fs::create_dir_all(&store.ledger_file).unwrap();
             let file = root.join("a.txt");
             let destination = root.join("b.txt");
             if action != "create" {
@@ -1750,9 +1734,10 @@ mod tests {
             }
             let error = run(&root, request).unwrap_err();
             #[cfg(not(windows))]
-        assert!(error.message.contains("ledger unavailable before publication"));
-        #[cfg(windows)]
-        assert!(error.message.contains("restored"), "{action}: {error}");
+            assert!(error.message.contains("ledger unavailable before publication"));
+            #[cfg(windows)]
+            assert_eq!(error.code, "ESTOREACCESS", "{action}: {error}");
+            assert_eq!(store.dir.join("transaction.lock").metadata().unwrap().len(), 0);
             if action == "create" {
                 assert!(!file.exists());
             } else {
@@ -1760,7 +1745,9 @@ mod tests {
             }
             assert!(!destination.exists());
             assert!(!store.transaction_file.exists());
-        let _ = std::fs::remove_dir_all(root);
+            #[cfg(windows)]
+            crate::metadata::remove_owned(&store.ledger_file).unwrap();
+            let _ = std::fs::remove_dir_all(root);
         }
     }
 

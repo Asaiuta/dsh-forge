@@ -137,25 +137,10 @@ pub fn require_valid(path: &Path, content: &str) -> Result<(), V2Error> {
     Ok(())
 }
 
-pub fn inspect(args: &Value, root: &str) -> Result<(Value, String), V2Error> {
+pub(crate) const MAX_PATHS: usize = 64;
+
+pub fn inspect(names: &[String], root: &str) -> Result<(Value, String), V2Error> {
     let root = Path::new(root).canonicalize()?;
-    let names = match (args["path"].as_str(), args["files"].as_array()) {
-        (Some(path), None) => vec![path],
-        (None, Some(files)) if (1..=64).contains(&files.len()) => files
-            .iter()
-            .map(|name| {
-                name.as_str().ok_or_else(|| {
-                    V2Error::eparam("diagnostics expects file paths", "use an array of strings")
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => {
-            return Err(V2Error::eparam(
-                "diagnostics needs 1-64 source paths",
-                r#"use diagnostics(["a.json","style.css"])"#,
-            ))
-        }
-    };
     let mut items = Vec::new();
     let mut complete = true;
     for name in names {

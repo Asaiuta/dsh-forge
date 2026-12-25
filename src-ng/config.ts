@@ -7,6 +7,7 @@
  */
 import z from '@deepseek-ai/schemastery'
 import path from 'node:path'
+export { samePath, normalizePathKey } from './exec.ts'
 
 export interface NgConfig {
   /** Sidecar binary override; default resolves to rust_indexer/target/release. */

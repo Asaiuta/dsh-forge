@@ -39,11 +39,12 @@ struct Forward {
     exported: String,
 }
 
-/// Query-local state. Cache only forwards, never keep all syntax trees alive.
+/// Query-local module paths and export tables, never the syntax trees.
 pub struct Resolver {
     pub modules: crate::module_resolver::Modules,
     target: Option<PathBuf>,
     allowed: HashSet<PathBuf>,
+    resolutions: HashMap<(PathBuf, String), Option<PathBuf>>,
     forwards: HashMap<PathBuf, Vec<Forward>>,
     exports: HashMap<PathBuf, HashMap<String, String>>,
     pub limited: bool,
@@ -60,6 +61,7 @@ impl Resolver {
         Self {
             target,
             allowed,
+            resolutions: HashMap::new(),
             forwards: HashMap::new(),
             exports: HashMap::new(),
             limited: modules.limited,
@@ -233,6 +235,20 @@ impl Resolver {
         result
     }
 
+    // Modules::js uses the importing directory, not the file name. Reuse both
+    // hits and misses within this scan only. Cache saturation never drops work.
+    fn resolve_js(&mut self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let key = (from.parent()?.to_owned(), spec.to_owned());
+        if let Some(path) = self.resolutions.get(&key) {
+            return path.clone();
+        }
+        let path = self.modules.js(from, spec);
+        if self.resolutions.len() < MAX_MODULES {
+            self.resolutions.insert(key, path.clone());
+        }
+        path
+    }
+
     fn link(
         &mut self,
         from: &Path,
@@ -243,7 +259,7 @@ impl Resolver {
         let Some(target) = self.target.clone() else {
             return (imported == needle).then_some("named_import");
         };
-        let mut file = self.modules.js(from, spec)?;
+        let mut file = self.resolve_js(from, spec)?;
         let mut name = imported.to_string();
         let mut seen = HashSet::new();
         for hop in 0..=MAX_LINKS {
@@ -260,7 +276,7 @@ impl Resolver {
                 if named.next().is_some() {
                     return None;
                 }
-                file = self.modules.js(&file, &edge.from)?;
+                file = self.resolve_js(&file, &edge.from)?;
                 name = edge.imported.clone();
             } else {
                 // Only an unambiguous single star can supply a missing named
@@ -274,7 +290,7 @@ impl Resolver {
                 if stars.next().is_some() {
                     return None;
                 }
-                file = self.modules.js(&file, &star.from)?;
+                file = self.resolve_js(&file, &star.from)?;
             }
         }
         self.limited = true;
@@ -394,7 +410,11 @@ impl<'a> Bindings<'a> {
                 }
                 while !cursor.goto_next_sibling() {
                     if !cursor.goto_parent() {
-                        out.scopes = Some(BridgeScopes::new(root, source.as_bytes()));
+                        // Namespace imports only bind literal properties. Preserve
+                        // the depth check above even if none can match.
+                        if out.names.values().any(|import| !import.namespace) || source.contains(needle) {
+                            out.scopes = Some(BridgeScopes::new(root, source.as_bytes()));
+                        }
                         return out;
                     }
                     depth -= 1;
@@ -402,6 +422,11 @@ impl<'a> Bindings<'a> {
             }
         }
         out
+    }
+
+    /// Without scopes, classify cannot produce a bound or shadowed site.
+    pub fn has_bindings(&self) -> bool {
+        self.scopes.is_some()
     }
 
     /// Match a single identifier, or the property of a namespace member.

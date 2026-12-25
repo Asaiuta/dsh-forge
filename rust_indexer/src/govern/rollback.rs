@@ -395,7 +395,7 @@ pub fn rollback(req: &Value, workspace_root: &str) -> Result<(Value, String), V2
         if nodes.is_empty() {
             lines.push("Nothing to roll back.".into());
         } else {
-            lines.push("To apply, call forge_rollback with rollbackMode=apply and this planRevision; keep target and path unchanged and include reason.".into());
+            lines.push("To apply, call forge_ops rollback with mode=\"apply\" and this planRevision; keep target and path unchanged and include reason.".into());
         }
     }
     Ok((value, lines.join("\n")))

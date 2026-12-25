@@ -1,167 +1,183 @@
 //! Shared single-step and composed Query read selector. Keep access rooted,
 //! including when a previously missing batch member appears on a later page.
-use crate::{budget::V2Error, read_v2, v2::CursorStore};
-use serde_json::{json, Map, Value};
+use crate::budget::{BatchBudget, V2Error};
+use crate::dsl::{ReadSource, ReadSpec, ReadWindow};
+use crate::read_dispatch::{self, ReadFormat};
+use crate::read_v2::{self, ReadMode};
+use crate::{paths::workspace_scope, revisions, v2::CursorStore};
+use serde_json::{json, Value};
 use std::path::Path;
 
 pub fn read(
-    args: &Value,
+    spec: &ReadSpec,
     root: &str,
-    cursors: &mut CursorStore,
-    batch_budget: crate::budget::BatchBudget,
+    rev_scope: &str,
+    cursors: Option<&mut CursorStore>,
+    batch_budget: BatchBudget,
+    batch: &mut crate::semantic_index::QueryBatch,
+    inherited: Option<&str>,
 ) -> Result<(Value, String), V2Error> {
     let base = Path::new(root).canonicalize()?;
-    let mut req = Map::new();
-    req.insert("method".into(), json!("read"));
-    req.insert("root".into(), json!(base));
-    for key in [
-        "path",
-        "symbol",
-        "offset",
-        "limit",
-        "tail",
-        "format",
-        "sheet",
-        "files",
-        "cursor",
-        "revision",
-        "charOffset",
-    ] {
-        if let Some(value) = args.get(key) {
-            req.insert(key.into(), value.clone());
+    let base_str = base.to_string_lossy();
+    let mode = match spec {
+        ReadSpec::Cursor(cursor) => ReadMode::Many {
+            files: Vec::new(),
+            cursor: Some(cursor.clone()),
+        },
+        ReadSpec::Batch(files) => {
+            let mut files = files.clone();
+            for selection in &mut files {
+                if let Some(symbol) = &selection.symbol {
+                    let combined = format!("{}#{symbol}", selection.path);
+                    if workspace_scope(&base, &combined).is_ok_and(|path| path.is_file()) {
+                        selection.path = combined;
+                        selection.symbol = None;
+                    }
+                }
+            }
+            ReadMode::Many {
+                files,
+                cursor: None,
+            }
         }
-    }
-    if ["target", "path", "files", "cursor"]
-        .iter()
-        .filter(|k| args.get(**k).is_some())
-        .count()
-        != 1
-    {
-        return Err(V2Error::eparam(
-            "q.read requires exactly one of target, path, files or cursor",
-            r#"use read(["a.ts:1-20","b.ts#render"]) or read("file:1-20")"#,
-        ));
-    }
-    if args.get("target").is_some()
-        && ["symbol", "tail", "offset", "limit"]
-            .iter()
-            .any(|key| args.get(*key).is_some())
-    {
-        return Err(V2Error::eparam(
-            "q.read target already selects a range or symbol",
-            "use path with offset/limit, tail or symbol",
-        ));
-    }
-    if let Some(files) = args.get("files") {
-        read_v2::selections_of(files)?;
-    }
-    if let Some(target) = args.get("target").and_then(Value::as_str).map(str::trim) {
-        let full = base.join(target);
-        if full.is_file() {
-            req.insert("path".into(), json!(target));
-        } else if let Some((file, symbol)) = target.rsplit_once('#') {
-            req.insert("path".into(), json!(file));
-            req.insert("symbol".into(), json!(symbol));
-        } else if let Some((file, count)) = target.rsplit_once(":head:") {
-            let count: u64 = count.parse().map_err(|_| {
-                V2Error::eparam("q.read head count must be positive", "use file:head:N")
-            })?;
-            if count == 0 {
-                return Err(V2Error::eparam(
-                    "q.read head count must be positive",
-                    "use file:head:N",
-                ));
-            }
-            req.insert("path".into(), json!(file));
-            req.insert("offset".into(), json!(1));
-            req.insert("limit".into(), json!(count));
-        } else if let Some((file, count)) = target.rsplit_once(":tail:") {
-            let count: u64 = count.parse().map_err(|_| {
-                V2Error::eparam("q.read tail count must be positive", "use file:tail:N")
-            })?;
-            if count == 0 {
-                return Err(V2Error::eparam(
-                    "q.read tail count must be positive",
-                    "use file:tail:N",
-                ));
-            }
-            req.insert("path".into(), json!(file));
-            req.insert("tail".into(), json!(count));
-        } else if let Some((file, suffix)) = target.rsplit_once(':') {
-            if let Some((start, end)) = suffix
-                .split_once('-')
-                .filter(|(start, _)| start.bytes().all(|b| b.is_ascii_digit()))
-            {
-                let start: u64 = start
-                    .parse()
-                    .map_err(|_| V2Error::eparam("q.read line range is invalid", "use file:M-N"))?;
-                let end: u64 = end
-                    .parse()
-                    .map_err(|_| V2Error::eparam("q.read line range is invalid", "use file:M-N"))?;
-                if start == 0 || end < start {
+        ReadSpec::Single { source, options } => {
+            let mut window = options.window.clone();
+            let raw = match source {
+                ReadSource::Inherited => inherited.ok_or_else(|| {
+                    V2Error::eparam("read needs a path", crate::dsl::op_example("read"))
+                })?,
+                ReadSource::Path(path) => path.trim(),
+                ReadSource::Target(target) => resolve_target(&base, target.trim(), &mut window)?,
+            };
+            // Strip the range before testing for a literal '#' in the filename.
+            let (file, inline) = read_v2::split_target(&base.join(raw.trim()).to_string_lossy());
+            if let Some(symbol) = inline {
+                if !matches!(
+                    window,
+                    ReadWindow::Lines {
+                        offset: None,
+                        limit: None
+                    }
+                ) {
                     return Err(V2Error::eparam(
-                        "q.read line range must be positive and ordered",
-                        "use file:M-N",
+                        "conflicting symbol selector",
+                        "use either file#Symbol or a single window",
                     ));
                 }
-                req.insert("path".into(), json!(file));
-                req.insert("offset".into(), json!(start));
-                req.insert("limit".into(), json!(end - start + 1));
-            } else if let Ok(line) = suffix.parse::<u64>() {
-                if line == 0 {
-                    return Err(V2Error::eparam(
-                        "q.read line must be positive",
-                        "use file:M",
-                    ));
+                if symbol.trim().is_empty() {
+                    return Err(V2Error::eparam("empty symbol selector", "use file#Symbol"));
                 }
-                req.insert("path".into(), json!(file));
-                req.insert("offset".into(), json!(line));
-                req.insert("limit".into(), json!(1));
-            } else {
-                req.insert("path".into(), json!(target));
+                window = ReadWindow::Symbol(symbol.trim().to_owned());
             }
-        } else {
-            req.insert("path".into(), json!(target));
+            let path = crate::static_query::canonical_file_for_query(&base, &file)?;
+            let format = options.format.select(&path);
+            if options.format == ReadFormat::Auto || window != options.window {
+                options.validate_format(format, &window)?;
+            }
+            let path = path.to_string_lossy().into_owned();
+            let (offset, limit, tail, symbol) = match window {
+                ReadWindow::Lines { offset, limit } => (offset, limit, None, None),
+                ReadWindow::Tail(n) => (None, None, Some(n), None),
+                ReadWindow::Symbol(s) => (None, None, None, Some(s)),
+            };
+            if !matches!(format, ReadFormat::Text | ReadFormat::Hex) {
+                let revision = options
+                    .revision
+                    .as_deref()
+                    .map(|r| revisions::resolve(rev_scope, root, raw, r))
+                    .transpose()?;
+                if format == ReadFormat::Binary {
+                    return read_dispatch::read_binary(
+                        Path::new(&path),
+                        &base_str,
+                        offset.unwrap_or(1) as usize,
+                        limit.map(|n| n as usize),
+                        revision.as_deref(),
+                    );
+                }
+                // The existing document readers consume protocol fields, not DSL selectors.
+                let mut req = json!({
+                    "format": format,
+                    "path": path, "root": base, "offset": offset, "limit": limit,
+                    "sheet": options.sheet, "encoding": options.encoding,
+                    "header": options.no_header.then_some(false), "revision": revision,
+                    "charOffset": options.char_offset,
+                });
+                if let Some(fields) = req.as_object_mut() {
+                    fields.retain(|_, value| !value.is_null());
+                }
+                return crate::documents_v2::read_document(&req);
+            }
+            let hex = format == ReadFormat::Hex;
+            ReadMode::Single {
+                path,
+                offset,
+                limit,
+                symbol,
+                tail,
+                hex,
+            }
         }
-    }
+    };
+    read_v2::execute(mode, Some(&base_str), cursors, batch_budget, batch)
+}
 
-    if let Some(raw) = req.get("path").and_then(Value::as_str) {
-        let (path, inline) = read_v2::split_target(&base.join(raw.trim()).to_string_lossy());
-        if let Some(symbol) = inline {
-            if req.contains_key("symbol") {
-                return Err(V2Error::eparam(
-                    "duplicate symbol selector",
-                    "use either path#Symbol or symbol",
-                ));
-            }
-            req.insert("symbol".into(), json!(symbol));
-        }
-        if req
-            .get("symbol")
-            .and_then(Value::as_str)
-            .is_some_and(|symbol| symbol.trim().is_empty())
-        {
-            return Err(V2Error::eparam("empty symbol selector", "use file#Symbol"));
-        }
-        let path = crate::static_query::canonical_file_for_query(&base, &path)?;
-        req.insert("path".into(), json!(path));
+fn resolve_target<'a>(
+    base: &Path,
+    target: &'a str,
+    window: &mut ReadWindow,
+) -> Result<&'a str, V2Error> {
+    if base.join(target).is_file() {
+        return Ok(target);
     }
-    if let Some(encoding) = args.get("encoding").filter(|e| *e != "auto") {
-        req.insert("encoding".into(), encoding.clone());
-    }
-    if let Some(header) = args.get("headerMode") {
-        match header.as_str() {
-            Some("no-header") => {
-                req.insert("header".into(), json!(false));
-            }
-            Some("first-row-header") => {}
-            _ => {
-                return Err(V2Error::eparam(
-                    "unknown headerMode",
-                    "use first-row-header or no-header",
-                ))
-            }
+    for tag in [":head:", ":tail:"] {
+        if let Some((file, count)) = target.rsplit_once(tag) {
+            let count = count
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    V2Error::eparam(
+                        "q.read head/tail count must be positive",
+                        "use file:head:N or file:tail:N",
+                    )
+                })?;
+            *window = if tag == ":head:" {
+                ReadWindow::Lines {
+                    offset: Some(1),
+                    limit: Some(count),
+                }
+            } else {
+                ReadWindow::Tail(count)
+            };
+            return Ok(file);
         }
     }
-    crate::read_dispatch::read(&Value::Object(req), cursors, batch_budget)
+    let Some((file, suffix)) = target.rsplit_once(':') else {
+        return Ok(target);
+    };
+    let (start, end) = match suffix.split_once('-') {
+        Some((start, end)) if start.bytes().all(|b| b.is_ascii_digit()) => {
+            let invalid = |_| V2Error::eparam("q.read line range is invalid", "use file:M-N");
+            (
+                start.parse::<u64>().map_err(invalid)?,
+                end.parse::<u64>().map_err(invalid)?,
+            )
+        }
+        _ => match suffix.parse::<u64>() {
+            Ok(n) => (n, n),
+            Err(_) => return Ok(target),
+        },
+    };
+    if start == 0 || end < start {
+        return Err(V2Error::eparam(
+            "q.read line range must be positive and ordered",
+            "use file:M-N",
+        ));
+    }
+    *window = ReadWindow::Lines {
+        offset: Some(start),
+        limit: Some(end - start + 1),
+    };
+    Ok(file)
 }

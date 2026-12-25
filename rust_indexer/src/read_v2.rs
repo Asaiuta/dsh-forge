@@ -12,6 +12,7 @@ use crate::budget::{
     READ_SOURCE_BYTES, READ_WINDOW_BYTES,
 };
 use crate::guard::sha256_hex;
+use crate::semantic_index::QueryBatch;
 use crate::lang;
 use crate::symbol::Symbol;
 use serde_json::{json, Map, Value};
@@ -634,11 +635,11 @@ pub enum ReadMode {
         offset: Option<u64>,
         limit: Option<u64>,
         tail: Option<u64>,
-        view: String,
+        hex: bool,
     },
     /// files:[{path, symbol?, startLine?, endLine?}] with an optional cursor.
     Many {
-        files: Value,
+        files: Vec<Selection>,
         cursor: Option<String>,
     },
 }
@@ -707,13 +708,13 @@ pub fn parse_request(req: &Value) -> Result<ReadMode, V2Error> {
     };
     if let Some(cursor) = cursor {
         return Ok(ReadMode::Many {
-            files: Value::Null,
+            files: Vec::new(),
             cursor: Some(cursor.to_string()),
         });
     }
     if let Some(files) = files {
         return Ok(ReadMode::Many {
-            files: files.clone(),
+            files: selections_of(files)?,
             cursor: None,
         });
     }
@@ -782,7 +783,7 @@ pub fn parse_request(req: &Value) -> Result<ReadMode, V2Error> {
         offset,
         limit,
         tail,
-        view: view.to_string(),
+        hex: view == "hex",
     })
 }
 
@@ -791,22 +792,24 @@ fn read_item_value(base: Map<String, Value>) -> Value {
 }
 
 /// One window of a single file, plus the symbol range when one was selected.
-pub fn read_one_file(
+#[cfg(test)]
+fn read_one_file(
     file: &str,
     symbol: Option<&str>,
     offset: Option<u64>,
     limit: Option<u64>,
     root: Option<&str>,
 ) -> Result<(Value, String), V2Error> {
-    read_one_file_mode(file, symbol, offset, limit, None, root)
+    read_one_file_mode(file, symbol, offset, limit, None, root, &mut QueryBatch::default())
 }
 
-pub fn read_one_file_tail(
+#[cfg(test)]
+fn read_one_file_tail(
     file: &str,
     tail: u64,
     root: Option<&str>,
 ) -> Result<(Value, String), V2Error> {
-    read_one_file_mode(file, None, None, None, Some(tail), root)
+    read_one_file_mode(file, None, None, None, Some(tail), root, &mut QueryBatch::default())
 }
 
 fn read_one_file_mode(
@@ -816,6 +819,7 @@ fn read_one_file_mode(
     limit: Option<u64>,
     tail: Option<u64>,
     root: Option<&str>,
+    batch: &mut QueryBatch,
 ) -> Result<(Value, String), V2Error> {
     let requested_limit = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
     if requested_limit == 0 || offset == Some(0) || tail == Some(0) {
@@ -833,9 +837,8 @@ fn read_one_file_mode(
                     "re-send with symbol alone",
                 ));
             }
-            let mut batch = root.and_then(|r| Path::new(r).canonicalize().ok())
-                .map(|r|crate::semantic_index::Batch::new(&r));
-            let (parsed, start, end, qualified) = symbol_range(file, name, batch.as_mut())?;
+            let cache = root.and_then(|r| Path::new(r).canonicalize().ok()).map(|r| batch.get(&r));
+            let (parsed, start, end, qualified) = symbol_range(file, name, cache)?;
             let text = parsed.source.as_str();
             let revision = parsed.revision.clone();
             let overhead = shown_path.len() + qualified.len() + 512;
@@ -914,10 +917,10 @@ fn read_one_file_mode(
     let mut notes = Vec::new();
     if let Some(line) = window.first_clipped {
         let selection = json!([format!("{shown_path}:{line}")]);
-        let note = format!("Text clipped at {READ_LINE_MAX_CHARS} characters per line. First clipped line {line}. Read it in full with read({selection}).");
+        let note = format!("Text clipped at {READ_LINE_MAX_CHARS} characters per line. First clipped line {line}. Read it in full with read(files={selection}).");
         // Avoid repeating a very long or heavily escaped path in a receipt.
         let note = if note.len() <= 256 { note } else {
-            format!(r#"Text clipped at {READ_LINE_MAX_CHARS} characters per line. Use read(["file:{line}"]) with this path for the first clipped line."#)
+            format!(r#"Text clipped at {READ_LINE_MAX_CHARS} characters per line. Use read(files=["file:{line}"]) with this path for the first clipped line."#)
         };
         lines.push(note.clone());
         notes.push(note);
@@ -1078,7 +1081,7 @@ fn filename_of(path: &str) -> String {
 // Batch reader
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Selection {
     pub path: String,
     pub symbol: Option<String>,
@@ -1306,18 +1309,29 @@ fn read_selection(selection: &Selection, offset: usize, batch: Option<&mut crate
 /// One shared page across the selections, with a separate cap per channel.
 /// Successful sources bind cursors to their raw revision. Unreadable selections
 /// remain per-item errors and do not prevent their neighbors from being read.
-pub fn read_many(
+#[cfg(test)]
+fn read_many(
     selections: &[Selection],
     prior: Option<&BatchState>,
     root: Option<&str>,
     budget: BatchBudget,
 ) -> Result<(Value, String, BatchState), V2Error> {
+    read_many_in(selections, prior, root, budget, &mut QueryBatch::default())
+}
+
+fn read_many_in(
+    selections: &[Selection],
+    prior: Option<&BatchState>,
+    root: Option<&str>,
+    budget: BatchBudget,
+    batch: &mut QueryBatch,
+) -> Result<(Value, String, BatchState), V2Error> {
     let (mut index, mut offset) = prior.map(|p| (p.index, p.offset)).unwrap_or((0, 0));
     let mut failed = prior.map_or(0, |p| p.failed);
     let mut revisions = prior.map(|p| p.revisions.clone()).unwrap_or_default();
     let mut prepared = Vec::with_capacity(selections.len());
-    let mut cache = root.filter(|_|selections.iter().any(|s|s.symbol.is_some()))
-        .and_then(|r|Path::new(r).canonicalize().ok()).map(|r|crate::semantic_index::Batch::new(&r));
+    let mut cache = root.filter(|_| selections.iter().any(|s| s.symbol.is_some()))
+        .and_then(|r| Path::new(r).canonicalize().ok()).map(|r| batch.get(&r));
     for (selection_index, selection) in selections.iter().enumerate() {
         let current_offset = if selection_index == index { offset } else { 0 };
         // Recheck every page, including paths that did not exist on page 1.
@@ -1326,7 +1340,7 @@ pub fn read_many(
                 Ok(path) => {
                     let mut resolved = selection.clone();
                     resolved.path = path.to_string_lossy().into_owned();
-                    read_selection(&resolved, current_offset, cache.as_mut())
+                    read_selection(&resolved, current_offset, cache.as_deref_mut())
                 }
                 Err(error) if error.code == "EIO" => Err(error),
                 Err(error) => return Err(error),
@@ -1948,7 +1962,7 @@ mod tests {
         assert_eq!(first["displayTruncated"], true);
         assert_eq!(first["items"][0]["displayTruncated"], true);
         assert!(first.get("nextOffset").is_none());
-        assert!(rendered.contains("read(["));
+        assert!(rendered.contains("read(files=["));
         assert_eq!(first["total"], 4);
         assert_eq!(first["snapshot"], sha256_hex(body.as_bytes()));
         let (tail, _) =
@@ -2095,21 +2109,29 @@ pub fn read(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match parse_request(req)? {
+    execute(parse_request(req)?, root, Some(cursors), batch_budget, &mut QueryBatch::default())
+}
+
+pub fn execute(
+    mode: ReadMode,
+    root: Option<&str>,
+    cursors: Option<&mut CursorStore>,
+    batch_budget: BatchBudget,
+    batch: &mut QueryBatch,
+) -> Result<(Value, String), V2Error> {
+    match mode {
         ReadMode::Single {
             path,
             symbol,
             offset,
             limit,
             tail,
-            view,
+            hex,
         } => {
-            let (mut value, rendered) = if view == "hex" {
+            let (mut value, rendered) = if hex {
                 read_hex(&path, offset, limit, root)?
-            } else if let Some(tail) = tail {
-                read_one_file_tail(&path, tail, root)?
             } else {
-                read_one_file(&path, symbol.as_deref(), offset, limit, root)?
+                read_one_file_mode(&path, symbol.as_deref(), offset, limit, tail, root, batch)?
             };
             if let Some(obj) = value.as_object_mut() {
                 if obj.get("symbol").map(Value::is_null).unwrap_or(false) {
@@ -2119,6 +2141,7 @@ pub fn read(
             Ok((value, rendered))
         }
         ReadMode::Many { files, cursor } => {
+            let cursors = CursorStore::require(cursors)?;
             let cursor_key = format!("read:{}", root.unwrap_or_default());
             let prior = match &cursor {
                 Some(id) => {
@@ -2134,10 +2157,10 @@ pub fn read(
                 None => None,
             };
             let selections = match &prior {
-                Some(state) => state.selections.clone(),
-                None => selections_of(&files)?,
+                Some(state) => &state.selections,
+                None => &files,
             };
-            let (mut value, mut rendered, state) = read_many(&selections, prior.as_ref(), root, batch_budget)?;
+            let (mut value, mut rendered, state) = read_many_in(selections, prior.as_ref(), root, batch_budget, batch)?;
             if value["pageComplete"] == false {
                 let next = cursors.put(cursor_key, state.to_json())?;
                 value

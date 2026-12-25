@@ -108,17 +108,14 @@ pub fn cap_lines(body: &str, budget: usize) -> (String, bool) {
         return (body.to_string(), false);
     }
     let mut used = 0usize;
-    let mut kept = 0usize;
     for (index, line) in body.split('\n').enumerate() {
         let size = text_bytes(line) + usize::from(index > 0);
         if used + size > budget {
             break;
         }
         used += size;
-        kept = index + 1;
     }
-    let lines: Vec<&str> = body.split('\n').take(kept).collect();
-    (lines.join("\n"), kept < body.split('\n').count())
+    (body[..used].to_string(), true)
 }
 
 /// Build a grep item from pieces, applying the shared line clip.
