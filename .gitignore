@@ -2,7 +2,7 @@
 node_modules/
 
 # Build output — produced by `pnpm run build` (also wired to `prepare`).
-# Anchored: tests/lib/ is source and must stay tracked.
+# Anchored: test/lib/ is source and must stay tracked.
 /lib/
 
 # Optional native sidecar: source and Cargo.lock are kept; local builds are generated.
@@ -11,7 +11,11 @@ node_modules/
 
 # Generated test corpus. make-fixture.mjs recreates it, and it deliberately
 # contains a nested git repository for the .gitignore-resolution tests.
+test/.fixture/
+# Pre-migration local fixture repositories stay in place.
 tests/.fixture/
+tests/.host-fixture-*/
+tests/.findroot-fixture/
 
 # Machine-local paths for the test chain and maintenance scripts.
 # Copy .env.example to .env — never commit it.
@@ -38,8 +42,8 @@ Thumbs.db
 # suite. `.findroot-fixture` is run-ast.mjs's out-of-workspace tree, which proves
 # ff_find_symbol's `path` really leaves the workspace.
 .pnpm-store/
-tests/.host-fixture-*/
-tests/.findroot-fixture/
+test/.host-fixture-*/
+test/.findroot-fixture/
 
 # Agent workspace: session notes, machine-local paths and per-task scratch kept
 # by the assistant alongside the checkout. Never part of the project.
@@ -49,7 +53,7 @@ tests/.findroot-fixture/
 # counts. Internal measurement notes, not project documentation.
 /docs/p0-adoption-*
 
-# Local Python bytecode from tools/ scripts.
+# Local Python bytecode from scripts/.
 __pycache__/
 
 # Local validation evidence; excluded from Trace's workspace source walk.
@@ -74,5 +78,5 @@ __pycache__/
 # documents carry a topic name and put the date at the end.
 /docs/20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*.md
 
-# Local Playwright layout verification screenshots (tests/verify-project-layout.py).
+# Local Playwright layout verification screenshots (test/verify-project-layout.py).
 /output/

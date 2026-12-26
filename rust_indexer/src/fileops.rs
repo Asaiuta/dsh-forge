@@ -47,18 +47,12 @@ fn resolve_target(root: &str, raw: &str, label: &str) -> Result<PathBuf, V2Error
             "pass an absolute path inside the workspace",
         ));
     }
-    let candidate = Path::new(raw);
-    let resolved = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        Path::new(root).join(candidate)
-    };
-    let rel = rel_forward(root, &resolved.to_string_lossy());
-    // rel_forward answers the workspace-relative form for anything inside the
-    // root; the absolute fallback (or an escape) means the target is outside.
-    if rel.is_empty()
-        || rel.starts_with("..")
-        || rel == resolved.to_string_lossy().replace('\\', "/")
+    let base = Path::new(root);
+    let resolved = base.join(raw);
+    // Both the ledger spelling and the physical target must be workspace-local.
+    if crate::paths::relative_forward(base, &resolved)
+        .is_none_or(|rel| rel.is_empty() || rel.starts_with(".."))
+        || crate::paths::checked_relative(base, &resolved)?.is_none()
     {
         return Err(V2Error::eparam(
             "file operations must stay inside the workspace",
@@ -345,7 +339,7 @@ fn code_transfer(
         None => read_file(source)?,
     };
     let (source_text, source_encoding) = decode_transfer_text(&source_raw, source)?;
-    let destination_same = same_target(source, destination);
+    let destination_same = crate::paths::lexical_key(source) == crate::paths::lexical_key(destination);
     let destination_raw = if destination_same {
         Some(source_raw.clone())
     } else {
@@ -805,29 +799,6 @@ fn code_transfer(
     );
     let value = json!({ "status": "ok", "action": action, "batch": batch.id, "files": files, "copied": !moving, "moved": moving, "notes": notes });
     Ok((value, rendered))
-}
-
-fn same_target(left: &Path, right: &Path) -> bool {
-    let normalize_path = |path: &Path| {
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut normalized = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        let value = normalized.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            value.to_lowercase()
-        } else {
-            value
-        }
-    };
-    normalize_path(left) == normalize_path(right)
 }
 
 /// Protocol v2 `fileops` entry point.
@@ -1859,6 +1830,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "EPARAM");
         assert!(err.message.contains("binary"), "{}", err.message);
+        // An inner parent traversal must not pass just because its display path
+        // starts with a normal component.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let err = stat_for_query("sub/../../outside", root.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "EPARAM");
         // Outside the workspace refused.
         let outside = std::env::temp_dir().join("dsh-fileops-outside.txt");
         let err = run(

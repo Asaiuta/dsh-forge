@@ -334,10 +334,10 @@ fn host_git_diff_rows(
                 "rerun the query through the mounted forge tool",
             ));
         };
-        let path = path.replace('\\', "/");
+        let path = crate::paths::forward(path);
         if !valid_git_path(&path)
             || row.get("origPath").is_some_and(|original| {
-                original.as_str().is_none_or(|s| !valid_git_path(&s.replace('\\', "/")))
+                original.as_str().is_none_or(|s| !valid_git_path(&crate::paths::forward(s)))
             })
         {
             return Err(V2Error::eparam(
@@ -383,7 +383,7 @@ fn host_git_diff_rows(
             "q.diff returned {max_files} files. Raise maxFiles or narrow the selection with paths or glob"
         ));
     }
-    let (value, rendered) = loop {
+    let value = loop {
         let count = rows.len();
         let value = json!({
             "target": target,
@@ -393,14 +393,14 @@ fn host_git_diff_rows(
             "truncated": !complete,
             "notes": notes.clone(),
         });
-        let rendered = serde_json::to_string(&value).map_err(|error| {
+        let bytes = crate::budget::try_json_bytes(&value).map_err(|error| {
             V2Error::eio(
                 format!("cannot render q.diff rows: {error}"),
                 "narrow the query and retry",
             )
         })?;
-        if rendered.len() <= PAGE_BYTES - 512 {
-            break (value, rendered);
+        if bytes <= PAGE_BYTES - 512 {
+            break value;
         }
         complete = false;
         if include_patch {
@@ -428,7 +428,7 @@ fn host_git_diff_rows(
             notes.push(note.into());
         }
     };
-    Ok((value, rendered))
+    Ok((value, String::new()))
 }
 
 struct Sources<'a> {
@@ -483,7 +483,7 @@ impl Sources<'_> {
                 BatchBudget::Composed,
                 batch,
                 path,
-            ),
+            ).map(|(value, _)| (value, String::new())),
             QueryStep::Outline { cursor, detail, .. } => query_symbols(
                 &SymbolSpec {
                     view: SymbolView::Outline {
@@ -974,7 +974,7 @@ pub(crate) fn parse(req: &Value) -> Result<Vec<QueryStep>, V2Error> {
         .ok_or_else(|| {
             V2Error::eparam(
                 "query.dsl is required",
-                r#"pass a query pipeline such as read("a.ts:1-30") or search("TODO")"#,
+                format!("Example: {}", crate::dsl::op_example("")),
             )
         })?;
     crate::dsl::parse_query(dsl)
@@ -1048,7 +1048,7 @@ fn execute_query(
     // Single-step standalone read preserves the full standalone byte budget and native reader.
     if steps.len() == 1 {
         if let QueryStep::Read(spec) = &steps[0] {
-            let (mut value, raw_rendered) = crate::query_read::read(
+            let (mut value, display) = crate::query_read::read(
                 spec, root_arg, rev_scope, cursors, BatchBudget::Standalone, &mut QueryBatch::default(), None,
             ).map_err(|e| with_example("read", e))?;
             let mut observed = BTreeMap::new();
@@ -1065,7 +1065,7 @@ fn execute_query(
                 value["notes"] = json!([]);
             }
             compact_render::attach_rev_handles(&mut value, rev_scope, root_arg);
-            let rendered = compact_render::render_query(steps, &value, raw_rendered);
+            let rendered = display.query(&value);
             if !observed.is_empty() {
                 let obs: Vec<Value> = observed
                     .into_iter()
@@ -1087,15 +1087,22 @@ fn execute_query(
     )?;
 
     let count = out.rows.len();
-    let mut value = json!({
-        "projectId": project_id,
-        "items": out.rows,
-        "count": count,
-        "complete": out.complete,
-        "notes": out.notes,
-        "sources": out.sources,
-    });
-    let bytes = json_bytes(&value);
+    // Move pipeline rows into the result; json! would reserialize each owned Value.
+    let mut value = Value::Object(Map::from_iter([
+        ("projectId".into(), Value::String(project_id)),
+        ("items".into(), Value::Array(out.rows)),
+        ("count".into(), Value::from(count)),
+        ("complete".into(), Value::Bool(out.complete)),
+        ("notes".into(), Value::Array(out.notes)),
+        ("sources".into(), Value::Array(out.sources)),
+    ]));
+    let render_error = |error: serde_json::Error| {
+        V2Error::eio(
+            format!("cannot render composed query result: {error}"),
+            "narrow the query and retry",
+        )
+    };
+    let bytes = crate::budget::try_json_bytes(&value).map_err(render_error)?;
     if bytes > PAGE_BYTES {
         let recover = if steps.iter().any(|step| matches!(step, QueryStep::Read(_))) {
             r#"shrink the read itself, e.g. read("a.ts:1-20") or files("src/*.ts") | read(limit=2). A later limit(1) cannot shorten text inside a row"#
@@ -1107,14 +1114,15 @@ fn execute_query(
             recover,
         ));
     }
-    compact_render::attach_rev_handles(&mut value, rev_scope, root_arg);
-    let raw_rendered = serde_json::to_string(&value).map_err(|error| {
-        V2Error::eio(
-            format!("cannot render composed query result: {error}"),
-            "narrow the query and retry",
-        )
+    // Budget the original page, but compare renderings against the page with handles.
+    let original_len = if compact_render::attach_rev_handles(&mut value, rev_scope, root_arg) {
+        crate::budget::try_json_bytes(&value).map_err(render_error)?
+    } else {
+        bytes
+    };
+    let rendered = compact_render::render_query_lazy(steps, &value, original_len, || {
+        serde_json::to_string(&value).map_err(render_error)
     })?;
-    let rendered = compact_render::render_query(steps, &value, raw_rendered);
     if !out.observed_files.is_empty() {
         let obs: Vec<Value> = out
             .observed_files

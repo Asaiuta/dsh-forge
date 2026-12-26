@@ -6,7 +6,7 @@
 //! joins cleanly within milliseconds with no leaked handles.
 //!
 //! On non-Windows targets, `DirWatcher::start` returns `None` so
-//! `workspace_index` falls back to content-checked walk reconciliation.
+//! `workspace_index` falls back to the normal search walk.
 
 use std::path::PathBuf;
 
@@ -18,6 +18,10 @@ pub const MAX_DIRTY_PATHS: usize = 2_048;
 pub struct WatchDelta {
     pub dirty_paths: Vec<PathBuf>,
     pub needs_full_rescan: bool,
+    /// A completed kernel notification may still be waiting to be decoded.
+    pub busy: bool,
+    /// A dead watcher must never certify another negative, even after a rescan.
+    pub failed: bool,
 }
 
 #[cfg(windows)]
@@ -51,6 +55,7 @@ mod platform {
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
+    const WAIT_TIMEOUT: u32 = 258;
     const INFINITE: u32 = 0xFFFF_FFFF;
     const WAIT_OBJECT_0: u32 = 0;
     const ERROR_OPERATION_ABORTED: u32 = 995;
@@ -60,8 +65,6 @@ mod platform {
     /// 64 KiB aligned buffer (maximum safe size across both local and SMB paths).
     const BUFFER_WORDS: usize = 16_384;
     const BUFFER_BYTES: u32 = (BUFFER_WORDS * 4) as u32;
-
-
 
     #[repr(C)]
     struct Overlapped {
@@ -159,6 +162,7 @@ mod platform {
     struct WatchState {
         dirty_paths: HashSet<PathBuf>,
         needs_full_rescan: bool,
+        armed: bool,
     }
 
     impl WatchState {
@@ -185,6 +189,7 @@ mod platform {
     pub struct DirWatcher {
         state: Arc<Mutex<WatchState>>,
         stop_event: SendHandle,
+        io_event: OwnedHandle,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -233,8 +238,18 @@ mod platform {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 
             let builder = thread::Builder::new().name("dsh-forge-dir-watcher".to_string());
+            // The owner outlives the thread (including startup failure). A zero-time
+            // wait on this manual-reset event never consumes a notification.
+            let thread_event = SendHandle(io_event.0);
             let spawned = builder.spawn(move || {
-                watch_loop(root, dir_handle, io_event, stop_handle, thread_state, ready_tx);
+                watch_loop(
+                    root,
+                    dir_handle,
+                    thread_event,
+                    stop_handle,
+                    thread_state,
+                    ready_tx,
+                );
             });
 
             let thread = match spawned {
@@ -253,6 +268,7 @@ mod platform {
                 Ok(true) => Some(Self {
                     state,
                     stop_event: stop_handle,
+                    io_event,
                     thread: Some(thread),
                 }),
                 _ => {
@@ -269,15 +285,33 @@ mod platform {
         }
 
         pub fn drain(&self) -> WatchDelta {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = match self.state.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return WatchDelta {
+                        busy: true,
+                        ..Default::default()
+                    }
+                }
+                Err(_) => {
+                    return WatchDelta {
+                        failed: true,
+                        ..Default::default()
+                    }
+                }
+            };
             let needs_full_rescan = std::mem::take(&mut guard.needs_full_rescan);
             let dirty_paths: Vec<PathBuf> = guard.dirty_paths.drain().collect();
+            let wait = unsafe { WaitForMultipleObjects(1, &self.io_event.0, 0, 0) };
             WatchDelta {
                 dirty_paths,
                 needs_full_rescan,
+                busy: !guard.armed || wait == WAIT_OBJECT_0,
+                failed: self
+                    .thread
+                    .as_ref()
+                    .is_none_or(|thread| thread.is_finished())
+                    || !matches!(wait, WAIT_TIMEOUT | WAIT_OBJECT_0),
             }
         }
     }
@@ -349,7 +383,7 @@ mod platform {
     fn watch_loop(
         root: PathBuf,
         dir_handle: OwnedHandle,
-        io_event: OwnedHandle,
+        io_event: SendHandle,
         stop_event: SendHandle,
         state: Arc<Mutex<WatchState>>,
         ready_tx: mpsc::SyncSender<bool>,
@@ -360,22 +394,30 @@ mod platform {
             internal_high: 0,
             offset: 0,
             offset_high: 0,
-            h_event: io_event.raw(),
+            h_event: io_event.0,
         };
 
-        if issue_watch(dir_handle.raw(), io_event.raw(), &mut buf, &mut overlapped).is_err() {
+        // Serialize the reset/re-arm gap with drain(). Before reset the signalled
+        // event protects callers, even when this thread has not run yet.
+        let arm = |buf: &mut [u32], overlapped: &mut Overlapped| {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let result = issue_watch(dir_handle.raw(), io_event.0, buf, overlapped);
+            guard.armed = result.is_ok();
+            result
+        };
+        if arm(&mut buf, &mut overlapped).is_err() {
             let _ = ready_tx.send(false);
             return;
         }
         let _ = ready_tx.send(true);
 
-        let wait_handles = [stop_event.0, io_event.raw()];
+        let wait_handles = [stop_event.0, io_event.0];
         let mut io_pending = true;
         let mut enum_dir_backoff_ms: u32 = 10;
 
         loop {
             if !io_pending {
-                match issue_watch(dir_handle.raw(), io_event.raw(), &mut buf, &mut overlapped) {
+                match arm(&mut buf, &mut overlapped) {
                     Ok(()) => io_pending = true,
                     Err(ERROR_NOTIFY_ENUM_DIR) => {
                         mark_rescan(&state);
@@ -397,9 +439,7 @@ mod platform {
                 }
             }
 
-            let wait = unsafe {
-                WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE)
-            };
+            let wait = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
 
             if wait == WAIT_OBJECT_0 {
                 if io_pending {
@@ -412,7 +452,12 @@ mod platform {
                 io_pending = false;
                 let mut bytes_transferred: u32 = 0;
                 let ok = unsafe {
-                    GetOverlappedResult(dir_handle.raw(), &mut overlapped, &mut bytes_transferred, 0)
+                    GetOverlappedResult(
+                        dir_handle.raw(),
+                        &mut overlapped,
+                        &mut bytes_transferred,
+                        0,
+                    )
                 };
                 if ok == 0 {
                     let err = unsafe { GetLastError() };
@@ -464,27 +509,18 @@ mod platform {
         guard.mark_full_rescan();
     }
 
-    const IGNORED_DIRS: &[&str] = &["target", "node_modules", "dist", ".next", "build", ".cache"];
-
+    // Only directories excluded unconditionally by the shared walker are safe to
+    // ignore. Names such as src/target or build can contain searchable sources.
     fn is_ignored_rel(rel: &Path) -> bool {
-        for comp in rel.components() {
-            if let Component::Normal(name) = comp {
-                let text = name.to_string_lossy();
-                if crate::search_v2::VCS_DIRS
-                    .iter()
-                    .any(|dir| dir.eq_ignore_ascii_case(text.as_ref()))
-                    || IGNORED_DIRS
-                        .iter()
-                        .any(|dir| dir.eq_ignore_ascii_case(text.as_ref()))
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        rel.parent().is_some_and(|parent| parent.components().any(|part| {
+            matches!(part, Component::Normal(name) if crate::walk::VCS_DIRS.contains(&name.to_string_lossy().as_ref()))
+        }))
     }
 
     fn ingest_notifications(root: &Path, bytes: &[u8], state: &Arc<Mutex<WatchState>>) {
+        if bytes.len() < 12 {
+            return mark_rescan(state);
+        }
         let mut parsed: Vec<PathBuf> = Vec::new();
         let mut offset: usize = 0;
         let len = bytes.len();
@@ -504,11 +540,11 @@ mod platform {
             ]) as usize;
 
             let name_start = offset + 12;
-            let Some(name_end) = name_start.checked_add(file_name_length) else {
-                break;
-            };
-            if name_end > len {
-                break;
+            if file_name_length == 0
+                || file_name_length % 2 != 0
+                || file_name_length > len - name_start
+            {
+                return mark_rescan(state);
             }
 
             let word_count = file_name_length / 2;
@@ -525,8 +561,12 @@ mod platform {
                 break;
             }
             match offset.checked_add(next_entry_offset) {
-                Some(next) if next > offset => offset = next,
-                _ => break,
+                Some(next)
+                    if next >= name_start + file_name_length && next <= len.saturating_sub(12) =>
+                {
+                    offset = next
+                }
+                _ => return mark_rescan(state),
             }
         }
 
@@ -552,6 +592,11 @@ mod platform {
     }
 
     impl DirWatcher {
+        #[cfg(test)]
+        pub fn test_only() -> Self {
+            Self { _private: () }
+        }
+
         pub fn start(_root: PathBuf) -> Option<Self> {
             None
         }
@@ -610,10 +655,13 @@ mod tests {
 
         let watcher = DirWatcher::start(tmp.path.clone()).expect("watcher should start on Windows");
 
-        // VCS and build/dependency directories are excluded so heavy builds do
-        // not flood MAX_DIRTY_PATHS.
+        // The watcher conservatively passes all non-VCS changes to index reconciliation.
         std::fs::write(tmp.path.join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
-        std::fs::write(tmp.path.join("node_modules").join("pkg.js"), "module.exports = 1;").unwrap();
+        std::fs::write(
+            tmp.path.join("node_modules").join("pkg.js"),
+            "module.exports = 1;",
+        )
+        .unwrap();
         std::fs::write(tmp.path.join("target").join("build.log"), "ok").unwrap();
 
         // Write a real source file.
@@ -621,21 +669,21 @@ mod tests {
         std::fs::write(&tracked, "pub fn alpha() {}\n").unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut saw_tracked = false;
-        while Instant::now() < deadline && !saw_tracked {
+        let mut pending = vec![
+            tracked,
+            tmp.path.join("target/build.log"),
+            tmp.path.join("node_modules/pkg.js"),
+        ];
+        while Instant::now() < deadline && !pending.is_empty() {
             for path in watcher.drain().dirty_paths {
                 assert!(!path.starts_with(tmp.path.join(".git")));
-                assert!(!path.starts_with(tmp.path.join("node_modules")));
-                assert!(!path.starts_with(tmp.path.join("target")));
-                if path == tracked {
-                    saw_tracked = true;
-                }
+                pending.retain(|expected| expected != &path);
             }
-            if !saw_tracked {
+            if !pending.is_empty() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        assert!(saw_tracked, "missing notification for {tracked:?}");
+        assert!(pending.is_empty(), "missing notifications for {pending:?}");
 
         // Verify clean, fast Drop (no hanging thread).
         let drop_start = Instant::now();
@@ -652,10 +700,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_watcher_returns_none_for_missing_dir() {
-        let missing = std::env::temp_dir().join(format!(
-            "dsh-forge-watcher-missing-{}",
-            std::process::id()
-        ));
+        let missing =
+            std::env::temp_dir().join(format!("dsh-forge-watcher-missing-{}", std::process::id()));
         assert!(DirWatcher::start(missing).is_none());
     }
 }

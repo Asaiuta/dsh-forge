@@ -3,11 +3,15 @@
 //! These facts describe syntax present in the scanned source. They do not
 //! claim execution counts, final values, resolved dispatch, or runtime behavior.
 
+pub(crate) mod index;
+
+use self::index::NODE_LIMIT;
 use crate::budget::V2Error;
 use crate::bindings::{self, Bindings, Match, Resolver};
 use crate::dsl::{NodeChange, NodeEdit, NodeSelector, SlicePosition, SliceSpec, UnitCallersSpec};
 use crate::edit_v2::EditStep;
 use crate::lang;
+use crate::paths::display_path;
 use crate::symbol::Symbol;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -47,13 +51,6 @@ fn canonical_file(root: &Path, raw: &str) -> Result<PathBuf, V2Error> {
 
 pub fn canonical_file_for_query(root: &Path, raw: &str) -> Result<PathBuf, V2Error> {
     canonical_file(root, raw)
-}
-
-fn display_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 fn source_text<'a>(node: Node<'_>, source: &'a str, cap: usize) -> String {
@@ -204,13 +201,6 @@ fn declaration_name(node: Node<'_>, source: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn flatten_symbols<'a>(symbols: &'a [Symbol], out: &mut Vec<&'a Symbol>) {
-    for symbol in symbols {
-        out.push(symbol);
-        flatten_symbols(&symbol.children, out);
-    }
 }
 
 struct StaticFunction<'tree> {
@@ -528,8 +518,7 @@ pub(crate) fn query_unit(
     });
     let (functions, function_walk_truncated) =
         collect_static_functions(tree.root_node(), &source, deep, short_wanted);
-    let mut flat_symbols = Vec::new();
-    flatten_symbols(&symbols, &mut flat_symbols);
+    let flat_symbols: Vec<_> = Symbol::preorder(symbols).map(|(_, symbol)| symbol).collect();
     let (module_imports, module_exports, module_truncated) = if wanted.is_none() {
         module_edges(tree.root_node(), &source)
     } else {
@@ -561,36 +550,19 @@ pub(crate) fn query_unit(
                     && symbol.start_line as usize == start
             })
             .min_by_key(|symbol| symbol.end_line.saturating_sub(symbol.start_line));
-        let symbol = if let Some(symbol) = qualified {
-            (*symbol).clone()
+        // A unit row only needs the matched name and kind, not a clone of
+        // the entire (potentially deeply nested) symbol subtree.
+        let name = function.name.as_str();
+        let (qualified_name, kind) = if let Some(symbol) = qualified {
+            (symbol.qualified_name.as_str(), symbol.kind.as_str())
+        } else if matches!(node.kind(), "method_definition" | "method_declaration" | "constructor_declaration") {
+            (name, "method")
         } else {
-            Symbol {
-                name: function.name.clone(),
-                qualified_name: function.name.clone(),
-                kind: if matches!(
-                    node.kind(),
-                    "method_definition" | "method_declaration" | "constructor_declaration"
-                ) {
-                    "method".into()
-                } else {
-                    "function".into()
-                },
-                start_line: start as u32,
-                end_line: end as u32,
-                start_offset: node.start_byte() as u32,
-                end_offset: node.end_byte() as u32,
-                children: Vec::new(),
-                comment_start_line: None,
-                comment_start_offset: None,
-                shared_declaration: None,
-                list_member: None,
-            }
+            (name, "function")
         };
         if let Some(wanted) = wanted {
-            let normalized = wanted.replace("::", ".");
-            if symbol.name != wanted
-                && symbol.qualified_name != wanted
-                && symbol.qualified_name.replace("::", ".") != normalized
+            if name != wanted && qualified_name != wanted
+                && qualified_name.replace("::", ".") != wanted.replace("::", ".")
             {
                 continue;
             }
@@ -603,7 +575,7 @@ pub(crate) fn query_unit(
         }).unwrap_or_default();
         let (body, facts_truncated) = syntax_facts(node, &source, deep, snippets);
         let mut row = json!({
-            "path":shown,"name":symbol.name,"qualifiedName":symbol.qualified_name,"kind":symbol.kind,
+            "path":shown,"name":name,"qualifiedName":qualified_name,"kind":kind,
             "startLine":start,"endLine":end,"column":node.start_position().column+1,"params":params,"bindings":body["bindings"],
             "calls":body["calls"],"writes":body["writes"],"returns":body["returns"],
             "revision":revision,"nested":function.nested,
@@ -802,7 +774,6 @@ pub(crate) fn unit_callers(spec: &UnitCallersSpec, root: &str) -> Result<(Value,
     // Normalization can synthesize dots and source_text can append an ellipsis.
     // For ordinary targets the final component must occur verbatim in the file.
     let literal_short = !short.contains(['.', ':', '…']);
-    const NODE_LIMIT: usize = 200_000;
     let owner=normalized_target.split('.').next().unwrap_or(&normalized_target);
     let mut resolver=Resolver::new(root,Some(target_absolute.clone()),&paths);
     let mut limited_bindings=0usize;
@@ -829,7 +800,7 @@ pub(crate) fn unit_callers(spec: &UnitCallersSpec, root: &str) -> Result<(Value,
             matches!(language, "javascript" | "typescript" | "tsx" | "python");
         let js=bindings::is_js(language);
         let imports=if js && !same_file && owner==short && !parsed.partial {
-            Bindings::build(tree.root_node(),source,Path::new(path),owner,&mut resolver)
+            Bindings::build(&parsed,Path::new(path),owner,&mut resolver)
         } else {Bindings::default()};
         limited_bindings += usize::from(imports.incomplete);
         // Renamed and default imports may call the target without ever spelling
@@ -840,7 +811,8 @@ pub(crate) fn unit_callers(spec: &UnitCallersSpec, root: &str) -> Result<(Value,
         }
         let (mut direct_import, mut reexport_import) = (false, false);
         let mut file_calls = Vec::new();
-        let walked_nodes = walk_tree(tree.root_node(), NODE_LIMIT, |node| {
+        let literal = (!imports.has_bindings() && literal_short).then_some(short);
+        let walked_nodes = index::calls(&parsed, language == "python", literal, |node| {
             if supports_import_paths && !js {
                 if let Some((spec, is_reexport)) = static_import_spec(node, &source) {
                     if resolver.modules.python(Path::new(path), &spec).as_ref() == Some(&target_absolute) {
@@ -950,11 +922,7 @@ pub(crate) fn unit_callers(spec: &UnitCallersSpec, root: &str) -> Result<(Value,
     ))
 }
 
-fn property_node<'a>(
-    node: Node<'_>,
-    source: &'a str,
-    wanted: Option<&str>,
-) -> Option<(&'a str, Option<&'a str>)> {
+fn property_field(node: Node<'_>) -> Option<(Node<'_>, &'static str, bool)> {
     let (field, object_field, static_index) = match node.kind() {
         "member_expression" => ("property", "object", false),
         "attribute" => ("attribute", "object", false),
@@ -968,6 +936,15 @@ fn property_node<'a>(
             .filter_map(|i| node.named_child(i))
             .last()
     })?;
+    Some((property, object_field, static_index))
+}
+
+fn property_node<'a>(
+    node: Node<'_>,
+    source: &'a str,
+    wanted: Option<&str>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let (property, object_field, static_index) = property_field(node)?;
     let raw = source
         .get(property.start_byte()..property.end_byte())?
         .trim();
@@ -1077,21 +1054,26 @@ fn destructured_property<'a>(
     Some((property, None, false))
 }
 
-fn matching_key(node: Node<'_>, source: &str, property: &str) -> bool {
-    if matches!(
-        node.kind(),
-        "pair" | "property_assignment" | "field_initializer"
-    ) {
-        return node
-            .child_by_field_name("key")
-            .or_else(|| node.child_by_field_name("name"))
-            .and_then(|key| source.get(key.start_byte()..key.end_byte()))
-            .is_some_and(|key| key.trim().trim_matches(['\'', '"', '`']) == property);
+fn key_field(node: Node<'_>) -> Option<Node<'_>> {
+    if !matches!(node.kind(), "pair" | "property_assignment" | "field_initializer") {
+        return None;
     }
-    false
+    node.child_by_field_name("key").or_else(|| node.child_by_field_name("name"))
 }
 
-fn presence_check(node: Node<'_>, source: &str, property: &str, quoted: &[String; 2]) -> bool {
+fn matching_key(node: Node<'_>, source: &str, property: &str) -> bool {
+    key_field(node)
+        .and_then(|key| source.get(key.byte_range()))
+        .is_some_and(|key| key.trim().trim_matches(['\'', '"', '`']) == property)
+}
+
+#[derive(Clone, Copy)]
+enum PresenceKind {
+    Token,
+    Quoted,
+}
+
+fn presence_kind(node: Node<'_>, source: &str) -> Option<PresenceKind> {
     match node.kind() {
         kind @ ("binary_expression" | "comparison_operator") => {
             let text = source.get(node.byte_range()).unwrap_or("");
@@ -1099,16 +1081,22 @@ fn presence_check(node: Node<'_>, source: &str, property: &str, quoted: &[String
                 || (kind == "binary_expression"
                     && (text.contains("==") || text.contains("!="))
                     && (text.contains("undefined") || text.contains("null")));
-            checks_presence && text
-                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
-                .any(|part| part == property)
+            checks_presence.then_some(PresenceKind::Token)
         }
         kind if call_kind(kind) => {
             let text = source.get(node.byte_range()).unwrap_or("");
-            (text.contains("hasOwn") || text.contains("hasattr"))
-                && quoted.iter().any(|key| text.contains(key))
+            (text.contains("hasOwn") || text.contains("hasattr")).then_some(PresenceKind::Quoted)
         }
-        _ => false,
+        _ => None,
+    }
+}
+
+fn presence_check(kind: PresenceKind, text: &str, property: &str, quoted: &[String; 2]) -> bool {
+    match kind {
+        PresenceKind::Token => text
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+            .any(|part| part == property),
+        PresenceKind::Quoted => quoted.iter().any(|key| text.contains(key)),
     }
 }
 
@@ -1180,7 +1168,11 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
     let entry_source = entry_parsed.source.as_str();
     let (requested_line, entry_offset) = slice_position(spec.position, entry_source)?;
     let mut access: Option<(Node<'_>, &str, Option<&str>)> = None;
-    let entry_walk_complete = walk_tree(entry_parsed.tree.root_node(), 200_000, |node| {
+    let entry_root = entry_parsed.tree.root_node();
+    // Off-position subtrees cannot contain the entry. Keep the original node
+    // accounting when skipping a subtree could change the coverage boundary.
+    let can_prune = entry_root.descendant_count() <= NODE_LIMIT;
+    let entry_walk_complete = walk_tree(entry_root, NODE_LIMIT, |node| {
         let on_position = match entry_offset {
             Some(byte) => node.start_byte() <= byte && node.end_byte() >= byte,
             None => {
@@ -1188,8 +1180,11 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
                 (start..=end).contains(&requested_line)
             }
         };
+        if !on_position {
+            return if can_prune { Visit::Prune } else { Visit::Continue };
+        }
         // Keep the first shortest matching access, including its exact span.
-        if !on_position || access.as_ref().is_some_and(|(best, _, _)| {
+        if access.as_ref().is_some_and(|(best, _, _)| {
             best.byte_range().len() <= node.byte_range().len()
         }) {
             return Visit::Continue;
@@ -1254,7 +1249,6 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
         if !source.contains(&inferred_prop) {
             continue;
         }
-        let tree = &parsed.tree;
         scanned += 1;
         if shown == entry_path {
             entry_partial |= parsed.partial;
@@ -1262,11 +1256,7 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
         if parsed.partial {
             parse_errors += 1;
         }
-        let walked_nodes = walk_tree_with_state(tree.root_node(), 200_000, |node, parent_state| {
-            let own = presence_check(node, source, &inferred_prop, &quoted);
-            let state = (node, own);
-            let (parent, inherited) = parent_state.unzip();
-            let presence = own || inherited.unwrap_or(false);
+        let walked_nodes = index::properties(&parsed, &inferred_prop, &quoted, |node, parent, presence| {
             let (role, object) = if let Some((_, object, is_source)) =
                 destructured_property(node, parent, source, Some(&inferred_prop))
             {
@@ -1278,7 +1268,7 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
             } else {
                 let access = property_node(node, source, Some(&inferred_prop));
                 if access.is_none() && !matching_key(node, source, &inferred_prop) {
-                    return (Visit::Continue, state);
+                    return Visit::Continue;
                 }
                 (property_role(node, parent, source), access.and_then(|(_, object)| object))
             };
@@ -1291,9 +1281,9 @@ pub(crate) fn slice(spec: &SliceSpec, root: &str) -> Result<(Value, String), V2E
                 "text":source_text(node, source, 320),"revision":revision,
                 "entry":is_entry,"evidence":"static_candidate"}));
             if evidence.len() > max_evidence {
-                return (Visit::Stop, state);
+                return Visit::Stop;
             }
-            (Visit::Continue, state)
+            Visit::Continue
         });
         if !walked_nodes && evidence.len() <= max_evidence {
             node_limited += 1;

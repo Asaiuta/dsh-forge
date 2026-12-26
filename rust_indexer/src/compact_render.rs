@@ -1,12 +1,13 @@
 //! Single-source compact model-facing rendering in Rust.
 //!
 //! Query rendering consumes the same revision handles as the SDK and read-dedup.
-//! The original representation remains available for lossless fallback.
+//! Keep the full SDK value independent of the model-facing text.
 
+use crate::budget::V2Error;
 use crate::dsl::QueryStep;
 use crate::revisions::{self, is_sha256};
 use crate::symbols_v2::{OutlineDetail, SymbolSpec, SymbolView};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 fn label(s: &str) -> String {
@@ -26,11 +27,13 @@ fn inline_text(s: &str) -> String {
 }
 
 /// Issue query handles before rendering, without replacing the full CAS revision.
-pub fn attach_rev_handles(value: &mut Value, scope: &str, root: &str) {
+/// Return whether the page's serialized length needs to be recomputed.
+pub fn attach_rev_handles(value: &mut Value, scope: &str, root: &str) -> bool {
     if scope.is_empty() {
-        return;
+        return false;
     }
-    let attach = |row: &mut Value| {
+    let mut attached = false;
+    let mut attach = |row: &mut Value| {
         let (Some(path), Some(revision)) = (
             row.get("path").and_then(Value::as_str),
             row.get("revision").and_then(Value::as_str),
@@ -42,6 +45,7 @@ pub fn attach_rev_handles(value: &mut Value, scope: &str, root: &str) {
         }
         let handle = revisions::issue(scope, root, path, revision);
         row["revHandle"] = Value::String(handle);
+        attached = true;
     };
     if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
         for row in items {
@@ -49,6 +53,7 @@ pub fn attach_rev_handles(value: &mut Value, scope: &str, root: &str) {
         }
     }
     attach(value);
+    attached
 }
 
 fn displayed_rev<'a>(row: &'a Value, revision: &'a str) -> &'a str {
@@ -72,208 +77,7 @@ fn complete_page(value: &Value, source: &Value) -> bool {
         && value["nextOffset"].is_null()
 }
 
-fn render_read(value: &Value, original: &str) -> Option<String> {
-    let rows = value.get("items")?.as_array()?;
-    if rows.is_empty() {
-        return None;
-    }
-    if original.starts_with("[batch ") {
-        let first_nl = original.find('\n')?;
-        let head_raw = &original[..first_nl];
-        let head = if let Some(idx) = head_raw.find(", snapshot=") {
-            if head_raw.ends_with(']') && head_raw.len() - idx == ", snapshot=".len() + 65 {
-                format!("{}]", &head_raw[..idx])
-            } else {
-                head_raw.to_string()
-            }
-        } else {
-            head_raw.to_string()
-        };
-        let rest = &original[first_nl + 1..];
-        let expected_of = |r: &Value| -> Option<String> {
-            if r.get("error").is_some() {
-                return None;
-            }
-            let path = r.get("path")?.as_str()?;
-            let text = r.get("text")?.as_str()?;
-            let rev = r.get("revision")?.as_str()?;
-            if !is_sha256(rev) {
-                return None;
-            }
-            let start = r.get("startLine")?.as_u64()?;
-            let end = r.get("endLine")?.as_u64()?;
-            let offset = r.get("offset")?.as_u64()?;
-            let byte_end = r.get("end")?.as_u64()?;
-            let total = r.get("total")?.as_u64()?;
-            Some(format!(
-                "{path} L{start}-{end} [{offset}:{byte_end}/{total}]\n[revision={rev}]\n{text}"
-            ))
-        };
-        let mut out_parts = Vec::with_capacity(rows.len());
-        let mut pos = 0usize;
-        let mut shortened_any = false;
-        for (i, r) in rows.iter().enumerate() {
-            if let Some(exp) = expected_of(r) {
-                if !rest[pos..].starts_with(&exp) {
-                    return None;
-                }
-                pos += exp.len();
-                if i + 1 < rows.len() {
-                    if !rest[pos..].starts_with('\n') {
-                        return None;
-                    }
-                    pos += 1;
-                }
-                let path = r["path"].as_str()?;
-                let rev = r["revision"].as_str()?;
-                let text = r["text"].as_str()?;
-                let start = r["startLine"].as_u64()?;
-                let end = r["endLine"].as_u64()?;
-                let offset = r["offset"].as_u64()?;
-                let byte_end = r["end"].as_u64()?;
-                let total = r["total"].as_u64()?;
-                let range = if r["complete"] == true && offset == 0 {
-                    String::new()
-                } else {
-                    format!(" [{offset}:{byte_end}/{total}]")
-                };
-                let short = displayed_rev(r, rev);
-                out_parts.push(format!(
-                    "{} L{start}-{end}{range} revision={short}\n{text}",
-                    label(path)
-                ));
-                shortened_any = true;
-                continue;
-            }
-            let path = r.get("path").and_then(Value::as_str)?;
-            if r.get("error").is_none() || !rest[pos..].starts_with(&format!("{path}\n")) {
-                return None;
-            }
-            if i + 1 == rows.len() {
-                out_parts.push(rest[pos..].to_string());
-                pos = rest.len();
-                continue;
-            }
-            let next = &rows[i + 1];
-            let needle = if let Some(next_exp) = expected_of(next) {
-                format!("\n{next_exp}")
-            } else {
-                let np = next.get("path")?.as_str()?;
-                format!("\n{np}\n")
-            };
-            let search_from = pos + path.len() + 1;
-            let rel_idx = rest.get(search_from..)?.find(&needle)?;
-            let next_idx = search_from + rel_idx;
-            out_parts.push(rest[pos..next_idx].to_string());
-            pos = next_idx + 1;
-        }
-        if pos != rest.len() || !shortened_any {
-            return None;
-        }
-        let mut all = Vec::with_capacity(out_parts.len() + 1);
-        all.push(head);
-        all.extend(out_parts);
-        return Some(all.join("\n"));
-    }
-
-    if rows.len() != 1 {
-        return None;
-    }
-    let r = &rows[0];
-    if r.get("error").is_some() {
-        return None;
-    }
-    let path = r.get("path")?.as_str()?;
-    let text = r.get("text")?.as_str()?;
-    let rev = r.get("revision")?.as_str()?;
-    if !is_sha256(rev) {
-        return None;
-    }
-    let suffix = format!("[revision={rev}]");
-    if !original.ends_with(&suffix) {
-        return None;
-    }
-    let short = displayed_rev(r, rev);
-    if let (Some(start), Some(end), Some(file_lines)) = (
-        r.get("startLine").and_then(Value::as_u64),
-        r.get("endLine").and_then(Value::as_u64),
-        r.get("fileLines").and_then(Value::as_u64),
-    ) {
-        let range = format!("{start}-{end}");
-        let numbered: String = text
-            .split('\n')
-            .enumerate()
-            .map(|(i, s)| format!("{}: {s}", start + i as u64))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let prefix = format!("<path>{path}</path>\n<type>file</type>\n<content>\n{numbered}\n\n");
-        let tail = format!("\n</content>\n{suffix}");
-        if original.starts_with(&prefix) && original.ends_with(&tail) {
-            let middle = &original[prefix.len()..original.len() - tail.len()];
-            if !middle.contains("</content>") {
-                let sym = r.get("symbol").and_then(Value::as_str);
-                let name = match sym {
-                    Some(s) => format!("{}#{}", label(path), label(s)),
-                    None => label(path),
-                };
-                let eof = r["eof"] == true;
-                let notes_empty = value
-                    .get("notes")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty);
-                let is_complete_clean = value["complete"] == true
-                    && r["complete"] == true
-                    && notes_empty
-                    && value["nextCursor"].is_null()
-                    && r["nextCursor"].is_null()
-                    && value["nextOffset"].is_null()
-                    && r["nextOffset"].is_null()
-                    && value["displayTruncated"] != true
-                    && r["displayTruncated"] != true
-                    && r["capped"] != true;
-                let footer = match sym {
-                    Some(s) => format!("(Symbol {s}: lines {range} of {file_lines}.)"),
-                    None if eof => format!("(End of file - total {file_lines} lines)"),
-                    None => format!("(Requested lines {range} of {file_lines}.)"),
-                };
-                if is_complete_clean && middle == footer {
-                    let eof_tag = if eof { " EOF" } else { "" };
-                    return Some(format!(
-                        "{name} L{range}/{file_lines}{eof_tag} [revision={short}]\n<content>\n{numbered}\n</content>"
-                    ));
-                }
-                let mut tags = Vec::new();
-                if eof {
-                    tags.push("EOF".to_string());
-                }
-                if let Some(off) = value.get("nextOffset").and_then(Value::as_u64) {
-                    tags.push(format!("nextOffset={off}"));
-                }
-                if let Some(cur) = value.get("nextCursor").and_then(Value::as_str) {
-                    tags.push(format!("nextCursor={cur}"));
-                }
-                if r["capped"] == true
-                    || value["displayTruncated"] == true
-                    || r["displayTruncated"] == true
-                {
-                    tags.push("[truncated]".to_string());
-                }
-                let tag_str = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", tags.join(" "))
-                };
-                return Some(format!(
-                    "{name} L{range}/{file_lines}{tag_str} [revision={short}]\n<content>\n{numbered}\n</content>\n{middle}"
-                ));
-            }
-        }
-    }
-    Some(format!(
-        "{}[revision={short}]",
-        &original[..original.len() - suffix.len()]
-    ))
-}
+pub(crate) mod read;
 
 fn push_context_line(ctx: &Value, out: &mut Vec<String>, shown: &mut HashMap<u64, String>) {
     let Some(cl) = ctx.get("line").and_then(Value::as_u64) else {
@@ -1097,7 +901,7 @@ fn render_traversal(value: &Value, source: &Value) -> Option<String> {
 fn render_table(value: &Value, steps: &[QueryStep]) -> Option<String> {
     let rows = value.get("items")?.as_array()?;
     let sources = value.get("sources")?.as_array()?;
-    let source = sources.first()?;
+    let source = sources.first().unwrap_or(&Value::Null);
     let direct_count = steps.len() == 2
         && matches!(steps[1], QueryStep::Count)
         && sources.len() == 1
@@ -1138,6 +942,10 @@ fn render_table(value: &Value, steps: &[QueryStep]) -> Option<String> {
             || s["complete"] == false
             || !s["nextCursor"].is_null()
             || !s["nextOffset"].is_null()
+            || !s["nextCharOffset"].is_null()
+            || s["successComplete"] == false
+            || s["coverage"]["scanComplete"] == false
+            || s["coverage"]["heuristic"] == true
             || s["displayTruncated"] == true
             || s["truncated"] == true
             || s["bridgeFactsTruncated"] == true
@@ -1193,6 +1001,7 @@ fn render_table(value: &Value, steps: &[QueryStep]) -> Option<String> {
     }
 
     let mut lines = Vec::new();
+    let mut object_rows = false;
     let first_keys: Vec<String> = rows
         .first()
         .and_then(Value::as_object)
@@ -1307,6 +1116,8 @@ fn render_table(value: &Value, steps: &[QueryStep]) -> Option<String> {
             lines.push(serde_json::to_string(&vals).ok()?);
         }
     } else {
+        // Heterogeneous rows must preserve missing vs null fields and nested values.
+        object_rows = !rows.is_empty();
         for r in rows {
             lines.push(r.to_string());
         }
@@ -1322,108 +1133,91 @@ fn render_table(value: &Value, steps: &[QueryStep]) -> Option<String> {
             uniq_flags.push(f);
         }
     }
-    lines.push(format!(
-        "[{} rows · {}]",
-        value["count"],
-        uniq_flags.join(" · ")
-    ));
+    let receipt = format!("[{} rows · {}]", rows.len(), uniq_flags.join(" · "));
+    if object_rows {
+        lines.insert(0, receipt);
+    } else {
+        lines.push(receipt);
+    }
     lines.extend(notes);
     Some(lines.join("\n"))
 }
 
 /// Group consecutive rows that share identical `path`/`revision`/`evidence`
 /// metadata when falling back to JSON rendering.
-fn group_json_rows(value: &Value, original: &str) -> String {
-    let Some(obj) = value.as_object() else {
-        return original.to_string();
-    };
-    let Some(items) = obj.get("items").and_then(Value::as_array) else {
-        return original.to_string();
-    };
-    if !original.starts_with('{')
-        || items.len() < 2
-        || obj.contains_key("common")
-        || obj.contains_key("groups")
-    {
-        return original.to_string();
-    }
+fn group_json_rows(value: &Value, original_len: usize) -> Option<String> {
     const SHARED: [&str; 3] = ["path", "revision", "evidence"];
-    let mut groups: Vec<(Map<String, Value>, Vec<Value>)> = Vec::new();
-    for row in items {
-        let Some(ro) = row.as_object() else {
-            return original.to_string();
-        };
-        if ro.get("path").and_then(Value::as_str).is_none() {
-            return original.to_string();
-        }
+    let obj = value.as_object()?;
+    let items = obj.get("items")?.as_array()?;
+    if items.len() < 2 || obj.contains_key("common") || obj.contains_key("groups") {
+        return None;
+    }
+    // Most pages have distinct paths. Check for a run before copying any row fields.
+    let same_group = |a: &Value, b: &Value| SHARED.iter().all(|key| a.get(*key) == b.get(*key));
+    if !items.windows(2).any(|pair| same_group(&pair[0], &pair[1])) {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for rows in items.chunk_by(same_group) {
+        let first = rows[0].as_object()?;
+        first.get("path")?.as_str()?;
         let mut common = Map::new();
         for key in SHARED {
-            if let Some(v) = ro.get(key) {
-                let Some(s) = v.as_str() else {
-                    return original.to_string();
-                };
-                common.insert(key.to_string(), Value::String(s.to_string()));
+            if let Some(v) = first.get(key) {
+                common.insert(key.to_owned(), Value::String(v.as_str()?.to_owned()));
             }
         }
-        let mut fields = Map::new();
-        for (k, v) in ro {
-            if !SHARED.contains(&k.as_str()) {
-                fields.insert(k.clone(), v.clone());
+        let mut fields = Vec::with_capacity(rows.len());
+        for row in rows {
+            let row = row.as_object()?;
+            if row.len() == common.len() {
+                return None;
             }
+            let rest = row
+                .iter()
+                .filter(|(key, _)| !SHARED.contains(&key.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            fields.push(Value::Object(rest));
         }
-        if fields.is_empty() {
-            return original.to_string();
-        }
-        if let Some((last_common, last_items)) = groups.last_mut() {
-            if *last_common == common {
-                last_items.push(Value::Object(fields));
-                continue;
-            }
-        }
-        groups.push((common, vec![Value::Object(fields)]));
+        groups.push((Value::Object(common), Value::Array(fields)));
     }
-    if groups.len() == items.len() {
-        return original.to_string();
-    }
-    let mut page = obj.clone();
-    page.remove("items");
+    let mut page: Map<String, Value> = obj
+        .iter()
+        .filter(|(key, _)| key.as_str() != "items")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if groups.len() == 1 {
-        let (common, gitems) = groups.into_iter().next().unwrap();
-        page.insert("common".into(), Value::Object(common));
-        page.insert("items".into(), Value::Array(gitems));
+        let (common, items) = groups.pop()?;
+        page.insert("common".into(), common);
+        page.insert("items".into(), items);
     } else {
-        let gval: Vec<Value> = groups
-            .into_iter()
-            .map(|(common, gitems)| json!({ "common": common, "items": gitems }))
-            .collect();
-        page.insert("groups".into(), Value::Array(gval));
+        let groups = groups.into_iter().map(|(common, items)| {
+            Value::Object(Map::from_iter([
+                ("common".into(), common),
+                ("items".into(), items),
+            ]))
+        });
+        page.insert("groups".into(), Value::Array(groups.collect()));
     }
     let compact = Value::Object(page).to_string();
-    if compact.len() + 48 < original.len() {
-        compact
-    } else {
-        original.to_string()
-    }
+    (compact.len() + 48 < original_len).then_some(compact)
 }
 
-/// Produce the final compact model-facing string for any `forge_query` result.
-pub fn render_query(steps: &[QueryStep], value: &Value, original: String) -> String {
-    let sources = value.get("sources").and_then(Value::as_array);
-    let (Some(sources), Some(_items)) = (sources, value.get("items").and_then(Value::as_array))
-    else {
-        return original;
-    };
-    if sources.is_empty() {
-        return original;
-    }
-    let first = &sources[0];
-    let last = sources.last().unwrap();
+/// Single-step reads use their own display data and never enter this pipeline.
+fn compact_query(
+    steps: &[QueryStep],
+    value: &Value,
+    original_len: usize,
+) -> Option<String> {
+    let sources = value.get("sources")?.as_array()?;
+    value.get("items")?.as_array()?;
+    let first = sources.first()?;
+    let last = sources.last()?;
     let first_op = first.get("op").and_then(Value::as_str).unwrap_or("");
     let last_op = last.get("op").and_then(Value::as_str).unwrap_or("");
 
-    let candidate = if steps.len() == 1 && first_op == "read" {
-        render_read(value, &original)
-    } else if steps.len() == 1 && first_op == "stat" {
+    let candidate = if steps.len() == 1 && first_op == "stat" {
         render_stat(value)
     } else if steps.len() == 1 && first_op == "diagnostics" {
         render_diagnostics(value)
@@ -1437,7 +1231,8 @@ pub fn render_query(steps: &[QueryStep], value: &Value, original: String) -> Str
         render_traversal(value, last)
     } else if let Some(QueryStep::Outline { detail, .. } | QueryStep::Symbols(SymbolSpec {
         view: SymbolView::Outline { detail, .. }, ..
-    })) = steps.last() {
+    })) = steps.last()
+    {
         render_outline(value, *detail == OutlineDetail::Full)
     } else if steps.len() == 1 && matches!(first_op, "symbols" | "refs") {
         render_symbols(value, first)
@@ -1489,12 +1284,34 @@ pub fn render_query(steps: &[QueryStep], value: &Value, original: String) -> Str
         None
     };
 
-    if let Some(compact) = candidate {
-        if compact.len() < original.len() {
-            return compact;
-        }
+    if let Some(compact) = candidate.filter(|text| text.len() < original_len) {
+        return Some(compact);
     }
-    group_json_rows(value, &original)
+    group_json_rows(value, original_len)
+}
+
+/// Keep the existing JSON receipt for paged outline projections: callers use
+/// its coverage and continuation together. Ordinary projections and mixed
+/// sources always have a native table/row representation, even for zero rows.
+pub fn render_query_lazy(
+    steps: &[QueryStep],
+    value: &Value,
+    original_len: usize,
+    materialize: impl FnOnce() -> Result<String, V2Error>,
+) -> Result<String, V2Error> {
+    if let Some(compact) = compact_query(steps, value, original_len) {
+        return Ok(compact);
+    }
+    if value["complete"] == false
+        && value["sources"][0]["op"] == "outline"
+        && !value["sources"][0]["nextCursor"].is_null()
+        && matches!(steps.last(), Some(QueryStep::Project(_)))
+    {
+        return materialize();
+    }
+    render_table(value, steps).ok_or_else(|| {
+        V2Error::eio("query result lacks rows or sources", "retry the query")
+    })
 }
 
 fn render_preview(
@@ -1860,6 +1677,7 @@ fn format_iso_millis(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn iso_millis_formats_epoch_and_modern_dates() {
@@ -1882,12 +1700,96 @@ mod tests {
             ]
         });
         let original = page.clone();
-        attach_rev_handles(&mut page, "", "/repo");
+        assert!(!attach_rev_handles(&mut page, "", "/repo"));
         assert_eq!(page, original);
-        attach_rev_handles(&mut page, "compact-page:test", "/repo");
+        assert!(attach_rev_handles(&mut page, "compact-page:test", "/repo"));
         let handle = page.as_object_mut().unwrap().remove("revHandle").unwrap();
         assert_eq!(page["items"][0].as_object_mut().unwrap().remove("revHandle"), Some(handle));
         assert_eq!(page, original);
+    }
+
+    #[test]
+    fn lazy_render_skips_json_materialization_for_a_short_candidate() {
+        use std::cell::Cell;
+
+        let value = json!({
+            "items": [{ "path": "src/a.ts", "exists": true, "bytes": 42, "revision": "absent", "readonly": false }],
+            "count": 1,
+            "complete": true,
+            "notes": [],
+            "sources": [{ "op": "stat" }]
+        });
+        let steps = crate::dsl::parse_query(r#"stat("src/a.ts")"#).unwrap();
+        let called = Cell::new(false);
+        let bytes = crate::budget::try_json_bytes(&value).unwrap();
+        let out = render_query_lazy(&steps, &value, bytes, || {
+            called.set(true);
+            Ok(value.to_string())
+        })
+        .unwrap();
+        assert_eq!(out, "src/a.ts exists=true bytes=42 revision=absent");
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn ordinary_projections_and_mixed_rows_never_materialize_the_page() {
+        let steps = crate::dsl::parse_query(r#"stat("src/a.ts") | project(path)"#).unwrap();
+        for rows in [json!([]), json!([{"path":"src/a.ts"}]),
+            json!([{"a":null},{"b":[1,"中"]}]), json!([{"a":1},{"a":2}])] {
+            let value = json!({"items":rows,"count":rows.as_array().unwrap().len(),
+                "complete":true,"sources":[{"op":"stat"}],"notes":["kept"]});
+            let rendered = render_query_lazy(&steps, &value, crate::budget::json_bytes(&value), || {
+                panic!("must not materialize a full query page")
+            }).unwrap();
+            assert!(rendered.contains("complete") && rendered.ends_with("kept"));
+            assert!(!rendered.contains("\"items\""));
+            if rows[0].get("a").is_some_and(Value::is_null) {
+                assert!(rendered.contains(r#"{"a":null}"#) && rendered.contains(r#"{"b":[1,"中"]}"#));
+            }
+        }
+    }
+
+    #[test]
+    fn paged_outline_projection_preserves_its_json_receipt() {
+        let value = json!({
+            "items": [{"name": "foo"}], "count":1, "complete":false,
+            "sources": [{"op":"outline", "nextCursor":"c1"}]
+        });
+        let steps = crate::dsl::parse_query(r#"outline("src/a.ts") | project(name)"#).unwrap();
+        let expected = value.to_string();
+        let out = render_query_lazy(&steps, &value, expected.len(), || Ok(expected.clone())).unwrap();
+        assert_eq!(out, expected);
+        let error = render_query_lazy(&steps, &value, expected.len(), || {
+            Err(V2Error::eio("render failed", "retry"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "EIO");
+        assert_eq!(error.message, "render failed");
+    }
+
+    #[test]
+    fn grouped_json_requires_more_than_48_bytes_saved() {
+        let steps = crate::dsl::parse_query(r#"read("a.ts") | project(path, text)"#).unwrap();
+        for savings in [48, 49] {
+            let path = format!("名{}", "x".repeat(savings - 2));
+            let rows = json!([{"text": "一\n"}, {"text": "🙂\t\""}]);
+            let value = json!({
+                "items": [{"path": path, "text": rows[0]["text"]}, {"path": path, "text": rows[1]["text"]}],
+                "sources": [{"op": "read"}]
+            });
+            let grouped = json!({"common": {"path": path}, "items": rows, "sources": value["sources"]});
+            let original = value.to_string();
+            let compact = grouped.to_string();
+            let bytes = crate::budget::try_json_bytes(&value).unwrap();
+            assert_eq!(bytes, original.len());
+            assert_eq!(bytes - compact.len(), savings);
+            let out = render_query_lazy(&steps, &value, bytes, || panic!("full page")).unwrap();
+            if savings == 48 {
+                assert!(out.starts_with(r#"["path","text"]"#));
+            } else {
+                assert_eq!(out, compact);
+            }
+        }
     }
 
     #[test]
@@ -1907,7 +1809,7 @@ mod tests {
         assert_eq!(revisions::resolve(scope, "/repo", "src/a.ts", handle).unwrap(), digest);
         // A rendering pass must not issue a second handle or revive a disposed scope.
         revisions::forget(scope);
-        let out = render_query(&steps, &value, value.to_string());
+        let out = render_query_lazy(&steps, &value, crate::budget::json_bytes(&value), || panic!("full page")).unwrap();
         assert_eq!(out, format!("src/a.ts exists=true bytes=42 revision={handle}"));
         assert!(!out.contains(&digest));
         assert_eq!(value["items"][0]["revision"], digest);

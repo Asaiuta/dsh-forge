@@ -17,7 +17,7 @@ pub fn ok_response(id: &Value, rendered: String, value: Value) -> Value {
     let mut out = Map::new();
     out.insert("v".into(), json!(2));
     out.insert("id".into(), id.clone());
-    out.insert("rendered".into(), json!(rendered));
+    out.insert("rendered".into(), Value::String(rendered));
     out.insert("value".into(), value);
     Value::Object(out)
 }
@@ -121,6 +121,15 @@ impl Drop for CursorStore {
 }
 
 impl CursorStore {
+    /// Create root handles together; pending transactions never implement Clone.
+    pub(crate) fn for_workers(count: usize) -> impl Iterator<Item = Self> {
+        let directory = Arc::new(Mutex::new(Directory::default()));
+        (0..count).map(move |_| Self {
+            directory: Arc::clone(&directory),
+            page: None,
+        })
+    }
+
     /// A cursor-free job must never mint a private successor or retry on another lane.
     pub fn require(store: Option<&mut Self>) -> Result<&mut Self, V2Error> {
         store.ok_or_else(|| {
@@ -207,6 +216,16 @@ impl CursorStore {
             directory.publish(&mut immediate)?;
         }
         Ok(id)
+    }
+
+    /// Inspect immutable routing data only. No reservation, consumption or TTL
+    /// extension: execution must still win the normal single-use `take`.
+    pub(crate) fn inspect_plan(&self, root: &str, id: &str) -> Option<Arc<Value>> {
+        let key = crate::ops::plan_key(root);
+        let directory = self.directory.lock().unwrap();
+        directory.entries.iter()
+            .find(|entry| entry.id == id && entry.key == key)
+            .map(|entry| Arc::clone(&entry.payload))
     }
 
     pub fn take(&mut self, id: &str, key: &str) -> Result<Arc<Value>, V2Error> {

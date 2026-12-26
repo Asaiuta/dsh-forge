@@ -169,7 +169,7 @@ pub fn resolve(req: &Value, workspace_root: &str) -> Result<ReplacementPlan, V2E
         scope.parent().unwrap_or(root)
     };
     let compiled = crate::search_v2::glob_filters(&filters(req)?)?;
-    let walker = crate::search_v2::workspace_walk(&scope, |_| true).build();
+    let walker = crate::walk::builder(&scope, |_| true).build();
     let mut files = Vec::new();
     let mut matched = 0usize;
     let mut binary = 0usize;
@@ -190,12 +190,7 @@ pub fn resolve(req: &Value, workspace_root: &str) -> Result<ReplacementPlan, V2E
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        let relative = entry
-            .path()
-            .strip_prefix(filter_root)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = crate::paths::display_path(filter_root, entry.path());
         if !crate::search_v2::glob_keeps(&compiled, &relative, entry.path()) {
             continue;
         }

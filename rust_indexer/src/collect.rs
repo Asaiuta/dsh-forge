@@ -21,6 +21,8 @@ use tree_sitter::Node;
 
 const MAX_SYNTAX_ERROR_SITES: usize = 2_048;
 const MAX_SYNTAX_ERROR_HASH_BYTES: usize = 16 * 1024 * 1024;
+// Bound the nested output (qualified names and recursive Symbol drop), not AST depth.
+const MAX_SYMBOL_DEPTH: usize = 1_500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SyntaxErrorSignature {
@@ -523,7 +525,7 @@ impl Utf16Map {
             Ok(i) => self.checkpoints[i].0 as usize,
             Err(0) => utf16 as usize,
             Err(i) => {
-                let (b,u) = self.checkpoints[i-1];
+                let (b, u) = self.checkpoints[i - 1];
                 (b + (utf16 - u)) as usize
             }
         }
@@ -582,6 +584,28 @@ pub struct Collector<'a> {
     map: &'a Utf16Map,
 }
 
+// Non-JS declarations can emit multiple owners per node (Lua bindings), or
+// interleave a nested type and declarators (C/C++). Keep each pending owner
+// by index so completing a child never changes a sibling's position.
+enum Task<'tree> {
+    Visit(Node<'tree>, Option<Node<'tree>>),
+    Children(Node<'tree>, usize),
+    Enter {
+        node: Node<'tree>,
+        slot: usize,
+        prefix: Option<String>,
+        scope: Scope,
+    },
+    Finish,
+    Declarator {
+        node: Node<'tree>,
+        parent: Option<Node<'tree>>,
+        name: String,
+        kind: &'static str,
+        shared: bool,
+    },
+}
+
 impl<'a> Collector<'a> {
     pub fn extract_file(
         path: &std::path::Path,
@@ -609,6 +633,7 @@ impl<'a> Collector<'a> {
     /// Extract from a syntax tree the caller already parsed, avoiding a second
     /// parse when a query needs both symbol boundaries and detailed syntax.
     pub fn extract_root(src: &'a str, lang: &'static str, root: Node<'_>) -> (Vec<Symbol>, bool) {
+        let has_error = root.has_error();
         let map = Utf16Map::new(src);
         let mut c = Collector {
             out: Vec::new(),
@@ -618,9 +643,12 @@ impl<'a> Collector<'a> {
             src,
             map: &map,
         };
-        let has_error = root.has_error();
-        c.collect(root, None, None, Scope::Module);
-        (c.out, has_error)
+        let partial = if is_js(lang) {
+            c.collect_js(root)
+        } else {
+            c.collect(root)
+        };
+        (c.out, has_error || partial)
     }
 
     /// Emit a symbol and return its slot in `out` (so callers can attach
@@ -664,30 +692,270 @@ impl<'a> Collector<'a> {
         self.out.len() - 1
     }
 
-    /// Run a fresh collector over `node`'s children, qualified by `prefix`.
-    fn children_of(&self, node: Node, prefix: &str, scope: Scope) -> Vec<Symbol> {
-        self.children_of_opt(node, Some(prefix), scope)
+    /// Each frame resumes at the next sibling, keeping traversal space bounded by
+    /// depth even for very wide arrays. Carry parents instead of looking them up
+    /// from the tree root. A scope owns exactly one emitted symbol's children.
+    fn collect_js(&mut self, root: Node<'_>) -> bool {
+        #[derive(Clone, Copy)]
+        struct Declaration<'tree> {
+            parent: Option<Node<'tree>>,
+            shared: bool,
+        }
+        enum Work<'tree> {
+            Root,
+            Children {
+                parent: Node<'tree>,
+                next: usize,
+                declaration: Option<Declaration<'tree>>,
+            },
+            Finish,
+        }
+
+        let mut partial = false;
+        let mut work = vec![Work::Root];
+        let mut scopes: Vec<(Scope, Vec<Symbol>)> = Vec::new();
+        while let Some(item) = work.pop() {
+            let (node, parent, declaration) = match item {
+                Work::Root => (root, None, None),
+                Work::Children {
+                    parent,
+                    next,
+                    declaration,
+                } => {
+                    let Some(node) = parent.child(next) else {
+                        continue;
+                    };
+                    if next + 1 < parent.child_count() {
+                        work.push(Work::Children {
+                            parent,
+                            next: next + 1,
+                            declaration,
+                        });
+                    }
+                    // Anonymous leaves (punctuation and keywords) have no symbols.
+                    if !node.is_named() && node.child_count() == 0 {
+                        continue;
+                    }
+                    (node, Some(parent), declaration)
+                }
+                Work::Finish => {
+                    let (_, mut outer) = scopes.pop().unwrap();
+                    outer.last_mut().unwrap().children = std::mem::take(&mut self.out);
+                    self.out = outer;
+                    continue;
+                }
+            };
+            let (scope, prefix) = scopes
+                .last()
+                .map_or((Scope::Module, None), |(scope, outer)| {
+                    (*scope, Some(outer.last().unwrap().qualified_name.as_str()))
+                });
+            let kind = node.kind();
+            let mut bindings = None;
+            let (children_of, child_scope) = if let Some(declaration) = declaration {
+                if kind != "variable_declarator" {
+                    continue;
+                }
+                let value = node.child_by_field_name("value");
+                let callable = value.is_some_and(|v| {
+                    matches!(
+                        v.kind(),
+                        "arrow_function"
+                            | "function_expression"
+                            | "function"
+                            | "generator_function"
+                    )
+                });
+                let name = node
+                    .child_by_field_name("name")
+                    .filter(|t| t.kind() == "identifier" && (callable || scope != Scope::Function));
+                if let Some(name) = name {
+                    let kind = if callable {
+                        "function"
+                    } else if value.is_some_and(|v| v.kind() == "object") {
+                        "object"
+                    } else {
+                        "variable"
+                    };
+                    let slot = self.emit(
+                        parent.unwrap(),
+                        text_of(name, self.src),
+                        kind,
+                        prefix,
+                        declaration.parent,
+                    );
+                    if declaration.shared {
+                        self.out[slot].start_offset = self.u16(node.start_byte());
+                        self.out[slot].end_offset = self.u16(node.end_byte());
+                        self.out[slot].shared_declaration = Some(true);
+                    }
+                    (
+                        value,
+                        Some(if callable {
+                            Scope::Function
+                        } else {
+                            Scope::Class
+                        }),
+                    )
+                } else if scope == Scope::Function {
+                    // Locals may contain methods or inline types. Only this declarator
+                    // is transparent; callable siblings own their own descendants.
+                    (Some(node), None)
+                } else {
+                    continue;
+                }
+            } else if matches!(kind, "lexical_declaration" | "variable_declaration") {
+                let shared = (0..node.child_count())
+                    .filter_map(|i| node.child(i))
+                    .filter(|n| n.kind() == "variable_declarator")
+                    .nth(1)
+                    .is_some();
+                bindings = Some(Declaration { parent, shared });
+                (Some(node), None)
+            } else if kind == "pair" {
+                let Some(key) = node
+                    .child_by_field_name("key")
+                    .filter(|key| key.kind() == "property_identifier")
+                else {
+                    continue;
+                };
+                let value = node.child_by_field_name("value");
+                let callable = value.is_some_and(|v| {
+                    matches!(
+                        v.kind(),
+                        "arrow_function" | "function_expression" | "function"
+                    )
+                });
+                let kind = if callable {
+                    "method"
+                } else if value.is_some_and(|v| v.kind() == "object") {
+                    "object"
+                } else {
+                    "field"
+                };
+                self.emit(node, text_of(key, self.src), kind, prefix, parent);
+                (
+                    value,
+                    Some(if callable {
+                        Scope::Function
+                    } else {
+                        Scope::Class
+                    }),
+                )
+            } else if let Some((base, name)) = declaration_kind(self.spec, kind)
+                .and_then(|base| name_of(node, self.spec, self.src).map(|name| (base, name)))
+            {
+                let kind = if matches!(kind, "public_field_definition" | "field_definition")
+                    && node.child_by_field_name("value").is_some_and(|v| {
+                        matches!(
+                            v.kind(),
+                            "arrow_function" | "function_expression" | "generator_function"
+                        )
+                    }) {
+                    "method"
+                } else {
+                    base
+                };
+                self.emit(node, name, kind, prefix, parent);
+                let scope = if is_container_kind(kind) {
+                    Scope::Class
+                } else if is_callable_kind(kind) {
+                    Scope::Function
+                } else {
+                    Scope::Module
+                };
+                (Some(node), Some(scope))
+            } else {
+                (Some(node), None)
+            };
+            if child_scope.is_some() && scopes.len() >= MAX_SYMBOL_DEPTH {
+                self.out.pop();
+                partial = true;
+                continue;
+            }
+            let Some(parent) = children_of.filter(|n| n.child_count() != 0) else {
+                continue;
+            };
+            if let Some(child_scope) = child_scope {
+                scopes.push((child_scope, std::mem::take(&mut self.out)));
+                work.push(Work::Finish);
+            }
+            work.push(Work::Children {
+                parent,
+                next: 0,
+                declaration: bindings,
+            });
+        }
+        partial
     }
 
-    /// As `children_of`, but keeps a null prefix null (Rust impl without a
-    /// target type, matching ast.ts's `implPrefix` which can be null).
-    fn children_of_opt(&self, node: Node, prefix: Option<&str>, scope: Scope) -> Vec<Symbol> {
-        let mut inner = Collector {
-            out: Vec::new(),
-            spec: self.spec,
-            lang: self.lang,
-            sep: self.sep,
-            src: self.src,
-            map: self.map,
-        };
-        // Index-based walk: materializing a Vec per node is a large allocation
-        // cost on the hottest path (every node of every file).
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                inner.collect(child, prefix, Some(node), scope);
+    fn collect(&mut self, root: Node<'_>) -> bool {
+        let mut tasks = vec![Task::Visit(root, None)];
+        let mut owners: Vec<(Vec<Symbol>, usize, Option<String>, Scope)> = Vec::new();
+        let mut partial = false;
+        while let Some(task) = tasks.pop() {
+            let (prefix, scope) = owners
+                .last()
+                .map_or((None, Scope::Module), |(_, _, prefix, scope)| {
+                    (prefix.as_deref(), *scope)
+                });
+            let (node, parent) = match task {
+                Task::Visit(node, parent) => (node, parent),
+                Task::Children(parent, index) => {
+                    let Some(node) = parent.child(index) else {
+                        continue;
+                    };
+                    if index + 1 < parent.child_count() {
+                        tasks.push(Task::Children(parent, index + 1));
+                    }
+                    (node, Some(parent))
+                }
+                Task::Enter {
+                    node,
+                    slot,
+                    prefix,
+                    scope,
+                } => {
+                    owners.push((std::mem::take(&mut self.out), slot, prefix, scope));
+                    tasks.push(Task::Finish);
+                    tasks.push(Task::Children(node, 0));
+                    continue;
+                }
+                Task::Finish => {
+                    let (mut outer, slot, ..) = owners.pop().unwrap();
+                    outer[slot].children = std::mem::take(&mut self.out);
+                    self.out = outer;
+                    continue;
+                }
+                Task::Declarator {
+                    node,
+                    parent,
+                    name,
+                    kind,
+                    shared,
+                } => {
+                    if owners.len() >= MAX_SYMBOL_DEPTH {
+                        partial = true;
+                        continue;
+                    }
+                    let slot = self.emit(node, name, kind, prefix, parent);
+                    self.out[slot].shared_declaration = shared.then_some(true);
+                    continue;
+                }
+            };
+            if !node.is_named() && node.child_count() == 0 {
+                continue;
+            }
+            let output_start = self.out.len();
+            let pending_start = tasks.len();
+            self.collect_node(node, prefix, parent, scope, &mut tasks);
+            if owners.len() >= MAX_SYMBOL_DEPTH && self.out.len() > output_start {
+                self.out.truncate(output_start);
+                tasks.truncate(pending_start);
+                partial = true;
             }
         }
-        inner.out
+        partial
     }
 
     /// Byte offset -> UTF-16 code-unit offset (what web-tree-sitter reports).
@@ -695,12 +963,13 @@ impl<'a> Collector<'a> {
         self.map.to_utf16(byte)
     }
 
-    pub fn collect(
+    fn collect_node<'tree>(
         &mut self,
-        node: Node,
+        node: Node<'tree>,
         prefix: Option<&str>,
-        parent: Option<Node>,
+        parent: Option<Node<'tree>>,
         scope: Scope,
+        tasks: &mut Vec<Task<'tree>>,
     ) {
         let k = node.kind();
 
@@ -729,11 +998,11 @@ impl<'a> Collector<'a> {
             let has_specifier_body = kids.iter().any(|c| {
                 c.kind().ends_with("_specifier") && c.child_by_field_name("body").is_some()
             });
-            for child in &kids {
+            for child in kids.iter().rev() {
                 if child.kind().ends_with("_specifier")
                     && child.child_by_field_name("body").is_some()
                 {
-                    self.collect(*child, prefix, Some(node), scope);
+                    tasks.push(Task::Visit(*child, Some(node)));
                 }
                 if !DECLARATOR_KINDS.contains(&child.kind()) {
                     continue;
@@ -760,10 +1029,13 @@ impl<'a> Collector<'a> {
                 } else {
                     "variable"
                 };
-                let slot = self.emit(node, name, kind, prefix, parent);
-                if declarators.len() > 1 || has_specifier_body {
-                    self.out[slot].shared_declaration = Some(true);
-                }
+                tasks.push(Task::Declarator {
+                    node,
+                    parent,
+                    name,
+                    kind,
+                    shared: declarators.len() > 1 || has_specifier_body,
+                });
             }
             return;
         }
@@ -850,24 +1122,23 @@ impl<'a> Collector<'a> {
                     Some("function_definition") => "function",
                     _ => "variable",
                 };
-                let mut children_out = Vec::new();
-                if let Some(v) = value {
-                    let vscope = if is_lua_table(v.kind()) {
-                        Scope::Class
-                    } else {
-                        Scope::Function
-                    };
-                    let qualified = match prefix {
-                        Some(p) => format!("{}{}{}", p, self.sep, name),
-                        None => name.clone(),
-                    };
-                    children_out = self.children_of(v, &qualified, vscope);
-                }
                 let slot = self.emit(node, name, kind, prefix, parent);
                 if targets.len() > 1 {
                     self.out[slot].shared_declaration = Some(true);
                 }
-                self.out[slot].children = children_out;
+                if let Some(node) = value {
+                    let scope = if is_lua_table(node.kind()) {
+                        Scope::Class
+                    } else {
+                        Scope::Function
+                    };
+                    tasks.push(Task::Enter {
+                        node,
+                        slot,
+                        prefix: Some(self.out[slot].qualified_name.clone()),
+                        scope,
+                    });
+                }
             }
             return;
         }
@@ -884,21 +1155,20 @@ impl<'a> Collector<'a> {
                         Some(k) if is_lua_table(k) => "object",
                         _ => "field",
                     };
-                    let qualified = match prefix {
-                        Some(p) => format!("{}{}{}", p, self.sep, text_of(key, self.src)),
-                        None => text_of(key, self.src),
-                    };
-                    let mut children_out = Vec::new();
-                    if let Some(v) = value {
-                        let vscope = if is_lua_table(v.kind()) {
+                    let slot = self.emit(node, text_of(key, self.src), kind, prefix, parent);
+                    if let Some(node) = value {
+                        let scope = if is_lua_table(node.kind()) {
                             Scope::Class
                         } else {
                             Scope::Function
                         };
-                        children_out = self.children_of(v, &qualified, vscope);
+                        tasks.push(Task::Enter {
+                            node,
+                            slot,
+                            prefix: Some(self.out[slot].qualified_name.clone()),
+                            scope,
+                        });
                     }
-                    let slot = self.emit(node, text_of(key, self.src), kind, prefix, parent);
-                    self.out[slot].children = children_out;
                 }
             }
             return;
@@ -943,8 +1213,12 @@ impl<'a> Collector<'a> {
                     }
                 }
                 self.out.push(sym);
-                let inner = self.children_of(node, &qualified, Scope::Class);
-                self.out.last_mut().unwrap().children = inner;
+                tasks.push(Task::Enter {
+                    node,
+                    slot: self.out.len() - 1,
+                    prefix: Some(qualified),
+                    scope: Scope::Class,
+                });
             }
             return;
         }
@@ -961,19 +1235,19 @@ impl<'a> Collector<'a> {
                 None => prefix.map(|p| p.to_string()),
             };
             let label = format!("impl {}", base.unwrap_or_else(|| "?".to_string()));
-            let inner = self.children_of_opt(node, impl_prefix.as_deref(), Scope::Class);
             let slot = self.emit(node, label, "impl", prefix, parent);
-            self.out[slot].children = inner;
+            tasks.push(Task::Enter {
+                node,
+                slot,
+                prefix: impl_prefix,
+                scope: Scope::Class,
+            });
             return;
         }
 
         // --- Wrappers: search children transparently --------------------------
         if is_wrapper(self.spec, k) {
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    self.collect(child, prefix, Some(node), scope);
-                }
-            }
+            tasks.push(Task::Children(node, 0));
             return;
         }
 
@@ -991,11 +1265,7 @@ impl<'a> Collector<'a> {
                 simple = simple.map(|s| s.replace(':', "."));
             }
             let effective_kind: &str =
-                if is_js(self.lang) && matches!(k, "public_field_definition" | "field_definition")
-                    && node.child_by_field_name("value").is_some_and(|v| matches!(v.kind(),
-                        "arrow_function" | "function_expression" | "generator_function")) {
-                    "method"
-                } else if self.lang == "python" && k == "function_definition" && scope == Scope::Class {
+                if self.lang == "python" && k == "function_definition" && scope == Scope::Class {
                     "method"
                 } else if is_c_family(self.lang) && base_kind == "function" && scope == Scope::Class
                 {
@@ -1080,152 +1350,20 @@ impl<'a> Collector<'a> {
                 } else {
                     Scope::Module
                 };
-                let inner = self.children_of(node, &qualified, child_scope);
-                sym.children = inner;
+                let slot = self.out.len();
                 self.out.push(sym);
+                tasks.push(Task::Enter {
+                    node,
+                    slot,
+                    prefix: Some(qualified),
+                    scope: child_scope,
+                });
                 return;
             }
         }
 
-        // --- JS arrow/function assignments ------------------------------------
-        if is_js(self.lang) && matches!(k, "lexical_declaration" | "variable_declaration") {
-            let declarators: Vec<Node> = children(node)
-                .into_iter()
-                .filter(|c| c.kind() == "variable_declarator")
-                .collect();
-            for declarator in &declarators {
-                let value = declarator.child_by_field_name("value");
-                let target = declarator.child_by_field_name("name");
-                let callable = value
-                    .map(|v| {
-                        matches!(
-                            v.kind(),
-                            "arrow_function"
-                                | "function_expression"
-                                | "function"
-                                | "generator_function"
-                        )
-                    })
-                    .unwrap_or(false);
-                let is_ident = target.map(|t| t.kind() == "identifier").unwrap_or(false);
-                if !(is_ident && (callable || scope != Scope::Function)) {
-                    // A local binding may contain an object method, a callback
-                    // registration or an inline type with method signatures.
-                    // Keep the enclosing scope without indexing the local itself.
-                    if scope == Scope::Function {
-                        self.collect(*declarator, prefix, Some(node), scope);
-                    }
-                    continue;
-                }
-                let name = text_of(target.unwrap(), self.src);
-                let qualified = match prefix {
-                    Some(p) => format!("{}{}{}", p, self.sep, name),
-                    None => name.clone(),
-                };
-                let kind = if callable {
-                    "function"
-                } else if value.map(|v| v.kind() == "object").unwrap_or(false) {
-                    "object"
-                } else {
-                    "variable"
-                };
-                let (start_off, end_off) = if declarators.len() == 1 {
-                    let s = if parent
-                        .map(|p| p.kind() == "export_statement")
-                        .unwrap_or(false)
-                    {
-                        parent.unwrap().start_byte()
-                    } else {
-                        node.start_byte()
-                    };
-                    (s, node.end_byte())
-                } else {
-                    (declarator.start_byte(), declarator.end_byte())
-                };
-                let mut sym = Symbol {
-                    name: name.clone(),
-                    qualified_name: qualified.clone(),
-                    kind: kind.to_string(),
-                    start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
-                    start_offset: self.u16(start_off),
-                    end_offset: self.u16(end_off),
-                    children: Vec::new(),
-                    comment_start_line: None,
-                    comment_start_offset: None,
-                    shared_declaration: if declarators.len() > 1 {
-                        Some(true)
-                    } else {
-                        None
-                    },
-                    list_member: None,
-                };
-                if let Some((line, offset)) = comment_start_row(parent, node, self.spec) {
-                    if line < sym.start_line {
-                        sym.comment_start_line = Some(line);
-                        sym.comment_start_offset = Some(self.u16(offset as usize));
-                    }
-                }
-                if let Some(v) = value {
-                    let vscope = if callable {
-                        Scope::Function
-                    } else {
-                        Scope::Class
-                    };
-                    sym.children = self.children_of(v, &qualified, vscope);
-                }
-                self.out.push(sym);
-            }
-            return;
-        }
-
-        // --- JS object-literal members ----------------------------------------
-        if is_js(self.lang) && k == "pair" {
-            let key = node.child_by_field_name("key");
-            let value = node.child_by_field_name("value");
-            if let Some(key) = key {
-                if key.kind() == "property_identifier" {
-                    let callable = value
-                        .map(|v| {
-                            matches!(
-                                v.kind(),
-                                "arrow_function" | "function_expression" | "function"
-                            )
-                        })
-                        .unwrap_or(false);
-                    let kind = if callable {
-                        "method"
-                    } else if value.map(|v| v.kind() == "object").unwrap_or(false) {
-                        "object"
-                    } else {
-                        "field"
-                    };
-                    let name = text_of(key, self.src);
-                    let qualified = match prefix {
-                        Some(p) => format!("{}{}{}", p, self.sep, name),
-                        None => name.clone(),
-                    };
-                    let mut children_out = Vec::new();
-                    if let Some(v) = value {
-                        let vscope = if callable {
-                            Scope::Function
-                        } else {
-                            Scope::Class
-                        };
-                        children_out = self.children_of(v, &qualified, vscope);
-                    }
-                    let slot = self.emit(node, name, kind, prefix, parent);
-                    self.out[slot].children = children_out;
-                }
-            }
-            return;
-        }
-
-        // --- Default: recurse -------------------------------------------------
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                self.collect(child, prefix, Some(node), scope);
-            }
+        if node.child_count() != 0 {
+            tasks.push(Task::Children(node, 0));
         }
     }
 }
@@ -1338,5 +1476,185 @@ mod syntax_error_tests {
         assert!(partial);
         assert!(!errors.sites.is_empty());
         assert!(errors.sites.iter().any(|site| site.row == 1));
+    }
+}
+
+#[cfg(test)]
+mod deep_recursion_tests {
+    use super::{Collector, MAX_SYMBOL_DEPTH};
+    use std::path::Path;
+    use std::thread;
+
+    fn deep_expression(depth: usize) -> String {
+        format!(
+            "const before = 1;\nexport const value = {}{{ inner() {{}} }}{};\nconst after = 2;\n",
+            "[".repeat(depth),
+            "]".repeat(depth),
+        )
+    }
+
+    fn collect_on_4m_stack(
+        lang: &'static str,
+        file: &'static str,
+        source: String,
+    ) -> (Vec<crate::symbol::Symbol>, bool) {
+        thread::Builder::new()
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || Collector::extract_file(Path::new(file), &source, lang))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn shared_pool_preserves_other_languages_on_deep_expressions() {
+        let expr = format!("{}1{}", "(".repeat(1500), ")".repeat(1500));
+        for (lang, file, source, expected) in [
+            (
+                "rust",
+                "d.rs",
+                format!("impl A {{ fn answer() -> i32 {{ {expr} }} }}"),
+                "A::answer",
+            ),
+            (
+                "python",
+                "d.py",
+                format!(
+                    "def answer():
+    return {expr}
+"
+                ),
+                "answer",
+            ),
+            (
+                "go",
+                "d.go",
+                format!(
+                    "package demo
+func answer() int {{ return {expr} }}
+"
+                ),
+                "answer",
+            ),
+            (
+                "cpp",
+                "d.cpp",
+                format!("int answer(){{ return {expr}; }}"),
+                "answer",
+            ),
+            (
+                "java",
+                "d.java",
+                format!("class D {{ int answer(){{return {expr};}} }}"),
+                "D.answer",
+            ),
+        ] {
+            let (symbols, partial) = collect_on_4m_stack(lang, file, source);
+            assert!(!partial, "{lang}");
+            assert!(
+                crate::symbol::Symbol::preorder(&symbols)
+                    .any(|(_, symbol)| symbol.qualified_name == expected),
+                "{lang}: {symbols:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_mixed_local_declarators_preserve_order_and_owners() {
+        let source = "function f() {\n  const obj = { m() {} }, g = () => { function h() {} }, tail = { n() {} };\n}";
+        for (lang, file) in [
+            ("javascript", "mixed.js"),
+            ("typescript", "mixed.ts"),
+            ("tsx", "mixed.tsx"),
+        ] {
+            let (symbols, partial) = collect_on_4m_stack(lang, file, source.to_owned());
+            assert!(!partial);
+            let children = &symbols[0].children;
+            assert_eq!(
+                children
+                    .iter()
+                    .map(|s| s.qualified_name.as_str())
+                    .collect::<Vec<_>>(),
+                ["f.m", "f.g", "f.n"],
+                "{lang} mixed declarations must each be visited exactly once",
+            );
+            let g = &children[1];
+            assert_eq!(g.children.len(), 1);
+            assert_eq!(g.children[0].qualified_name, "f.g.h");
+            assert_eq!(g.shared_declaration, Some(true));
+            let (start, end) = g.byte_span(source, false);
+            assert_eq!(&source[start..end], "g = () => { function h() {} }");
+        }
+    }
+
+    fn nested_functions(depth: usize) -> String {
+        let mut source = String::from("const before = 1;\nfunction f0() {");
+        for index in 1..depth {
+            source.push_str(&format!("function f{index}() {{"));
+        }
+        source.push_str("const inside = 1;");
+        source.push_str(&"}".repeat(depth));
+        source.push_str("\nconst after = 2;\n");
+        source
+    }
+
+    #[test]
+    fn js_nested_declarations_limit_only_symbol_depth_on_4m_stack() {
+        for depth in [200, 500, 1_000, MAX_SYMBOL_DEPTH, MAX_SYMBOL_DEPTH + 1] {
+            for (lang, file) in [
+                ("javascript", "nested.js"),
+                ("typescript", "nested.ts"),
+                ("tsx", "nested.tsx"),
+            ] {
+                let (symbols, partial) = collect_on_4m_stack(lang, file, nested_functions(depth));
+                assert_eq!(
+                    symbols
+                        .iter()
+                        .map(|symbol| symbol.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["before", "f0", "after"],
+                    "{lang} nested depth {depth} top-level order",
+                );
+                let mut level = &symbols[1].children;
+                let mut found = 1;
+                while level.len() == 1 {
+                    found += 1;
+                    level = &level[0].children;
+                }
+                assert_eq!(partial, depth > MAX_SYMBOL_DEPTH, "{lang} depth {depth}");
+                assert_eq!(found, depth.min(MAX_SYMBOL_DEPTH), "{lang} depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn js_family_deep_expression_preserves_order_and_inner_symbols() {
+        for depth in [1, 1_400, 1_499, 1_500, 4_000] {
+            for (lang, file) in [
+                ("javascript", "deep.js"),
+                ("typescript", "deep.ts"),
+                ("tsx", "deep.tsx"),
+            ] {
+                let (symbols, partial) = collect_on_4m_stack(lang, file, deep_expression(depth));
+                assert!(!partial, "{lang} depth {depth} should remain complete");
+                assert_eq!(
+                    symbols
+                        .iter()
+                        .map(|symbol| symbol.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["before", "value", "after"],
+                    "{lang} depth {depth} declaration order",
+                );
+                assert_eq!(
+                    symbols[1]
+                        .children
+                        .iter()
+                        .map(|symbol| symbol.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["inner"],
+                    "{lang} depth {depth} nested symbol",
+                );
+            }
+        }
     }
 }

@@ -9,9 +9,9 @@
 //! Only the bridge subset of lexical binding is retained: resolved receivers and
 //! declaration spans. No tree survives the extraction.
 
-use super::{field, line};
-use std::collections::{HashMap, HashSet};
-use tree_sitter::{Node, TreeCursor};
+use super::{children, field, line, walk_named, Step, JS_MAX_DEPTH};
+use std::collections::HashMap;
+use tree_sitter::Node;
 
 const FUNCTIONS: &[&str] = &[
     "function_declaration",
@@ -30,8 +30,8 @@ const BLOCKS: &[&str] = &[
     "switch_body",
     "class_body",
 ];
-/// Deeper trees already fall back to WASM; the index must not recurse further.
-const MAX_DEPTH: usize = 1500;
+/// Alias chains have their own uncertainty boundary, independent of AST depth.
+const MAX_ALIAS_HOPS: usize = 8;
 
 /// A resolved receiver, shaped for `BridgeReceiver` in src/facts.ts.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,12 +116,29 @@ impl<'t> BridgeScopes<'t> {
             by_node: HashMap::new(),
             decls: Vec::new(),
         };
-        // One cursor for both passes: `node.walk()` allocates, and these walk
-        // every node in the file.
-        let mut cursor = root.walk();
+        // Visit writes only after indexing every declaration: a later binding
+        // still shadows the outer scope at an earlier assignment site.
+        let mut writes = Vec::new();
         let parent_kind = root.parent().map_or("", |node| node.kind());
-        scopes.index(root, parent_kind, 0, 0, &mut cursor);
-        scopes.writes(root, 0, &mut cursor);
+        walk_named(root, (parent_kind, 0), |node, depth, &(kind, parent)| {
+            let scope = scopes.index(node, kind, parent);
+            let target = match node.kind() {
+                "assignment_expression" | "augmented_assignment_expression" => field(node, "left"),
+                "update_expression" => field(node, "argument"),
+                _ => None,
+            };
+            if let Some(target) = target {
+                writes.push((node, target));
+            }
+            if depth == JS_MAX_DEPTH {
+                Step::Prune
+            } else {
+                Step::Enter((node.kind(), scope))
+            }
+        });
+        for (node, target) in writes {
+            scopes.record_write(node, target);
+        }
         scopes
     }
 
@@ -178,55 +195,32 @@ impl<'t> BridgeScopes<'t> {
     }
 
     /// Binding patterns: `this.names` in src/facts.ts.
-    fn names(&self, pattern: Node<'t>) -> Vec<Node<'t>> {
-        match pattern.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => vec![pattern],
-            "pair_pattern" => field(pattern, "value")
-                .map(|value| self.names(value))
-                .unwrap_or_default(),
-            "assignment_pattern" | "object_assignment_pattern" => field(pattern, "left")
-                .map(|left| self.names(left))
-                .unwrap_or_default(),
-            "required_parameter" | "optional_parameter" => field(pattern, "pattern")
-                .or_else(|| field(pattern, "name"))
-                .map(|value| self.names(value))
-                .unwrap_or_default(),
-            "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => self
-                .kids(pattern)
-                .into_iter()
-                .flat_map(|child| self.names(child))
-                .collect(),
-            _ => Vec::new(),
+    fn names(pattern: Node<'t>) -> Vec<Node<'t>> {
+        if pattern.kind() == "identifier" {
+            return vec![pattern];
         }
+        let mut names = Vec::new();
+        let mut pending = vec![pattern];
+        while let Some(pattern) = pending.pop() {
+            match pattern.kind() {
+                "identifier" | "shorthand_property_identifier_pattern" => names.push(pattern),
+                "pair_pattern" => pending.extend(field(pattern, "value")),
+                "assignment_pattern" | "object_assignment_pattern" => {
+                    pending.extend(field(pattern, "left"));
+                }
+                "required_parameter" | "optional_parameter" => {
+                    pending.extend(field(pattern, "pattern").or_else(|| field(pattern, "name")));
+                }
+                "object_pattern" | "array_pattern" | "rest_pattern" | "formal_parameters" => {
+                    pending.extend(children(pattern).into_iter().rev());
+                }
+                _ => {}
+            }
+        }
+        names
     }
 
-    /// `node.children` on the fact view: named children, none below a leaf.
-    fn kids(&self, node: Node<'t>) -> Vec<Node<'t>> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor).collect()
-    }
-
-    /// `kids` on a reused cursor: the file-wide passes must not allocate one
-    /// per node.
-    fn kids_with(node: Node<'t>, cursor: &mut TreeCursor<'t>) -> Vec<Node<'t>> {
-        if node.named_child_count() == 0 {
-            return Vec::new();
-        }
-        cursor.reset(node);
-        node.named_children(cursor).collect()
-    }
-
-    fn index(
-        &mut self,
-        node: Node<'t>,
-        parent_kind: &str,
-        parent: usize,
-        depth: usize,
-        cursor: &mut TreeCursor<'t>,
-    ) {
-        if depth > MAX_DEPTH {
-            return;
-        }
+    fn index(&mut self, node: Node<'t>, parent_kind: &str, parent: usize) -> usize {
         let kind = node.kind();
         let function = FUNCTIONS.contains(&kind);
         let name = (function || kind == "class_declaration")
@@ -252,7 +246,7 @@ impl<'t> BridgeScopes<'t> {
         self.by_node.insert(node.id(), scope);
         if function {
             if let Some(params) = field(node, "parameters").or_else(|| field(node, "parameter")) {
-                for param in self.names(params) {
+                for param in Self::names(params) {
                     self.add(scope, param, param, None);
                 }
             }
@@ -267,7 +261,7 @@ impl<'t> BridgeScopes<'t> {
         }
         if kind == "catch_clause" {
             if let Some(param) = field(node, "parameter") {
-                for bound in self.names(param) {
+                for bound in Self::names(param) {
                     self.add(scope, bound, param, None);
                 }
             }
@@ -287,7 +281,7 @@ impl<'t> BridgeScopes<'t> {
             }
             if let Some(pattern) = pattern {
                 let bound = pattern.kind() == "identifier";
-                for name in self.names(pattern) {
+                for name in Self::names(pattern) {
                     self.add(owner, name, node, if bound { value } else { None });
                 }
             }
@@ -303,34 +297,18 @@ impl<'t> BridgeScopes<'t> {
         {
             self.add(scope, node, node, None);
         }
-        for child in Self::kids_with(node, cursor) {
-            self.index(child, kind, scope, depth + 1, cursor);
-        }
+        scope
     }
 
     /// `this.writes`: a later assignment invalidates an initializer as an alias.
-    fn writes(&mut self, node: Node<'t>, depth: usize, cursor: &mut TreeCursor<'t>) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        let target = match node.kind() {
-            "assignment_expression" | "augmented_assignment_expression" => field(node, "left"),
-            "update_expression" => field(node, "argument"),
-            _ => None,
-        };
-        if let Some(target) = target {
-            for name in self.names(target) {
-                let text = self.text_of(name);
-                if let Some(declaration) = self.declaration(node, &text) {
-                    self.decls[declaration].reassigned = true;
-                    if let Some(value) = field(node, "right") {
-                        self.decls[declaration].assigned.push(value);
-                    }
+    fn record_write(&mut self, node: Node<'t>, target: Node<'t>) {
+        for name in Self::names(target) {
+            if let Some(declaration) = self.declaration(node, self.t(name)) {
+                self.decls[declaration].reassigned = true;
+                if let Some(value) = field(node, "right") {
+                    self.decls[declaration].assigned.push(value);
                 }
             }
-        }
-        for child in Self::kids_with(node, cursor) {
-            self.writes(child, depth + 1, cursor);
         }
     }
 
@@ -351,96 +329,144 @@ impl<'t> BridgeScopes<'t> {
     }
 
     pub fn receiver(&self, node: Node<'t>) -> Receiver {
-        self.resolve(node, &HashSet::new())
+        self.resolve(node, Vec::new())
     }
 
-    fn resolve(&self, node: Node<'t>, visited: &HashSet<usize>) -> Receiver {
-        let kind = node.kind();
-        // Creating a value does not give it the identity of a reference in its
-        // fields or body; the ordinary walker records those inner uses itself.
-        if FUNCTIONS.contains(&kind) || matches!(kind, "object" | "array" | "class") {
-            return Receiver::plain(self.text_of(node), true, false);
+    fn qualified(&self, node: Node<'t>) -> Option<Receiver> {
+        if node.kind() != "member_expression" {
+            return None;
         }
-        if kind == "parenthesized_expression" {
-            if let Some(inner) = self.kids(node).into_iter().next() {
-                return self.resolve(inner, visited);
-            }
+        let base = field(node, "object")?;
+        if base.kind() != "identifier" || !matches!(self.t(base), "window" | "globalThis") {
+            return None;
         }
-        if kind == "member_expression" {
-            if let Some(base) = field(node, "object") {
-                if base.kind() == "identifier" && matches!(self.t(base), "window" | "globalThis") {
-                    if let Some(member) = self.property_name(node) {
-                        let shadowed = self.declaration(base, self.t(base)).is_some();
-                        return Receiver {
-                            qualified: true,
-                            ..Receiver::plain(member, false, shadowed)
-                        };
-                    }
+        let member = self.property_name(node)?;
+        let shadowed = self.declaration(base, self.t(base)).is_some();
+        Some(Receiver {
+            qualified: true,
+            ..Receiver::plain(member, false, shadowed)
+        })
+    }
+
+    /// Resume an alias or compound expression only if the preceding candidate
+    /// was not a bridge. Alias cycle detection is local to the active path.
+    fn resolve(&self, mut node: Node<'t>, mut seen: Vec<usize>) -> Receiver {
+        enum Frame<'t> {
+            Alias {
+                id: usize,
+                name: Node<'t>,
+                next_write: usize,
+            },
+            Expression {
+                node: Node<'t>,
+                rest: std::vec::IntoIter<Node<'t>>,
+            },
+        }
+        let mut frames = Vec::new();
+        'visit: loop {
+            let kind = node.kind();
+            if kind == "parenthesized_expression" {
+                if let Some(inner) = node.named_child(0) {
+                    node = inner;
+                    continue;
                 }
             }
-        }
-        if kind == "identifier" {
-            let text = self.text_of(node);
-            let Some(declaration) = self.declaration(node, &text) else {
-                return Receiver::plain(text, false, false);
-            };
-            if visited.contains(&declaration) {
-                return Receiver::plain(text, true, false);
-            }
-            let decl = &self.decls[declaration];
-            if visited.len() >= 8 {
-                return Receiver {
-                    via_alias: true,
-                    binding: Some(decl.binding.clone()),
-                    ..Receiver::plain(text, false, true)
-                };
-            }
-            let mut seen = visited.clone();
-            seen.insert(declaration);
-            let mut value = match decl.value {
-                Some(value) => self.resolve(value, &seen),
-                None => Receiver::plain(text.clone(), true, false),
-            };
-            // Parameters and ordinary locals shadow bridge names with certainty.
-            // A write that actually mentions a bridge keeps that origin visible.
-            if !value.qualified && !value.via_alias {
-                for assigned in self.decls[declaration].assigned.clone() {
-                    let candidate = self.resolve(assigned, &seen);
-                    if candidate.is_bridge() {
-                        value = Receiver {
-                            uncertain: true,
-                            ..candidate
-                        };
-                        break;
-                    }
-                }
-            }
-            let bridge = value.is_bridge();
-            let binding = self.decls[declaration].binding.clone();
-            let reassigned = self.decls[declaration].reassigned;
-            Receiver {
-                object: if bridge { value.object } else { text },
-                via_alias: bridge,
-                uncertain: bridge && (value.uncertain || reassigned),
-                local: !bridge,
-                qualified: false,
-                binding: Some(binding),
-            }
-        } else {
-            // Conditional/fallback/call expressions can mention a bridge while
-            // returning something else: keep the evidence, never pick a branch.
-            for child in self.kids(node) {
-                let candidate = self.resolve(child, visited);
-                if candidate.is_bridge() {
-                    return Receiver {
-                        uncertain: true,
+            let mut value = if kind == "identifier" {
+                let text = self.t(node);
+                match self.declaration(node, text) {
+                    None => Receiver::plain(text.into(), false, false),
+                    Some(id) if seen.contains(&id) => Receiver::plain(text.into(), true, false),
+                    Some(id) if seen.len() >= MAX_ALIAS_HOPS => Receiver {
                         via_alias: true,
-                        qualified: false,
-                        ..candidate
-                    };
+                        binding: Some(self.decls[id].binding.clone()),
+                        ..Receiver::plain(text.into(), false, true)
+                    },
+                    Some(id) => {
+                        seen.push(id);
+                        frames.push(Frame::Alias {
+                            id,
+                            name: node,
+                            next_write: 0,
+                        });
+                        if let Some(initial) = self.decls[id].value {
+                            node = initial;
+                            continue;
+                        }
+                        Receiver::plain(text.into(), true, false)
+                    }
+                }
+            } else if let Some(receiver) = self.qualified(node) {
+                receiver
+            } else {
+                // Values do not inherit the identity of their fields or bodies.
+                if !FUNCTIONS.contains(&kind) && !matches!(kind, "object" | "array" | "class") {
+                    let mut rest = children(node).into_iter();
+                    if let Some(first) = rest.next() {
+                        frames.push(Frame::Expression { node, rest });
+                        node = first;
+                        continue;
+                    }
+                }
+                Receiver::plain(self.text_of(node), true, false)
+            };
+
+            while let Some(parent) = frames.pop() {
+                match parent {
+                    Frame::Alias {
+                        id,
+                        name,
+                        next_write,
+                    } => {
+                        let decl = &self.decls[id];
+                        let bridge = value.is_bridge();
+                        if !bridge {
+                            if let Some(&assigned) = decl.assigned.get(next_write) {
+                                frames.push(Frame::Alias {
+                                    id,
+                                    name,
+                                    next_write: next_write + 1,
+                                });
+                                node = assigned;
+                                continue 'visit;
+                            }
+                        }
+                        seen.pop();
+                        value = Receiver {
+                            object: if bridge {
+                                value.object
+                            } else {
+                                self.text_of(name)
+                            },
+                            via_alias: bridge,
+                            uncertain: bridge && (value.uncertain || decl.reassigned),
+                            local: !bridge,
+                            qualified: false,
+                            binding: Some(decl.binding.clone()),
+                        };
+                    }
+                    Frame::Expression {
+                        node: expr,
+                        mut rest,
+                    } => {
+                        // Conditional/fallback/call expressions keep only the
+                        // first bridge as uncertain evidence, never a choice.
+                        if value.is_bridge() {
+                            value.uncertain = true;
+                            value.via_alias = true;
+                            value.qualified = false;
+                        } else if let Some(next) = rest.next() {
+                            frames.push(Frame::Expression { node: expr, rest });
+                            node = next;
+                            continue 'visit;
+                        } else if frames.is_empty() {
+                            // Parents inspect only is_bridge(). Materializing the
+                            // text of every failed ancestor would be quadratic.
+                            value = Receiver::plain(self.text_of(expr), true, false);
+                        }
+                    }
                 }
             }
-            Receiver::plain(self.text_of(node), true, false)
+            return value;
         }
     }
 
@@ -450,17 +476,8 @@ impl<'t> BridgeScopes<'t> {
         let decl = &self.decls[declaration];
         let identifier = field(decl.node, "name");
         let resolved = match identifier {
-            Some(identifier) if identifier.kind() == "identifier" => {
-                self.resolve(identifier, &HashSet::new())
-            }
-            _ => {
-                let mut seen = HashSet::new();
-                seen.insert(declaration);
-                match decl.value {
-                    Some(inner) => self.resolve(inner, &seen),
-                    None => self.resolve(value, &seen),
-                }
-            }
+            Some(identifier) if identifier.kind() == "identifier" => self.receiver(identifier),
+            _ => self.resolve(decl.value.unwrap_or(value), vec![declaration]),
         };
         if !resolved.is_bridge() {
             return None;

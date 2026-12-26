@@ -19,12 +19,17 @@ pub enum BatchBudget {
 }
 
 impl BatchBudget {
+    #[cfg(test)]
     pub fn fits(self, value: &Value, rendered: &str) -> bool {
+        self.fits_bytes(value, rendered.len())
+    }
+
+    pub fn fits_bytes(self, value: &Value, rendered_bytes: usize) -> bool {
         let limit = match self {
             Self::Standalone => READ_WINDOW_BYTES - 512,
             Self::Composed => PAGE_BYTES - 1024,
         };
-        rendered.len() <= limit && json_bytes(value) <= limit
+        rendered_bytes <= limit && json_bytes(value) <= limit
     }
 }
 
@@ -123,13 +128,14 @@ impl std::io::Write for ByteCounter {
 }
 
 /// Serialized UTF-8 byte length of a JSON value (src/output-budget.ts jsonBytes).
-pub fn json_bytes(value: &Value) -> usize {
+pub fn try_json_bytes(value: &Value) -> Result<usize, serde_json::Error> {
     let mut counter = ByteCounter(0);
-    if serde_json::to_writer(&mut counter, value).is_ok() {
-        counter.0
-    } else {
-        0
-    }
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+pub fn json_bytes(value: &Value) -> usize {
+    try_json_bytes(value).unwrap_or(0)
 }
 
 /// Combined UTF-8 bytes of the rendered text and serialized value channel.

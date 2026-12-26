@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 // Store locations
 // ---------------------------------------------------------------------------
 
-/// Persistent data root (src/data-dir.ts): DSH_FORGE_DATA_DIR or ~/.dsh/forge.
+/// Persistent data root (plugin/data-dir.ts): DSH_FORGE_DATA_DIR or ~/.dsh/forge.
 pub fn data_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(dir) = test_data_dir() {
@@ -49,10 +49,7 @@ pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn has_test_data_dir() -> bool { test_data_dir().is_some() }
-
-#[cfg(test)]
-fn test_data_dir() -> Option<PathBuf> {
+pub(crate) fn test_data_dir() -> Option<PathBuf> {
     TEST_DATA_DIR
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -66,7 +63,7 @@ pub fn use_test_data_dir(path: &Path) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.to_path_buf());
 }
 
-/// Same path spelling and case folding as workspaceKey in src/ledger.ts.
+/// Same path spelling and case folding as workspaceKey in plugin/ledger.ts.
 pub fn workspace_key(root: &str) -> String {
     sha256_hex(root.replace('/', "\\").to_lowercase().as_bytes())[..16].to_string()
 }
@@ -252,29 +249,7 @@ pub fn reject_duplicate_paths<'a>(
 ) -> Result<(), V2Error> {
     let mut seen = std::collections::HashSet::new();
     for path in paths {
-        let absolute = std::path::absolute(path)?;
-        let mut normalized = PathBuf::new();
-        for component in absolute.components() {
-            match component {
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        let canonical = std::fs::canonicalize(&normalized).unwrap_or_else(|_| {
-            normalized
-                .parent()
-                .and_then(|parent| std::fs::canonicalize(parent).ok())
-                .and_then(|parent| normalized.file_name().map(|name| parent.join(name)))
-                .unwrap_or(normalized)
-        });
-        let key = if cfg!(windows) {
-            canonical.to_string_lossy().to_lowercase()
-        } else {
-            canonical.to_string_lossy().into_owned()
-        };
+        let key = crate::paths::transaction_key(path)?;
         if !seen.insert(key) {
             return Err(V2Error::eparam(
                 format!("duplicate transaction target: {}", path.display()),
@@ -442,7 +417,7 @@ pub(crate) fn preflight_edit(store: &StorePaths) -> Result<(), V2Error> {
 }
 
 /// Only writers and recovery take this lock. Close releases it even on crash.
-/// Never wait indefinitely in the single-threaded RPC loop.
+/// Bound the wait for another process while this workspace is fenced.
 pub(crate) fn lock_writer(store: &StorePaths) -> Result<File, V2Error> {
     create_store_dir(&store.dir)?;
     let file = open_writer(store, true)
@@ -1059,7 +1034,7 @@ fn recover_store_with_owned(
             let current_identity = metadata::file_identity(&node.file).ok();
             let owned = current_identity.is_some_and(|current_identity| {
                 owned_created.iter().any(|(path, expected)| {
-                    recovery_path_key(path) == recovery_path_key(&node.file)
+                    crate::paths::lexical_key(path) == crate::paths::lexical_key(&node.file)
                         && expected == &current_identity
                 })
             });
@@ -1185,10 +1160,10 @@ fn recover_store_report_inner(
         .unwrap_or_default();
     if let Some(expected) = expected {
         let mut actual_keys: Vec<String> =
-            targets.iter().map(|path| recovery_path_key(path)).collect();
+            targets.iter().map(|path| crate::paths::lexical_key(path)).collect();
         let mut expected_keys: Vec<String> = expected
             .iter()
-            .map(|path| recovery_path_key(path))
+            .map(|path| crate::paths::lexical_key(path))
             .collect();
         actual_keys.sort();
         expected_keys.sort();
@@ -1201,26 +1176,6 @@ fn recover_store_report_inner(
     }
     let restored = recover_store_pending(store)?;
     Ok((targets, restored))
-}
-
-fn recovery_path_key(path: &Path) -> String {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    let key = normalized.to_string_lossy().into_owned();
-    if cfg!(windows) {
-        key.to_lowercase()
-    } else {
-        key
-    }
 }
 
 fn publication_generation(store: &StorePaths) -> Result<u64, V2Error> {
@@ -1591,7 +1546,7 @@ pub fn record_external_state(
 }
 
 // ---------------------------------------------------------------------------
-// History search (src/ledger.ts searchHistory)
+// History search (plugin/ledger.ts searchHistory)
 // ---------------------------------------------------------------------------
 
 pub struct HistoryFilter<'a> {
@@ -1683,7 +1638,7 @@ pub fn matching_history(
 }
 
 // ---------------------------------------------------------------------------
-// EOL / BOM preservation (src/ledger.ts)
+// EOL / BOM preservation (plugin/ledger.ts)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq)]

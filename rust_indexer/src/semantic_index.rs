@@ -1,8 +1,11 @@
 //! Persistent, content-checked results of syntax extraction. Only the symbol
 //! tree and Trace facts cross process boundaries. Node handles, source text,
 //! resolved imports and edit positions always come from the live workspace.
+mod save;
+pub(crate) use save::drain;
+
 use crate::{
-    budget::V2Error,
+    budget::{V2Error, READ_SOURCE_BYTES},
     guard::sha256_hex,
     ledger,
     source_index::{self, ParsedSource, Summary},
@@ -16,7 +19,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{
+        AtomicBool, AtomicU64,
+        Ordering::{Relaxed, Release},
+    },
     Arc, Mutex, OnceLock,
 };
 
@@ -103,7 +109,6 @@ struct Snapshot {
     rows: HashMap<String, Arc<Stored>>,
     order: VecDeque<String>,
     bytes: usize,
-    dirty: bool,
 }
 
 /// One live slot per snapshot file. Only the directory is copied if a row
@@ -111,32 +116,23 @@ struct Snapshot {
 struct Workspace {
     file: PathBuf,
     state: OnceLock<Mutex<Arc<Snapshot>>>,
-    // Serializes capture + save with reset, never with source reads or parsing.
+    dirty: AtomicBool,
+    #[cfg(test)]
+    before_encode: Mutex<Option<Box<dyn Fn() + Send>>>,
+    // Only disk replacement and reset take this lock, never a query.
     retired: Mutex<bool>,
 }
 
-static LAST: Mutex<Vec<Arc<Workspace>>> = Mutex::new(Vec::new());
-
 impl Workspace {
-    fn acquire(file: PathBuf) -> Option<Arc<Self>> {
-        let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = if let Some(index) = cache.iter().position(|s| s.file == file) {
-            cache.remove(index)
-        } else {
-            // Never evict a live writer and open a second copy. If all slots
-            // are busy, the next workspace can still use the live source path.
-            if cache.len() >= MAX_WORKSPACES {
-                let idle = cache.iter().position(|s| Arc::strong_count(s) == 1)?;
-                cache.remove(idle);
-            }
-            Arc::new(Self {
-                file,
-                state: OnceLock::new(),
-                retired: Mutex::new(false),
-            })
-        };
-        cache.push(slot.clone());
-        Some(slot)
+    fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            state: OnceLock::new(),
+            dirty: AtomicBool::new(false),
+            #[cfg(test)]
+            before_encode: Mutex::default(),
+            retired: Mutex::new(false),
+        }
     }
 
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Arc<Snapshot>> {
@@ -152,6 +148,12 @@ impl Workspace {
     }
 
     fn publish(&self, observed: Observation, record: &RecordRef<'_>) {
+        // The v4 JSON reader rejects nesting level 128. Record + symbols
+        // consume two levels, then each Symbol and children array consume two.
+        // Keep deeper results live without recursing through an unreadable record.
+        if Symbol::preorder(record.symbols).any(|(depth, _)| depth >= 62) {
+            return;
+        }
         let Ok(bytes) = serde_json::to_vec(record) else {
             return;
         };
@@ -172,43 +174,50 @@ impl Workspace {
             }
         }
         Arc::make_mut(&mut snapshot).insert(observed.key, bytes, record.facts.is_some());
+        self.dirty.store(true, Release);
     }
 
-    fn flush(&self) {
-        if self.state.get().is_none() || !self.snapshot().dirty {
-            return;
+    fn save(&self) {
+        let image = self.snapshot().clone();
+        #[cfg(test)]
+        if let Some(hook) = self.before_encode.lock().unwrap().as_ref() {
+            hook();
         }
+        let encoded = image.encode();
+        drop(image);
         let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
         if *retired {
             return;
         }
-        let image = {
-            let mut snapshot = self.snapshot();
-            if !snapshot.dirty {
-                return;
-            }
-            Arc::make_mut(&mut snapshot).dirty = false;
-            snapshot.clone()
-        };
-        if image.save().is_some() {
+        if encoded.is_some_and(|bytes| ledger::atomic_write(&self.file, &bytes).is_ok()) {
             SAVES.fetch_add(1, Relaxed);
         } else {
+            // Retry on a later batch, never in a tight loop on a read-only store.
+            self.dirty.store(true, Release);
             FAILURES.fetch_add(1, Relaxed);
         }
     }
 }
 
 fn snapshot_file(root: &Path) -> Option<PathBuf> {
+    #[cfg(not(test))]
+    let data = ledger::data_dir();
+    // A parallel test without its own pinned data root must not enqueue a
+    // write into another fixture's store, which can disappear at any time.
     #[cfg(test)]
-    if !ledger::has_test_data_dir() {
-        return None;
-    }
+    let data = {
+        let dir = ledger::test_data_dir()?;
+        if !root
+            .canonicalize()
+            .ok()?
+            .starts_with(dir.parent()?.canonicalize().ok()?)
+        {
+            return None;
+        }
+        dir
+    };
     let workspace = crate::project::project_id(root.to_str()?).ok()?;
-    Some(
-        ledger::data_dir()
-            .join("semantic")
-            .join(format!("{workspace}.v4.gz")),
-    )
+    Some(data.join("semantic").join(format!("{workspace}.v4.gz")))
 }
 
 impl Snapshot {
@@ -218,7 +227,6 @@ impl Snapshot {
             rows: HashMap::new(),
             order: VecDeque::new(),
             bytes: HEADER.len(),
-            dirty: false,
         };
         if snapshot.file.exists() && snapshot.restore().is_none() {
             FAILURES.fetch_add(1, Relaxed);
@@ -304,9 +312,8 @@ impl Snapshot {
                 has_facts,
             }),
         );
-        self.dirty = true;
     }
-    fn save(&self) -> Option<()> {
+    fn encode(&self) -> Option<Vec<u8>> {
         let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
         gzip.write_all(HEADER).ok()?;
         for key in &self.order {
@@ -319,9 +326,7 @@ impl Snapshot {
             gzip.write_all(&row.bytes).ok()?;
             gzip.write_all(b"\n").ok()?;
         }
-        let compressed = gzip.finish().ok()?;
-        std::fs::create_dir_all(self.file.parent()?).ok()?;
-        ledger::atomic_write(&self.file, &compressed).ok()
+        gzip.finish().ok()
     }
 }
 
@@ -342,7 +347,7 @@ impl QueryBatch {
     }
 }
 
-/// At most one rewrite per walk. Cache I/O is advisory and never gates a read.
+/// At most one save notification per batch. Only the worker writes snapshots.
 pub struct Batch {
     root: PathBuf,
     snapshot: Option<Arc<Workspace>>,
@@ -365,25 +370,98 @@ impl Batch {
         Ok(self.commit(language, result))
     }
 
-    /// The caller bounds each group by file count and input bytes. Workers
-    /// only read the snapshot. Publish in request order so eviction and the
-    /// single end-of-walk write do not depend on scheduling.
-    pub fn load_facts(&mut self, group: &[(&Path, &'static str)]) -> Vec<Result<Loaded, V2Error>> {
-        let counters = crate::metrics::current();
-        let lookups: Vec<_> = group
-            .par_iter()
-            .map(|&(path, language)| {
-                crate::metrics::scoped(&counters, || self.lookup(path, language, true))
-            })
-            .collect();
-        group
-            .iter()
-            .zip(lookups)
-            .map(|(&(_, lang), result)| result.map(|lookup| self.commit(lang, lookup)))
-            .collect()
+    /// Batch read receipts always require the current raw digest. Observe
+    /// before the read, and reuse those bytes even on a stale snapshot miss.
+    pub(super) fn read_summary(
+        batch: Option<&Self>,
+        path: &Path,
+        language: &'static str,
+        read: impl FnOnce() -> Result<(String, String), V2Error>,
+    ) -> Result<Arc<Summary>, V2Error> {
+        let observed =
+            batch.and_then(|batch| Some(batch.snapshot.as_ref()?.observe(batch.key(path)?)));
+        let stored = observed.as_ref().and_then(|o| o.row.as_ref());
+        let mut hydrated = false;
+        let parsed = source_index::read_summary(path, language, read, |revision| {
+            let row = serde_json::from_slice::<Record>(&stored?.bytes).ok()?;
+            if row.language != language || row.revision != revision {
+                return None;
+            }
+            hydrated = true;
+            Some((row.symbols, row.partial))
+        })?;
+        if let (Some(batch), Some(observed)) = (batch, observed) {
+            if let Some(row) = observed
+                .row
+                .as_ref()
+                .filter(|row| hydrated || row.matches(&parsed.revision, language))
+            {
+                let disk = hydrated && row.from_disk;
+                HITS.fetch_add(1, Relaxed);
+                crate::metrics::semantic(true, disk);
+                if disk {
+                    HYDRATED.fetch_add(1, Relaxed);
+                }
+            } else {
+                MISSES.fetch_add(1, Relaxed);
+                crate::metrics::semantic(false, false);
+                batch.commit(
+                    language,
+                    Lookup {
+                        loaded: (parsed.clone(), None),
+                        publish: Some(observed),
+                    },
+                );
+            }
+        }
+        Ok(parsed)
     }
 
-    fn commit(&mut self, language: &'static str, result: Lookup) -> Loaded {
+    /// The caller bounds each group by file count and input bytes. Workers
+    /// only read the snapshot. Publish in request order so eviction and the
+    /// resulting snapshot do not depend on scheduling.
+    pub fn load_facts(&mut self, group: &[(&Path, &'static str)]) -> Vec<Result<Loaded, V2Error>> {
+        let inputs = group
+            .iter()
+            .map(|&(p, lang)| (p, lang, READ_SOURCE_BYTES))
+            .collect();
+        self.load_group(inputs, true).collect()
+    }
+
+    pub(super) fn load_group<'a>(
+        &'a self,
+        group: Vec<(&'a Path, &'static str, u64)>,
+        need_facts: bool,
+    ) -> impl Iterator<Item = Result<Loaded, V2Error>> + 'a {
+        let counters = crate::metrics::current();
+        let lookup = |&(path, language, limit): &(&Path, &'static str, u64)| {
+            crate::metrics::scoped(&counters, || {
+                self.lookup_limited(path, language, need_facts, limit)
+            })
+        };
+        // Keep fact extraction on the shared Rayon pool, including singleton batches.
+        let lookups: Vec<_> = if !need_facts && group.len() == 1 {
+            vec![lookup(&group[0])]
+        } else {
+            group.par_iter().map(lookup).collect()
+        };
+        // Publish lazily in input order. A file that outgrew its allocation
+        // runs alone after the workers join, never alongside other large reads.
+        group
+            .into_iter()
+            .zip(lookups)
+            .map(move |((path, lang, limit), result)| {
+                let result = match result {
+                    Err(e) if e.code == "EPAGE" && limit < READ_SOURCE_BYTES => {
+                        self.lookup(path, lang, need_facts)
+                    }
+                    other => other,
+                };
+                result.map(|lookup| self.commit(lang, lookup))
+            })
+    }
+
+    fn commit(&self, language: &'static str, result: Lookup) -> Loaded {
         if let Some((cache, observed)) = self.snapshot.as_ref().zip(result.publish) {
             let (parsed, facts) = &result.loaded;
             cache.publish(
@@ -445,9 +523,19 @@ impl Batch {
         language: &'static str,
         need_facts: bool,
     ) -> Result<Lookup, V2Error> {
+        self.lookup_limited(path, language, need_facts, READ_SOURCE_BYTES)
+    }
+
+    fn lookup_limited(
+        &self,
+        path: &Path,
+        language: &'static str,
+        need_facts: bool,
+        limit: u64,
+    ) -> Result<Lookup, V2Error> {
         let key = self.key(path);
         let Some((cache, key)) = self.snapshot.as_ref().zip(key) else {
-            let parsed = source_index::load(path, language)?;
+            let parsed = source_index::load_checked(path, language, None, limit)?;
             return Ok(Lookup {
                 loaded: (
                     parsed.summary.clone(),
@@ -459,9 +547,11 @@ impl Batch {
             });
         };
         let observed = cache.observe(key);
+        let mut checked = None;
         if let Some(stored) = &observed.row {
             // A timestamp and a file size cannot establish revision identity.
-            let (source, revision) = crate::read_v2::read_source(&path.to_string_lossy())?;
+            let (source, revision) =
+                crate::read_v2::read_source_limited(&path.to_string_lossy(), limit)?;
             if let Some(parsed) = source_index::by_revision(path, language, &revision) {
                 HITS.fetch_add(1, Relaxed);
                 crate::metrics::semantic(true, false);
@@ -497,11 +587,13 @@ impl Batch {
                     });
                 }
             }
-            source_index::invalidate(path);
+            // A stale snapshot is not a write. Require the observed digest on
+            // a stamp hit without detaching peers parsing the new version.
+            checked = Some(revision);
         }
         MISSES.fetch_add(1, Relaxed);
         crate::metrics::semantic(false, false);
-        let parsed = source_index::load(path, language)?;
+        let parsed = source_index::load_checked(path, language, checked.as_deref(), limit)?;
         let facts = need_facts
             .then(|| parsed.cached_trace_facts(language))
             .flatten();
@@ -515,26 +607,20 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         if let Some(snapshot) = &self.snapshot {
-            snapshot.flush();
+            snapshot.schedule();
         }
     }
 }
 
 pub fn reset(root: Option<&Path>) {
-    let file = root.and_then(snapshot_file);
-    // Block new acquisitions until prior saves and scoped disk removal finish.
-    // No workspace operation acquires LAST while holding its own writer lock.
-    let mut cache = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|slot| {
-        if root.is_some() && file.as_ref() != Some(&slot.file) {
-            return true;
+    // An unresolvable scoped reset must never become a global reset.
+    match root {
+        Some(root) => {
+            if let Some(file) = snapshot_file(root) {
+                save::retire(Some(&file));
+            }
         }
-        *slot.retired.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        false
-    });
-    // Scope disk eviction to the exact workspace. Global reset releases RAM.
-    if let Some(file) = file {
-        let _ = std::fs::remove_file(file);
+        None => save::retire(None),
     }
 }
 
@@ -555,6 +641,177 @@ mod tests {
         reset(Some(&root));
         source_index::reset(Some(&root));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Pause after capture, before gzip. The channel records every real encode
+    // attempt, so the test can distinguish coalescing from queuing images.
+    fn paused_save(
+        root: &Path,
+    ) -> (
+        std::sync::mpsc::Receiver<std::thread::ThreadId>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (started, saves) = channel();
+        let (resume, wait) = channel();
+        let mut batch = Batch::new(root);
+        batch.load_tree(&root.join("a.ts"), "typescript").unwrap();
+        let slot = batch.snapshot.as_ref().unwrap();
+        *slot.before_encode.lock().unwrap() = Some(Box::new(move || {
+            let _ = started.send(std::thread::current().id());
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        }));
+        drop(batch);
+        let writer = saves.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(writer, std::thread::current().id());
+        (saves, resume)
+    }
+
+    #[test]
+    fn deep_symbol_trees_remain_live_but_only_decodable_records_are_cached() {
+        workspace(|root, _| {
+            for levels in [62, 63, 500] {
+                let file = root.join(format!("nested{levels}.ts"));
+                let source = "function f(){".repeat(levels) + &"}".repeat(levels);
+                std::fs::write(&file, source).unwrap();
+                let mut batch = Batch::new(root);
+                let (summary, _) = batch.load(&file, "typescript", false).unwrap();
+                let depth = Symbol::preorder(&summary.symbols).last().unwrap().0;
+                assert_eq!(depth + 1, levels);
+                let slot = batch.snapshot.as_ref().unwrap();
+                let stored = slot.observe(batch.key(&file).unwrap()).row;
+                assert_eq!(stored.is_some(), levels == 62);
+                if let Some(row) = stored {
+                    let record: Record = serde_json::from_slice(&row.bytes).unwrap();
+                    assert_eq!(Symbol::preorder(&record.symbols).count(), levels);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn frozen_save_does_not_block_queries_and_a_burst_writes_only_the_latest_image() {
+        workspace(|root, file| {
+            let (saves, resume) = paused_save(root);
+            for name in ["b.ts", "a.ts"] {
+                let mut batch = Batch::new(root);
+                assert!(batch
+                    .load(&root.join(name), "typescript", true)
+                    .unwrap()
+                    .1
+                    .is_some());
+            }
+            assert!(!file.exists());
+            drop(resume);
+            assert!(drain());
+            assert_eq!(saves.try_iter().count(), 1, "one follow-up encode");
+            let saved = Snapshot::new(file.to_owned());
+            assert_eq!(saved.rows.len(), 2);
+            assert!(saved.rows.values().all(|row| row.has_facts));
+        });
+    }
+
+    #[test]
+    fn reset_cancels_both_the_frozen_and_the_queued_image() {
+        workspace(|root, file| {
+            let (saves, resume) = paused_save(root);
+            Batch::new(root)
+                .load_tree(&root.join("b.ts"), "typescript")
+                .unwrap();
+            reset(Some(root));
+            drop(resume);
+            assert!(drain());
+            assert_eq!(saves.try_iter().count(), 0);
+            assert!(!file.exists());
+            Batch::new(root)
+                .load_tree(&root.join("b.ts"), "typescript")
+                .unwrap();
+            assert!(drain());
+            assert_eq!(Snapshot::new(file.to_owned()).order, [sha256_hex(b"b.ts")]);
+        });
+    }
+
+    #[test]
+    fn saturated_slots_preserve_pending_images_and_fall_back_to_live_sources() {
+        workspace(|root, file| {
+            let (_saves, resume) = paused_save(root);
+            let mut roots = Vec::new();
+            for i in 1..=MAX_WORKSPACES {
+                let dir = root.join(format!("repo-{i}"));
+                std::fs::create_dir(&dir).unwrap();
+                let path = dir.join("source.ts");
+                std::fs::write(&path, "export function live() {}").unwrap();
+                let mut batch = Batch::new(&dir);
+                assert_eq!(batch.snapshot.is_some(), i < MAX_WORKSPACES);
+                let (parsed, _) = batch.load(&path, "typescript", false).unwrap();
+                assert_eq!(parsed.symbols[0].name, "live");
+                roots.push(dir);
+            }
+            drop(resume);
+            assert!(drain());
+            assert!(file.exists());
+            let overflow = roots.pop().unwrap();
+            assert!(Batch::new(&overflow).snapshot.is_some());
+            reset(Some(&overflow));
+            for dir in roots {
+                let saved = Snapshot::new(snapshot_file(&dir).unwrap());
+                assert_eq!(saved.order, [sha256_hex(b"source.ts")]);
+                reset(Some(&dir));
+            }
+        });
+    }
+
+    #[test]
+    fn failed_save_is_advisory_and_retries_on_a_later_hot_batch() {
+        workspace(|root, file| {
+            let mut batch = Batch::new(root);
+            let a = root.join("a.ts");
+            let revision = batch.load_tree(&a, "typescript").unwrap().revision.clone();
+            let slot = batch.snapshot.as_ref().unwrap().clone();
+            std::fs::create_dir_all(file).unwrap();
+            let errors = FAILURES.load(Relaxed);
+            drop(batch);
+            assert!(drain());
+            assert!(FAILURES.load(Relaxed) > errors);
+            assert!(slot.dirty.load(Relaxed));
+            std::fs::remove_dir(file).unwrap();
+            assert_eq!(
+                Batch::new(root)
+                    .load(&a, "typescript", false)
+                    .unwrap()
+                    .0
+                    .revision,
+                revision
+            );
+            assert!(drain());
+            assert!(!slot.dirty.load(Relaxed));
+            assert!(Snapshot::new(file.to_owned()).rows[&sha256_hex(b"a.ts")]
+                .matches(&revision, "typescript"));
+        });
+    }
+
+    #[test]
+    fn grouped_growth_rechecks_alone_and_publishes_only_consumed_inputs() {
+        workspace(|root, file| {
+            let a = root.join("a.ts");
+            let b = root.join("b.ts");
+            let batch = Batch::new(root);
+            let mut results =
+                batch.load_group(vec![(&b, "typescript", 1), (&a, "typescript", 100)], false);
+            // b no longer fits its walk hint. No truncated parse or speculative publication.
+            let cache = batch.snapshot.as_ref().unwrap();
+            assert!(cache.snapshot().rows.is_empty());
+            let summary = results.next().unwrap().unwrap().0;
+            assert_eq!(summary.source, std::fs::read_to_string(&b).unwrap());
+            assert_eq!(summary.symbols[0].name, "alpha");
+            assert_eq!(cache.snapshot().order, [sha256_hex(b"b.ts")]);
+            drop(results);
+            drop(batch);
+            assert!(drain());
+            let saved = Snapshot::new(file.to_owned());
+            assert_eq!(saved.order, [sha256_hex(b"b.ts")]);
+        });
     }
 
     #[test]
@@ -589,6 +846,7 @@ mod tests {
                     );
                 }
             });
+            assert!(drain());
             let saved = Snapshot::new(file.to_owned());
             assert_eq!(saved.rows.len(), 2);
             assert!(saved.rows.values().all(|row| row.has_facts));
@@ -598,7 +856,7 @@ mod tests {
     #[test]
     fn late_lookup_can_only_upgrade_a_matching_summary() {
         workspace(|root, file| {
-            let mut slow = Batch::new(root);
+            let slow = Batch::new(root);
             let mut peer = Batch::new(root);
             let a = root.join("a.ts");
             let b = root.join("b.ts");
@@ -615,6 +873,7 @@ mod tests {
             slow.commit("typescript", stale);
             drop(peer);
             drop(slow);
+            assert!(drain());
             let saved = Snapshot::new(file.to_owned());
             assert!(saved.rows[&sha256_hex(b"a.ts")].has_facts);
             let row = &saved.rows[&sha256_hex(b"b.ts")];
@@ -632,6 +891,7 @@ mod tests {
             b.load_tree(&root.join("b.ts"), "typescript").unwrap();
             drop(b);
             drop(a);
+            assert!(drain());
             let saved = Snapshot::new(file.to_owned());
             assert_eq!(saved.rows.len(), 2);
             assert!(saved.rows[&sha256_hex(b"a.ts")].has_facts);
@@ -649,6 +909,7 @@ mod tests {
             let mut fresh = Batch::new(root);
             fresh.load_tree(&root.join("b.ts"), "typescript").unwrap();
             drop(fresh);
+            assert!(drain());
             let saved = Snapshot::new(file.to_owned());
             assert_eq!(saved.rows.len(), 1);
             assert!(saved.rows.contains_key(&sha256_hex(b"b.ts")));

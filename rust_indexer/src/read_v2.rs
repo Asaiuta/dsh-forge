@@ -11,6 +11,7 @@ use crate::budget::{
     truncate_line, BatchBudget, V2Error, READ_LINE_MAX_CHARS, READ_MAX_LINES,
     READ_SOURCE_BYTES, READ_WINDOW_BYTES,
 };
+use crate::compact_render::read::{batch_bytes, ReadDisplay};
 use crate::guard::sha256_hex;
 use crate::semantic_index::QueryBatch;
 use crate::lang;
@@ -41,7 +42,32 @@ pub fn split_target(raw: &str) -> (String, Option<String>) {
 
 /// BOM-stripped, LF-normalized text with a strict UTF-8 gate (`sourceRead`).
 pub fn read_source(file: &str) -> Result<(String, String), V2Error> {
-    let meta = std::fs::metadata(file).map_err(|e| {
+    read_source_limited(file, READ_SOURCE_BYTES)
+}
+
+/// A file can grow after directory enumeration or even during the read.
+/// One probe byte distinguishes a full reservation from a truncated source.
+pub(super) fn read_source_limited(file: &str, limit: u64) -> Result<(String, String), V2Error> {
+    let limit = limit.min(READ_SOURCE_BYTES);
+    let read_error = |e| {
+        V2Error::eio(
+            format!("read {file}: {e}"),
+            "retry; if it persists the file may be locked",
+        )
+    };
+    // On Windows, inspect a grouped input through the same open handle. For
+    // regular single-file calls preserve stat errors; on Unix reject FIFOs
+    // before opening them even when the walk supplied a size hint.
+    let opened = if cfg!(windows) && limit < READ_SOURCE_BYTES {
+        Some(std::fs::File::open(file).map_err(read_error)?)
+    } else {
+        None
+    };
+    let meta = match &opened {
+        Some(input) => input.metadata(),
+        None => std::fs::metadata(file),
+    }
+    .map_err(|e| {
         V2Error::eio(
             format!("stat {file}: {e}"),
             r#"check the workspace-relative path with files("src/*.ts")"#,
@@ -53,30 +79,51 @@ pub fn read_source(file: &str) -> Result<(String, String), V2Error> {
             "pass a file path; directories are searched with forge_query search",
         ));
     }
-    if meta.len() > READ_SOURCE_BYTES {
-        return Err(V2Error::epage(
-            format!("{file} exceeds the {}-byte AST source cap", READ_SOURCE_BYTES),
+    let too_large = || {
+        V2Error::epage(
+            format!("{file} exceeds the {limit}-byte AST source cap"),
             r#"only AST symbol reading has this whole-file cap. Use read("a.ts:1-20") for text or read("a.bin", format="hex") for bytes"#,
-        ));
-    }
-    let bytes = std::fs::read(file).map_err(|e| {
-        V2Error::eio(
-            format!("read {file}: {e}"),
-            "retry; if it persists the file may be locked",
         )
-    })?;
+    };
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    let input = match opened {
+        Some(input) => input,
+        None => std::fs::File::open(file).map_err(read_error)?,
+    };
+    input
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    decode_source(file, bytes, None).map_err(|(error, _)| error)
+}
+
+// Keep invalid bytes available for a mixed batch: the text stream has
+// distinct diagnostics for binary magic and an incomplete UTF-8 suffix.
+fn decode_source(
+    file: &str,
+    bytes: Vec<u8>,
+    revision: Option<String>,
+) -> Result<(String, String), (V2Error, Vec<u8>)> {
     if bytes.contains(&0) {
-        return Err(V2Error::eparam(
+        let error = V2Error::eparam(
             format!("{file} looks binary (NUL byte) — binary text is unsupported"),
             r#"inspect raw bytes with read("a.bin", format="hex")"#,
-        ));
+        );
+        return Err((error, bytes));
     }
-    let revision = sha256_hex(&bytes);
-    let text = String::from_utf8(bytes).map_err(|_| {
-        V2Error::eparam(
+    let revision = revision.unwrap_or_else(|| sha256_hex(&bytes));
+    let text = String::from_utf8(bytes).map_err(|invalid| {
+        let error = V2Error::eparam(
             format!("{file} is not valid UTF-8"),
             r#"inspect raw bytes with read("a.bin", format="hex")"#,
-        )
+        );
+        (error, invalid.into_bytes())
     })?;
     let text = if text.starts_with('\u{feff}') || text.contains('\r') {
         normalize(&text)
@@ -297,24 +344,87 @@ pub(crate) fn opened_identity(file: &std::fs::File) -> Result<(u64, u64), V2Erro
     }
 }
 
+struct OpenInput {
+    input: std::fs::File,
+    before: std::fs::Metadata,
+    identity: (u64, u64),
+}
+
+impl OpenInput {
+    fn open(file: &str) -> Result<Self, V2Error> {
+        let input = std::fs::File::open(file).map_err(|e| {
+            V2Error::eio(
+                format!("open {file}: {e}"),
+                "check the file exists and is readable",
+            )
+        })?;
+        let before = input.metadata()?;
+        let identity = opened_identity(&input)?;
+        if !before.is_file() {
+            return Err(V2Error::eio(
+                format!("not a file: {file}"),
+                "pass a regular file path",
+            ));
+        }
+        Ok(Self {
+            input,
+            before,
+            identity,
+        })
+    }
+
+    fn verify(&self, file: &str, bytes: u64) -> Result<(), V2Error> {
+        let Self {
+            input,
+            before,
+            identity,
+        } = self;
+        let after = input.metadata()?;
+        let current_file = std::fs::File::open(file).map_err(|e| {
+            V2Error::erev(
+                format!("file disappeared or became unreadable during the read: {e}"),
+                "retry the read",
+            )
+        })?;
+        let current = current_file.metadata()?;
+        if *identity != opened_identity(&current_file)?
+            || bytes != before.len()
+            || after.len() != before.len()
+            || current.len() != before.len()
+            || !same_identity(before, &after)
+            || !same_identity(before, &current)
+            || after.modified().ok() != before.modified().ok()
+            || current.modified().ok() != before.modified().ok()
+        {
+            return Err(V2Error::erev(
+                "file changed while streaming the read",
+                "retry before combining this output with another page",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn scan_bytes(
     file: &str,
+    visit: impl FnMut(&[u8]) -> Result<(), V2Error>,
+) -> Result<(String, u64), V2Error> {
+    scan_open(file, &mut OpenInput::open(file)?, visit)
+}
+
+#[cfg(test)]
+thread_local! {
+    static STREAM_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scan_open(
+    file: &str,
+    opened: &mut OpenInput,
     mut visit: impl FnMut(&[u8]) -> Result<(), V2Error>,
 ) -> Result<(String, u64), V2Error> {
-    let mut input = std::fs::File::open(file).map_err(|e| {
-        V2Error::eio(
-            format!("open {file}: {e}"),
-            "check the file exists and is readable",
-        )
-    })?;
-    let before = input.metadata()?;
-    let identity = opened_identity(&input)?;
-    if !before.is_file() {
-        return Err(V2Error::eio(
-            format!("not a file: {file}"),
-            "pass a regular file path",
-        ));
-    }
+    #[cfg(test)]
+    STREAM_SCANS.set(STREAM_SCANS.get() + 1);
+    let input = &mut opened.input;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0u64;
@@ -329,38 +439,39 @@ fn scan_bytes(
         bytes += count as u64;
         visit(&buffer[..count])?;
     }
-    let after = input.metadata()?;
-    let current_file = std::fs::File::open(file).map_err(|e| {
-        V2Error::erev(
-            format!("file disappeared or became unreadable during the read: {e}"),
-            "retry the read",
-        )
-    })?;
-    let current = current_file.metadata()?;
-    if identity != opened_identity(&current_file)?
-        || bytes != before.len()
-        || after.len() != before.len()
-        || current.len() != before.len()
-        || !same_identity(&before, &after)
-        || !same_identity(&before, &current)
-        || after.modified().ok() != before.modified().ok()
-        || current.modified().ok() != before.modified().ok()
-    {
-        return Err(V2Error::erev(
-            "file changed while streaming the read",
-            "retry before combining this output with another page",
-        ));
-    }
+    opened.verify(file, bytes)?;
     Ok((format!("{:x}", hasher.finalize()), bytes))
 }
 
 /// Incremental strict UTF-8 decoding with the same BOM/CRLF/CR normalization
 /// as normalize(). A split code point needs at most three retained bytes.
-fn scan_text(file: &str, mut visit: impl FnMut(char)) -> Result<String, V2Error> {
+fn scan_text(file: &str, visit: impl FnMut(char)) -> Result<String, V2Error> {
+    scan_text_open(file, &mut OpenInput::open(file)?, visit)
+}
+
+fn scan_text_open(
+    file: &str,
+    opened: &mut OpenInput,
+    visit: impl FnMut(char),
+) -> Result<String, V2Error> {
+    decode_text(
+        file,
+        |chunk| scan_open(file, opened, chunk).map(|r| r.0),
+        visit,
+    )
+}
+
+type ChunkVisitor<'a> = dyn FnMut(&[u8]) -> Result<(), V2Error> + 'a;
+
+fn decode_text(
+    file: &str,
+    scan: impl FnOnce(&mut ChunkVisitor<'_>) -> Result<String, V2Error>,
+    mut visit: impl FnMut(char),
+) -> Result<String, V2Error> {
     let mut pending = Vec::with_capacity(64 * 1024 + 4);
     let mut first = true;
     let mut after_cr = false;
-    let (revision, _) = scan_bytes(file, |chunk| {
+    let revision = scan(&mut |chunk| {
         pending.extend_from_slice(chunk);
         let valid = match std::str::from_utf8(&pending) {
             Ok(_) => pending.len(),
@@ -575,6 +686,39 @@ fn stream_window(
     Ok((revision, rows.line, window))
 }
 
+fn symbol_language(file: &str) -> Result<&'static str, V2Error> {
+    lang::detect_lang(file)
+        .filter(|l| lang::supported(l))
+        .ok_or_else(|| {
+            V2Error::eparam(
+                format!(
+                    "unsupported language for symbol reading: {}",
+                    filename_of(file)
+                ),
+                "use a line range instead",
+            )
+        })
+}
+
+fn symbol_lines(
+    parsed: &crate::source_index::Summary,
+    name: &str,
+) -> Result<(u64, u64, String), V2Error> {
+    if parsed.partial {
+        return Err(V2Error::eparam(
+            "source has syntax errors; exact symbol selection refused",
+            "fix or read the file with a line range",
+        ));
+    }
+    let resolved = resolve_symbol_exact(&parsed.symbols, name)?;
+    let start = resolved.comment_start_line.unwrap_or(resolved.start_line) as u64;
+    Ok((
+        start,
+        resolved.end_line as u64,
+        resolved.qualified_name.clone(),
+    ))
+}
+
 fn symbol_range(
     file: &str,
     name: &str,
@@ -588,31 +732,19 @@ fn symbol_range(
     ),
     V2Error,
 > {
-    let language = lang::detect_lang(file)
-        .filter(|l| lang::supported(l))
-        .ok_or_else(|| {
-            V2Error::eparam(
-                format!(
-                    "unsupported language for symbol reading: {}",
-                    filename_of(file)
-                ),
-                "use a line range instead",
-            )
-        })?;
+    let language = symbol_language(file)?;
     let parsed = match batch {
-        Some(cache) => cache.load(&Path::new(file).canonicalize()?, language, false)?.0,
-        None => crate::source_index::load(Path::new(file), language)?.summary.clone(),
+        Some(cache) => {
+            cache
+                .load(&Path::new(file).canonicalize()?, language, false)?
+                .0
+        }
+        None => crate::source_index::load(Path::new(file), language)?
+            .summary
+            .clone(),
     };
-    if parsed.partial {
-        return Err(V2Error::eparam(
-            "source has syntax errors; exact symbol selection refused",
-            "fix or read the file with a line range",
-        ));
-    }
-    let resolved = resolve_symbol_exact(&parsed.symbols, name)?;
-    let start = resolved.comment_start_line.unwrap_or(resolved.start_line) as u64;
-    let end = (resolved.end_line as u64).min(parsed.source.split('\n').count() as u64);
-    let qualified = resolved.qualified_name.clone();
+    let (start, end, qualified) = symbol_lines(&parsed, name)?;
+    let end = end.min(parsed.source.split('\n').count() as u64);
     Ok((parsed, start, end, qualified))
 }
 
@@ -620,9 +752,7 @@ fn rel_path(root: Option<&str>, path: &str) -> String {
     let Some(root) = root else {
         return path.to_string();
     };
-    let file = Path::new(path);
-    file.strip_prefix(root).unwrap_or(file).to_string_lossy()
-        .replace(std::path::MAIN_SEPARATOR, "/")
+    crate::paths::rel_forward(root, path)
 }
 
 /// Mode tag the caller's request resolves to.
@@ -800,7 +930,7 @@ fn read_one_file(
     limit: Option<u64>,
     root: Option<&str>,
 ) -> Result<(Value, String), V2Error> {
-    read_one_file_mode(file, symbol, offset, limit, None, root, &mut QueryBatch::default())
+    read_one_file_mode(file, symbol, offset, limit, None, root, &mut QueryBatch::default()).map(ReadDisplay::rpc)
 }
 
 #[cfg(test)]
@@ -809,7 +939,7 @@ fn read_one_file_tail(
     tail: u64,
     root: Option<&str>,
 ) -> Result<(Value, String), V2Error> {
-    read_one_file_mode(file, None, None, None, Some(tail), root, &mut QueryBatch::default())
+    read_one_file_mode(file, None, None, None, Some(tail), root, &mut QueryBatch::default()).map(ReadDisplay::rpc)
 }
 
 fn read_one_file_mode(
@@ -820,7 +950,7 @@ fn read_one_file_mode(
     tail: Option<u64>,
     root: Option<&str>,
     batch: &mut QueryBatch,
-) -> Result<(Value, String), V2Error> {
+) -> Result<(Value, ReadDisplay), V2Error> {
     let requested_limit = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
     if requested_limit == 0 || offset == Some(0) || tail == Some(0) {
         return Err(V2Error::eparam(
@@ -870,17 +1000,15 @@ fn read_one_file_mode(
         };
     let total = range_end - range_start + 1;
     let from = tail_start.unwrap_or_else(|| offset.unwrap_or(range_start));
+    let display = ReadDisplay::Text { path: shown_path.clone(), numbered: window.rendered, tail: tail.is_some() };
     // Past the last line is a finished read, not an error.
     if from > range_end {
-        let rendered = format!(
-            "<path>{shown_path}</path>\n<type>file</type>\n<content>\n(offset is past the last line; total {total} lines)\n</content>\n[revision={revision}]",
-        );
         let value = json!({
             "items": [], "complete": true, "total": total, "snapshot": revision,
-            "fileLines": file_lines, "eof": true, "displayTruncated": false,
-            "symbol": symbol_name,
+            "fileLines": file_lines, "eof": true,
+            "displayTruncated": false, "symbol": symbol_name,
         });
-        return Ok((value, rendered));
+        return Ok((value, display));
     }
     // An explicit range can be complete before EOF. Only the unserved
     // portion of this selection should prompt the caller to continue.
@@ -907,13 +1035,6 @@ fn read_one_file_mode(
         item.insert("symbol".into(), json!(sym));
     }
 
-    let mut lines = vec![
-        format!("<path>{shown_path}</path>"),
-        "<type>file</type>".to_string(),
-        "<content>".to_string(),
-        window.rendered,
-        String::new(),
-    ];
     let mut notes = Vec::new();
     if let Some(line) = window.first_clipped {
         let selection = json!([format!("{shown_path}:{line}")]);
@@ -922,35 +1043,8 @@ fn read_one_file_mode(
         let note = if note.len() <= 256 { note } else {
             format!(r#"Text clipped at {READ_LINE_MAX_CHARS} characters per line. Use read(files=["file:{line}"]) with this path for the first clipped line."#)
         };
-        lines.push(note.clone());
         notes.push(note);
     }
-    if window.capped || remaining {
-        if tail.is_some() {
-            lines.push(format!(
-                "(Tail output capped. Showing trailing lines {}-{} of {total}.)",
-                from, window.end_line
-            ));
-        } else {
-            lines.push(format!(
-                "(Output capped. Showing lines {}-{}. Use offset={} to continue.)",
-                from,
-                window.end_line,
-                window.end_line + 1
-            ));
-        }
-    } else if let Some(sym) = &symbol_name {
-        lines.push(format!(
-            "(Symbol {sym}: lines {}-{} of {file_lines}.)",
-            from, window.end_line
-        ));
-    } else if !eof {
-        lines.push(format!("(Requested lines {from}-{} of {file_lines}.)", window.end_line));
-    } else {
-        lines.push(format!("(End of file - total {total} lines)"));
-    }
-    lines.push("</content>".to_string());
-    lines.push(format!("[revision={revision}]"));
     let mut value = json!({ "items": [read_item_value(item)], "complete": complete, "total": total,
         "snapshot": revision, "symbol": symbol_name, "fileLines": file_lines,
         "eof": eof, "displayTruncated": clipped, "notes": notes });
@@ -960,7 +1054,7 @@ fn read_one_file_mode(
             .unwrap()
             .insert("nextOffset".into(), json!(window.end_line + 1));
     }
-    Ok((value, lines.join("\n")))
+    Ok((value, display))
 }
 
 fn read_hex(
@@ -968,7 +1062,7 @@ fn read_hex(
     offset: Option<u64>,
     limit: Option<u64>,
     root: Option<&str>,
-) -> Result<(Value, String), V2Error> {
+) -> Result<(Value, ReadDisplay), V2Error> {
     let from = offset.unwrap_or(1);
     let limit = limit.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES);
     if from == 0 || limit == 0 {
@@ -1049,16 +1143,6 @@ fn read_hex(
             "endLine": end, "total": total, "text": text, "complete": complete,
         })]
     };
-    let footer = if complete {
-        format!("End of file - total {total} hex rows ({bytes} bytes)")
-    } else {
-        format!(
-            r#"Showing hex rows {from}-{end} of {total}. Continue with read({}, format="hex", offset={})."#,
-            json!(shown_path),
-            end + 1
-        )
-    };
-    let rendered = format!("<path>{shown_path}</path>\n<type>hex</type>\n<content>\n{text}\n\n({footer})\n</content>\n[revision={revision}]");
     let mut value =
         json!({ "items": items, "complete": complete, "total": total, "snapshot": revision });
     if !complete {
@@ -1067,7 +1151,7 @@ fn read_hex(
             .unwrap()
             .insert("nextOffset".into(), json!(end + 1));
     }
-    Ok((value, rendered))
+    Ok((value, ReadDisplay::Hex { path: shown_path, bytes }))
 }
 
 fn filename_of(path: &str) -> String {
@@ -1187,75 +1271,25 @@ pub fn selections_of(value: &Value) -> Result<Vec<Selection>, V2Error> {
     Ok(out)
 }
 
-/// Build exactly the two channels budgeted by the batch reader.
+/// Keep presentation fields out of the serialized value budget.
 fn batch_page(
     items: &[Value],
-    parts: &[String],
     total: usize,
     snapshot: &str,
     page_complete: bool,
     cursor: Option<&str>,
     failed: usize,
-) -> (Value, String) {
+) -> Value {
     let success = page_complete && failed == 0;
     let mut value = json!({ "items": items, "complete": success, "pageComplete": page_complete,
         "total": total, "snapshot": snapshot, "failed": failed, "successComplete": success });
     if let Some(id) = cursor {
         value["nextCursor"] = json!(id);
     }
-    let rendered = format!("{}\n{}", batch_header(&value), parts.join("\n"));
-    (value, rendered)
+    value
 }
 
-fn batch_header(value: &Value) -> String {
-    let delivered = value["items"].as_array().into_iter().flatten()
-        .filter(|item| item.get("error").is_none()).count();
-    let failed = value["failed"].as_u64().unwrap_or(0);
-    let more = value["pageComplete"] == false;
-    let retry = if failed > 0 { ", retry only failed selections" } else { "" };
-    let resume = value["nextCursor"].as_str()
-        .map(|id| format!(r#", continue with read(cursor="{id}")"#)).unwrap_or_default();
-    format!("[batch deliveredThisPage={delivered}, failed={failed}, more={more}{resume}{retry}, snapshot={}]",
-        value["snapshot"].as_str().unwrap_or_default())
-}
-
-/// Character paging remains lossless for batch reads. Only the requested
-/// fragment is retained, while the scan counts the whole selected range.
-struct SelectedChars {
-    start: u64,
-    end: u64,
-    line: u64,
-    offset: usize,
-    total: usize,
-    fragment: String,
-}
-
-impl SelectedChars {
-    fn new(start: u64, end: u64, offset: usize) -> Self {
-        Self {
-            start,
-            end,
-            line: 1,
-            offset,
-            total: 0,
-            fragment: String::new(),
-        }
-    }
-    fn push(&mut self, ch: char) {
-        let selected = self.line >= self.start
-            && self.line <= self.end
-            && (ch != '\n' || self.line < self.end);
-        if selected {
-            if self.total >= self.offset && self.fragment.len() < READ_WINDOW_BYTES {
-                self.fragment.push(ch);
-            }
-            self.total += 1;
-        }
-        if ch == '\n' {
-            self.line += 1;
-        }
-    }
-}
+mod batch;
 
 struct SelectionRead {
     path: String,
@@ -1265,45 +1299,6 @@ struct SelectionRead {
     end_line: u64,
     total: usize,
     fragment: String,
-}
-
-fn read_selection(selection: &Selection, offset: usize, batch: Option<&mut crate::semantic_index::Batch>) -> Result<SelectionRead, V2Error> {
-    let (revision, selected) = if let Some(name) = &selection.symbol {
-        let (parsed, start, end, _) = symbol_range(&selection.path, name, batch)?;
-        let text = parsed.source.as_str();
-        let revision = parsed.revision.clone();
-        let mut selected = SelectedChars::new(start, end, offset);
-        for ch in text.chars() {
-            selected.push(ch);
-        }
-        (revision, selected)
-    } else {
-        let mut selected = SelectedChars::new(
-            selection.start_line.unwrap_or(1),
-            selection.end_line.unwrap_or(u64::MAX),
-            offset,
-        );
-        let revision = scan_text(&selection.path, |ch| selected.push(ch))?;
-        (revision, selected)
-    };
-    if selected.start > selected.line {
-        return Err(V2Error::eparam(
-            format!(
-                "startLine exceeds {}'s {} lines",
-                selection.path, selected.line
-            ),
-            "check the selection range",
-        ));
-    }
-    Ok(SelectionRead {
-        path: selection.path.clone(),
-        revision,
-        file_lines: selected.line,
-        start_line: selected.start,
-        end_line: selected.end.min(selected.line),
-        total: selected.total,
-        fragment: selected.fragment,
-    })
 }
 
 /// One shared page across the selections, with a separate cap per channel.
@@ -1316,7 +1311,10 @@ fn read_many(
     root: Option<&str>,
     budget: BatchBudget,
 ) -> Result<(Value, String, BatchState), V2Error> {
-    read_many_in(selections, prior, root, budget, &mut QueryBatch::default())
+    let (value, state) = read_many_in(selections, prior, root, budget, &mut QueryBatch::default())?;
+    let (value, rendered) = ReadDisplay::rpc((value, ReadDisplay::Batch));
+    assert_eq!(batch_bytes(&value), rendered.len());
+    Ok((value, rendered, state))
 }
 
 fn read_many_in(
@@ -1325,33 +1323,16 @@ fn read_many_in(
     root: Option<&str>,
     budget: BatchBudget,
     batch: &mut QueryBatch,
-) -> Result<(Value, String, BatchState), V2Error> {
+) -> Result<(Value, BatchState), V2Error> {
     let (mut index, mut offset) = prior.map(|p| (p.index, p.offset)).unwrap_or((0, 0));
     let mut failed = prior.map_or(0, |p| p.failed);
     let mut revisions = prior.map(|p| p.revisions.clone()).unwrap_or_default();
-    let mut prepared = Vec::with_capacity(selections.len());
-    let mut cache = root.filter(|_| selections.iter().any(|s| s.symbol.is_some()))
-        .and_then(|r| Path::new(r).canonicalize().ok()).map(|r| batch.get(&r));
-    for (selection_index, selection) in selections.iter().enumerate() {
-        let current_offset = if selection_index == index { offset } else { 0 };
-        // Recheck every page, including paths that did not exist on page 1.
-        let result = if let Some(root) = root {
-            match crate::static_query::canonical_file_for_query(Path::new(root), &selection.path) {
-                Ok(path) => {
-                    let mut resolved = selection.clone();
-                    resolved.path = path.to_string_lossy().into_owned();
-                    read_selection(&resolved, current_offset, cache.as_deref_mut())
-                }
-                Err(error) if error.code == "EIO" => Err(error),
-                Err(error) => return Err(error),
-            }
-        } else {
-            read_selection(selection, current_offset, None)
-        };
+    let (prepared, fatal) = batch::prepare(selections, root, batch, index, offset);
+    for (selection, result) in selections.iter().zip(&prepared) {
         if result.is_err() && prior.is_some_and(|p| p.revisions.contains_key(&selection.path)) {
             return Err(V2Error::ecursor("a previously readable batch file is unavailable", "restart with files"));
         }
-        if let Ok(source) = &result {
+        if let Ok(source) = result {
             if revisions
                 .get(&selection.path)
                 .is_some_and(|known| known != &source.revision)
@@ -1363,7 +1344,9 @@ fn read_many_in(
             }
             revisions.insert(selection.path.clone(), source.revision.clone());
         }
-        prepared.push(result);
+    }
+    if let Some(error) = fatal {
+        return Err(error);
     }
     let identity: Vec<Value> = revisions
         .iter()
@@ -1371,7 +1354,6 @@ fn read_many_in(
         .collect();
     let snapshot = sha256_hex(serde_json::to_string(&identity).unwrap().as_bytes());
     let mut items: Vec<Value> = Vec::new();
-    let mut rendered_parts: Vec<String> = Vec::new();
     let cursor_reserve = format!("forge_c{}", u64::MAX);
     while index < selections.len() && items.len() < 20 {
         let selection = &selections[index];
@@ -1380,22 +1362,18 @@ fn read_many_in(
             Err(error) => {
                 let shown_path = rel_path(root, &selection.path);
                 let item = json!({ "index": index, "path": shown_path, "error": error.to_value() });
-                let part = format!("{shown_path}\n{}", error.rendered());
-                let mut page_items = items.clone();
-                page_items.push(item.clone());
-                let mut page_parts = rendered_parts.clone();
-                page_parts.push(part.clone());
+                items.push(item);
                 let complete = index + 1 == selections.len();
-                let (value, rendered) = batch_page(
-                    &page_items,
-                    &page_parts,
+                let value = batch_page(
+                    &items,
                     selections.len(),
                     &snapshot,
                     complete,
                     (!complete).then_some(cursor_reserve.as_str()),
                     failed + 1,
                 );
-                if !budget.fits(&value, &rendered) {
+                if !budget.fits_bytes(&value, batch_bytes(&value)) {
+                    items.pop();
                     if items.is_empty() {
                         return Err(V2Error::epage(
                             "error item exceeds the batch output budget",
@@ -1404,8 +1382,6 @@ fn read_many_in(
                     }
                     break;
                 }
-                items.push(item);
-                rendered_parts.push(part);
                 failed += 1;
                 index += 1;
                 offset = 0;
@@ -1418,7 +1394,7 @@ fn read_many_in(
         let revision = &source.revision;
         let total = source.total;
         let chars: Vec<char> = source.fragment.chars().collect();
-        let candidate = |count: usize| {
+        let mut candidate = |count: usize| {
             let end = offset + count;
             let fragment: String = chars[..count].iter().collect();
             let complete = end == total;
@@ -1430,30 +1406,25 @@ fn read_many_in(
                 "offset": offset, "end": end, "total": total,
                 "text": fragment, "complete": complete,
             });
-            let part = format!("{shown_path} L{start_line}-{end_line} [{offset}:{end}/{total}]\n[revision={revision}]\n{fragment}");
-            let mut page_items = items.clone();
-            page_items.push(item.clone());
-            let mut page_parts = rendered_parts.clone();
-            page_parts.push(part.clone());
+            items.push(item);
             let page_complete = complete && index + 1 == selections.len();
-            let (value, rendered) = batch_page(
-                &page_items,
-                &page_parts,
+            let value = batch_page(
+                &items,
                 selections.len(),
                 &snapshot,
                 page_complete,
                 (!page_complete).then_some(cursor_reserve.as_str()),
                 failed,
             );
-            (item, part, budget.fits(&value, &rendered))
+            (items.pop().unwrap(), budget.fits_bytes(&value, batch_bytes(&value)))
         };
         let mut count = chars.len();
         let mut selected = candidate(count);
-        if !selected.2 {
+        if !selected.1 {
             let (mut low, mut high) = (0usize, count.saturating_sub(1));
             while low < high {
                 let middle = (low + high).div_ceil(2);
-                if candidate(middle).2 {
+                if candidate(middle).1 {
                     low = middle
                 } else {
                     high = middle - 1
@@ -1462,7 +1433,7 @@ fn read_many_in(
             count = low;
             selected = candidate(count);
         }
-        let (item, part, fits) = selected;
+        let (item, fits) = selected;
         if !fits || (count == 0 && offset < total) {
             if items.is_empty() {
                 return Err(V2Error::epage(
@@ -1473,7 +1444,6 @@ fn read_many_in(
             break;
         }
         let end = offset + count;
-        rendered_parts.push(part);
         items.push(item);
         if end != total {
             offset = end;
@@ -1491,16 +1461,8 @@ fn read_many_in(
         revisions,
         failed,
     };
-    let (value, rendered) = batch_page(
-        &items,
-        &rendered_parts,
-        selections.len(),
-        &snapshot,
-        complete,
-        None,
-        failed,
-    );
-    Ok((value, rendered, state))
+    let value = batch_page(&items, selections.len(), &snapshot, complete, None, failed);
+    Ok((value, state))
 }
 
 #[cfg(test)]
@@ -1768,6 +1730,37 @@ mod tests {
     }
 
     #[test]
+    fn compact_symbol_read_bounds_clipped_and_escaped_labels_without_changing_rpc() {
+        let long = "A".repeat(34_000);
+        let clipped = format!("class {long} {{\nf(){{ //{}\n}}\n}}", "x".repeat(2_001));
+        let escaped = format!("class A {{\n[`{}`]() {{\nfunction f(){{}}\n}}\n}}", "\t".repeat(34_000));
+        for (tag, source) in [("clipped.js", clipped), ("escaped.js", escaped)] {
+            let file = temp_file(tag, &source);
+            let path = file.to_str().unwrap();
+            let (value, display) = read_one_file_mode(
+                path, Some("f"), None, None, None, None, &mut QueryBatch::default(),
+            ).unwrap();
+            let compact = display.query(&value);
+            let (raw, rpc) = read_one_file(path, Some("f"), None, None, None).unwrap();
+            let _ = std::fs::remove_file(file);
+            assert_eq!(raw, value);
+            let name = value["items"][0]["symbol"].as_str().unwrap();
+            assert!(rpc.contains(&format!("(Symbol {name}: lines ")));
+            assert!(compact.len() <= READ_WINDOW_BYTES, "{tag}: {} bytes", compact.len());
+            assert!(compact.contains(value["snapshot"].as_str().unwrap()));
+            if tag == "clipped.js" {
+                assert_eq!(compact.matches(name).count(), 1);
+                assert!(compact.contains("First clipped line 2"));
+                assert!(compact.contains("... (line truncated to 2000 chars)"));
+            } else {
+                assert!(compact.contains("escaped.js#[symbol omitted]"));
+                assert!(compact.contains("3: function f(){}"));
+                assert!(!compact.contains('\t'));
+            }
+        }
+    }
+
+    #[test]
     fn read_one_file_rel_path_output_when_inside_root() {
         let dir = std::env::temp_dir().join(format!("dsh-read-root-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2000,7 +1993,7 @@ mod tests {
         assert_eq!(first["total"], 3);
         assert_eq!(first["nextOffset"], 2);
         assert!(rendered.contains("00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f"));
-        let (last, rendered) = read_hex(file.to_str().unwrap(), Some(3), Some(1), None).unwrap();
+        let (last, rendered) = read_hex(file.to_str().unwrap(), Some(3), Some(1), None).map(ReadDisplay::rpc).unwrap();
         assert!(rendered.contains("20 21 22"));
         assert_eq!(last["complete"], true);
         assert_eq!(last["snapshot"], first["snapshot"]);
@@ -2076,6 +2069,85 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, unix))]
+    fn mixed_batch_scans_once_per_physical_file_and_page() {
+        let raw = "\u{feff}export function first() {}\r\nexport function last() {}\r\n";
+        let file = temp_file("batch-source.ts", raw);
+        let alias = file.with_extension("alias.ts");
+        std::fs::hard_link(&file, &alias).unwrap();
+        let bad = temp_file("batch-bad.ts", "");
+        std::fs::write(&bad, [0xe3, 0x80]).unwrap();
+        let selections = selections_of(&json!([
+            {"path":file,"startLine":2,"endLine":2},
+            {"path":bad,"symbol":"invalid"},
+            {"path":alias,"symbol":"first"},
+            {"path":bad},
+            {"path":file,"symbol":"last"},
+            {"path":file,"startLine":2,"endLine":2},
+            {"path":alias,"startLine":3}
+        ]))
+        .unwrap();
+        for text in [raw.to_owned(), raw.replace("first", "other")] {
+            std::fs::write(&file, &text).unwrap();
+            STREAM_SCANS.set(0);
+            let (page, _, state) =
+                read_many(&selections, None, None, BatchBudget::Standalone).unwrap();
+            assert_eq!(STREAM_SCANS.get(), 2);
+            let rows = &page["items"];
+            assert_eq!(rows[0]["text"], "export function last() {}");
+            assert_eq!(rows[0]["text"], rows[4]["text"]);
+            assert_eq!(rows[0]["text"], rows[5]["text"]);
+            assert_eq!(rows[6]["text"], "");
+            assert_eq!(rows[6]["fileLines"], 3);
+            assert_eq!(rows[2].get("error").is_some(), text != raw);
+            assert!(rows[1]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not valid UTF-8"));
+            assert!(rows[3]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete UTF-8"));
+            assert_eq!(state.revisions.len(), 2);
+            for name in [&file, &alias] {
+                assert_eq!(
+                    state.revisions[name.to_str().unwrap()],
+                    sha256_hex(text.as_bytes())
+                );
+            }
+        }
+        for path in [alias, file, bad] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn duplicate_ranges_keep_independent_offsets_on_continuation() {
+        let text = "🙂λ".repeat(14_000);
+        let file = temp_file("batch-repeat", &text);
+        let selections = selections_of(&json!([{"path":file},{"path":file}])).unwrap();
+        let mut state = None;
+        let mut joined = [String::new(), String::new()];
+        for _ in 0..8 {
+            STREAM_SCANS.set(0);
+            let (page, _, next) =
+                read_many(&selections, state.as_ref(), None, BatchBudget::Standalone).unwrap();
+            assert_eq!(STREAM_SCANS.get(), 1);
+            for row in page["items"].as_array().unwrap() {
+                let target = &mut joined[row["index"].as_u64().unwrap() as usize];
+                assert_eq!(row["offset"], target.chars().count());
+                target.push_str(row["text"].as_str().unwrap());
+            }
+            if next.index == 2 {
+                break;
+            }
+            state = Some(next);
+        }
+        assert_eq!(joined, [text.clone(), text]);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn read_many_rejects_changed_snapshot_on_continuation() {
         let dir = std::env::temp_dir().join(format!("dsh-read-stale-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2110,6 +2182,7 @@ pub fn read(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     execute(parse_request(req)?, root, Some(cursors), batch_budget, &mut QueryBatch::default())
+        .map(ReadDisplay::rpc)
 }
 
 pub fn execute(
@@ -2118,7 +2191,7 @@ pub fn execute(
     cursors: Option<&mut CursorStore>,
     batch_budget: BatchBudget,
     batch: &mut QueryBatch,
-) -> Result<(Value, String), V2Error> {
+) -> Result<(Value, ReadDisplay), V2Error> {
     match mode {
         ReadMode::Single {
             path,
@@ -2128,7 +2201,7 @@ pub fn execute(
             tail,
             hex,
         } => {
-            let (mut value, rendered) = if hex {
+            let (mut value, display) = if hex {
                 read_hex(&path, offset, limit, root)?
             } else {
                 read_one_file_mode(&path, symbol.as_deref(), offset, limit, tail, root, batch)?
@@ -2138,7 +2211,7 @@ pub fn execute(
                     obj.remove("symbol");
                 }
             }
-            Ok((value, rendered))
+            Ok((value, display))
         }
         ReadMode::Many { files, cursor } => {
             let cursors = CursorStore::require(cursors)?;
@@ -2160,24 +2233,21 @@ pub fn execute(
                 Some(state) => &state.selections,
                 None => &files,
             };
-            let (mut value, mut rendered, state) = read_many_in(selections, prior.as_ref(), root, batch_budget, batch)?;
+            let (mut value, state) = read_many_in(selections, prior.as_ref(), root, batch_budget, batch)?;
             if value["pageComplete"] == false {
                 let next = cursors.put(cursor_key, state.to_json())?;
                 value
                     .as_object_mut()
                     .unwrap()
                     .insert("nextCursor".into(), json!(next));
-                // The first line belongs to us. Never replace markers in file text.
-                let header_end = rendered.find('\n').unwrap_or(rendered.len());
-                rendered.replace_range(..header_end, &batch_header(&value));
             }
-            if !batch_budget.fits(&value, &rendered) {
+            if !batch_budget.fits_bytes(&value, batch_bytes(&value)) {
                 return Err(V2Error::epage(
                     "batch output exceeds its serialized budget",
                     r#"read smaller ranges, e.g. read(["a.ts:1-20"])"#,
                 ));
             }
-            Ok((value, rendered))
+            Ok((value, ReadDisplay::Batch))
         }
     }
 }

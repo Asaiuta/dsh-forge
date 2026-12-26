@@ -23,7 +23,7 @@ const MAX_STAGED_EDITS: usize = 256;
 const MAX_STAGED_FILES: usize = 64;
 const MAX_STEPS_PER_FILE: usize = crate::edit_tool::MAX_STEPS;
 
-fn plan_key(root: &str) -> String {
+pub(crate) fn plan_key(root: &str) -> String {
     format!("query-edit:ops:{root}")
 }
 
@@ -73,8 +73,16 @@ fn stage_row(
     Ok(())
 }
 
-/// Phase 1: parse `dsl`, validate, resolve short revisions, and return a host lock plan.
-pub fn ops_plan(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
+fn plan_root(req: &Value) -> Result<&str, V2Error> {
+    req.get("root")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| V2Error::eparam("root is required", "pass the active workspace root"))
+}
+
+/// Parse once, before admission, so known local plans only fence their workspace.
+pub(crate) fn parse_plan(req: &Value) -> Result<OpsCmd, V2Error> {
     let dsl = req
         .get("dsl")
         .or_else(|| req.get("cmd"))
@@ -82,20 +90,28 @@ pub fn ops_plan(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String
         .ok_or_else(|| {
             V2Error::eparam(
                 "opsPlan.dsl is required",
-                r#"Example: commit(capsuleId="...", reason="...")"#,
+                format!("Example: {}", crate::dsl::op_example("commit")),
             )
         })?;
-    let root = req
-        .get("root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| V2Error::eparam("root is required", "pass the active workspace root"))?;
+    plan_root(req)?;
+    crate::dsl::parse_ops(dsl)
+}
+
+/// Phase 1: parse `dsl`, validate, resolve short revisions, and return a host lock plan.
+pub fn ops_plan(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
+    plan_parsed(req, parse_plan(req)?, cursors)
+}
+
+pub(crate) fn plan_parsed(
+    req: &Value,
+    cmd: OpsCmd,
+    cursors: &mut CursorStore,
+) -> Result<(Value, String), V2Error> {
+    let root = plan_root(req)?;
     let rev_scope = req.get("revScope").and_then(Value::as_str).unwrap_or("");
     let actor = req.get("actor").and_then(Value::as_str).unwrap_or("unknown");
     let dsh = req.get("dsh").cloned();
 
-    let cmd = crate::dsl::parse_ops(dsl)?;
     // Team hosts must resolve ownership before a preview can create a capsule.
     if req.get("taskOnly") == Some(&Value::Bool(true)) {
         let task = match &cmd {
@@ -735,12 +751,7 @@ fn plan_rewrite(
 
 /// Phase 2: consume `planId` and execute the planned mutation inside host locks.
 pub fn ops_commit(req: &Value, cursors: &mut CursorStore) -> Result<(Value, String), V2Error> {
-    let root = req
-        .get("root")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| V2Error::eparam("root is required", "pass the active workspace root"))?;
+    let root = plan_root(req)?;
     let plan_id = req
         .get("planId")
         .and_then(Value::as_str)
@@ -903,6 +914,7 @@ mod tests {
         assert!(rendered.contains("revision=r"), "rendered={rendered}");
         assert!(std::fs::read_to_string(&file).unwrap().contains("x + 2"));
 
+        crate::semantic_index::reset(Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -929,6 +941,7 @@ mod tests {
         assert_eq!(ops_commit(&commit, &mut store).unwrap_err().code, "ECURSOR");
         assert_eq!(std::fs::read_to_string(dir.join("a.ts")).unwrap(), source);
         assert_eq!(std::fs::read_to_string(dir.join("b.ts")).unwrap(), "// changed");
+        crate::semantic_index::reset(Some(&dir));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

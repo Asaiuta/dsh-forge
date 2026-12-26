@@ -97,7 +97,7 @@ pub(super) fn inspect(
                 continue;
             }
             if let Some(digest) = node.after.or(node.before) {
-                recorded.insert(node.file.replace('\\', "/"), (batch.id, digest));
+                recorded.insert(crate::paths::forward(&node.file), (batch.id, digest));
             }
         }
     })?;

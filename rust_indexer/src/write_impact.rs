@@ -7,6 +7,7 @@
 //! 3. Concise, runnable `verify:` command hints, with a 30 s session-level LRU cooldown
 //!    that suppresses repeated test reminders while always emitting export-change alerts.
 
+use crate::paths::normalize_path_key;
 use crate::candidates;
 use crate::collect::FileSyntax;
 use crate::lang;
@@ -116,19 +117,11 @@ fn expired(deadline: Instant) -> bool {
 }
 
 fn normalize_rel_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
+    let normalized = crate::paths::forward(path);
     normalized
         .trim_start_matches("./")
         .trim_start_matches('/')
         .to_string()
-}
-
-fn path_key(path: &str) -> String {
-    if cfg!(windows) {
-        path.to_ascii_lowercase()
-    } else {
-        path.to_string()
-    }
 }
 
 fn parent_dir(rel: &str) -> &str {
@@ -908,7 +901,7 @@ fn build_verify_command(
     match ext.as_str() {
         "rs" => {
             let cargo = nearest_cargo_toml(top_test, cargo_files, root);
-            if let Some(rt) = rust_touched.filter(|r| path_key(&r.rel_path) == path_key(top_test)) {
+            if let Some(rt) = rust_touched.filter(|r| normalize_path_key(&r.rel_path) == normalize_path_key(top_test)) {
                 let test_name = rust_exact_test_path(top_test, cargo.as_deref(), &rt.qualified_name);
                 return Some(match cargo {
                     Some(manifest) => {
@@ -993,7 +986,7 @@ pub fn analyze(workspace_root: &str, changed: &[ChangedFile<'_>]) -> Vec<String>
         }
         let dir = parent_dir(&rel).to_string();
         changed_dirs.insert(dir.clone());
-        changed_keys.insert(path_key(&rel));
+        changed_keys.insert(normalize_path_key(&rel));
         changed_paths.push(rel.clone());
 
         if is_test_file(&rel) {
@@ -1085,7 +1078,7 @@ pub fn analyze(workspace_root: &str, changed: &[ChangedFile<'_>]) -> Vec<String>
             if lang::detect_lang(&rel).is_none() {
                 continue;
             }
-            if changed_keys.contains(&path_key(&rel)) {
+            if changed_keys.contains(&normalize_path_key(&rel)) {
                 continue;
             }
             if is_test_file(&rel) {

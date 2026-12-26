@@ -145,11 +145,7 @@ pub fn inspect(names: &[String], root: &str) -> Result<(Value, String), V2Error>
     let mut complete = true;
     for name in names {
         let file = crate::static_query::canonical_file_for_query(&root, name)?;
-        let path = file
-            .strip_prefix(&root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
+        let path = crate::paths::display_path(&root, &file);
         let (source, revision) = crate::read_v2::read_source(&file.to_string_lossy())?;
         let language = format(&file).or_else(|| crate::lang::detect_lang(&path));
         let (issues, truncated) = match language {

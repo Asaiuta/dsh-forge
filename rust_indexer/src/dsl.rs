@@ -12,6 +12,13 @@ use crate::symbols_v2::{self, OutlineDetail, SymbolSpec};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
+mod contract;
+#[cfg(test)]
+mod contract_tests;
+
+use contract::{AnalysisOp, CommandOp, Flag, Op, SourceOp, TransformOp};
+pub use contract::{AggregateOp, TraversalKind};
+
 const MAX_DEPTH: usize = 32;
 pub const MAX_STEPS: usize = 16;
 pub(crate) const MAX_BATCH_TARGETS: usize = 200;
@@ -26,52 +33,35 @@ const MAX_JS_SAFE_INTEGER: u64 = (1 << 53) - 1;
 const DEFAULT_OUTPUT_SLICE_BYTES: u64 = 8 * 1024;
 const MAX_OUTPUT_SLICE_BYTES: u64 = 32 * 1024;
 
-/// Authoritative per-operation usage examples, shared between parser errors
-/// and semantic validation so an error in `outline(...)` never misleads with
-/// a `read([...])` example.
-pub fn op_example(op: &str) -> &'static str {
-    match op {
-        "files" => r#"files("src/**/*.ts", limit=50) or files(["src/*.ts","lib/*.ts"])"#,
-        "search" => r#"search("TODO", path="src") or search(["TODO","FIXME"], glob="*.ts")"#,
-        "read" => r#"read("src/a.ts:1-30") or read(["a.ts:1-30","b.ts#render"])"#,
-        "outline" => r#"outline("a.ts") or outline(["a.ts","b.ts"], detail="full")"#,
-        "symbols" => r#"symbols("render", path="src")"#,
-        "refs" => r#"refs("a.ts#render") or refs("render", path="src")"#,
-        "graph" => r#"graph(glob="*.ts", dir="src") or graph(files=["[id].tsx","b.ts"])"#,
-        "bridges" => r#"bridges("ipc", view="issues")"#,
-        "diagnostics" => r#"diagnostics("a.ts") or diagnostics(["a.ts","b.ts"])"#,
-        "unit" => r#"unit("a.ts#render") or unit(["a.ts#foo","b.ts#bar"])"#,
-        "unitCallers" => r#"unitCallers("a.ts#render", maxFiles=20)"#,
-        "slice" => r#"slice("a.ts:10")"#,
-        "history" => r#"history(limit=10), history(keyword="fix", pathContains="src") or history(1, node="b1:n0")"#,
-        "diff" => r#"diff("head"), diff("staged"), diff("worktree", paths=["a.ts","b.ts"], includePatch=true) or diff("b1", view="both")"#,
-        "stat" => r#"stat("a.ts") or stat(["a.ts","b.ts"])"#,
-        "bashOutput" => r#"bashOutput("b1", stream="stderr", offset=0, limit=8192)"#,
-        "dependencies" => r#"dependencies("src/a.ts") or graph() | dependencies("src/a.ts")"#,
-        "dependents" => r#"dependents("src/a.ts") or graph() | dependents("src/a.ts")"#,
-        "impact" => r#"impact("src/a.ts", maxDepth=5)"#,
-        "pathBetween" => r#"pathBetween("src/a.ts", "src/b.ts")"#,
-        "filter" => r#"files() | filter(path ^= "src/")"#,
-        "project" => r#"search("TODO") | project(path, line, text)"#,
-        "limit" => r#"files() | limit(20)"#,
-        "count" => r#"search("TODO") | count()"#,
-        "distinct" => r#"search("TODO") | distinct(path)"#,
-        "groupBy" => r#"search("TODO") | groupBy(path) | top(10, by=count)"#,
-        "sortBy" => r#"outline("a.ts") | sortBy(startLine)"#,
-        "top" => r#"search("TODO") | groupBy(path) | top(10, by=count)"#,
-        "aggregate" => r#"search("TODO") | groupBy(path) | aggregate(sum=count, max=count)"#,
-        "join" => r#"files("src/*.ts") | join(symbols("run"), on=path)"#,
-        "resolve" => r#"resolve(ticket="t1", choice="0")"#,
-        "commit" => r#"commit(capsuleId="c1", reason="apply preview")"#,
-        "move" => r#"move("a.ts", "b.ts", revision="r1", reason="rename")"#,
-        "copy" => r#"copy("a.ts", "b.ts", revision="r1", reason="duplicate")"#,
-        "remove" => r#"remove("a.ts", revision="r1", reason="cleanup")"#,
-        "replace" => r#"replace("src", "old", "new", glob=["*.ts"], reason="rename")"#,
-        "rollback" => r#"rollback(target="latest", reason="undo", mode="preview")"#,
-        "recover" => r#"recover()"#,
-        "rewrite" => r#"rewrite(from='unitCallers("a.ts#fn")', appendArg="3", reason="add arg") or rewrite("a.ts", target="old", replace="new", reason="fix")"#,
-        _ => r#"read(["a.ts:1-30","b.ts#render"]) or search("TODO", path="src")"#,
+pub fn op_example(op: &str) -> String {
+    match Op::parse(op) {
+        Some(op) => {
+            let mut text = String::new();
+            for (_, example) in op.meta().examples() {
+                if !text.is_empty() {
+                    text.push_str(" or ");
+                }
+                text.push_str(example);
+            }
+            text
+        }
+        None => contract::default_query(),
     }
+}
+
+fn operation_names(commands: bool) -> String {
+    Op::ALL.iter()
+        .filter(|op| matches!(op, Op::Command(_)) == commands)
+        .map(|op| {
+            let meta = op.meta();
+            if meta.flags.contains(&Flag::Standalone) {
+                format!("standalone {}", meta.name)
+            } else {
+                meta.name.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn dsl_err(op: Option<&str>, message: impl Into<String>, pos: Option<usize>) -> V2Error {
@@ -79,7 +69,7 @@ fn dsl_err(op: Option<&str>, message: impl Into<String>, pos: Option<usize>) -> 
     if let Some(col) = pos {
         msg.push_str(&format!(" at column {}", col + 1));
     }
-    let example = op.map(op_example).unwrap_or_else(|| op_example(""));
+    let example = op_example(op.unwrap_or_default());
     V2Error::eparam(msg, format!("Example: {example}"))
 }
 
@@ -182,25 +172,6 @@ pub struct FilterSpec {
     pub field: String,
     pub op: FilterOp,
     pub value: Option<Value>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum TraversalKind {
-    Dependencies,
-    Dependents,
-    Impact,
-    PathBetween,
-}
-
-impl TraversalKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TraversalKind::Dependencies => "dependencies",
-            TraversalKind::Dependents => "dependents",
-            TraversalKind::Impact => "impact",
-            TraversalKind::PathBetween => "pathBetween",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -505,7 +476,7 @@ pub enum QueryStep {
         by: Option<String>,
     },
     Aggregate {
-        specs: Vec<(String, String)>,
+        specs: Vec<(AggregateOp, String)>,
     },
     Join {
         source: Box<QueryStep>,
@@ -516,52 +487,44 @@ pub enum QueryStep {
 }
 
 impl QueryStep {
-    pub fn op_name(&self) -> &'static str {
+    fn operation(&self) -> Op {
         match self {
-            QueryStep::BashOutput(_) => "bashOutput",
-            QueryStep::Files { .. } => "files",
-            QueryStep::Search(_) => "search",
-            QueryStep::Read(_) => "read",
-            QueryStep::Outline { .. } => "outline",
-            QueryStep::Symbols(_) => "symbols",
-            QueryStep::Refs(_) => "refs",
-            QueryStep::Graph { .. } => "graph",
-            QueryStep::Bridges { .. } => "bridges",
-            QueryStep::Diagnostics { .. } => "diagnostics",
-            QueryStep::Unit { .. } => "unit",
-            QueryStep::UnitCallers(_) => "unitCallers",
-            QueryStep::Slice(_) => "slice",
-            QueryStep::History(_) => "history",
-            QueryStep::Diff(_) => "diff",
-            QueryStep::Stat { .. } => "stat",
-            QueryStep::Traversal { kind, .. } => kind.as_str(),
-            QueryStep::Filter(_) => "filter",
-            QueryStep::Project(_) => "project",
-            QueryStep::Limit(_) => "limit",
-            QueryStep::Count => "count",
-            QueryStep::Distinct(_) => "distinct",
-            QueryStep::GroupBy(_) => "groupBy",
-            QueryStep::SortBy { .. } => "sortBy",
-            QueryStep::Top { .. } => "top",
-            QueryStep::Aggregate { .. } => "aggregate",
-            QueryStep::Join { .. } => "join",
+            Self::BashOutput { .. } => Op::Source(SourceOp::BashOutput),
+            Self::Files { .. } => Op::Source(SourceOp::Files),
+            Self::Search { .. } => Op::Source(SourceOp::Search),
+            Self::Read { .. } => Op::Source(SourceOp::Read),
+            Self::Outline { .. } => Op::Source(SourceOp::Outline),
+            Self::Symbols { .. } => Op::Source(SourceOp::Symbols),
+            Self::Refs { .. } => Op::Source(SourceOp::Refs),
+            Self::Graph { .. } => Op::Source(SourceOp::Graph),
+            Self::Bridges { .. } => Op::Source(SourceOp::Bridges),
+            Self::Diagnostics { .. } => Op::Source(SourceOp::Diagnostics),
+            Self::Unit { .. } => Op::Source(SourceOp::Unit),
+            Self::UnitCallers { .. } => Op::Source(SourceOp::UnitCallers),
+            Self::Slice { .. } => Op::Source(SourceOp::Slice),
+            Self::History { .. } => Op::Source(SourceOp::History),
+            Self::Diff { .. } => Op::Source(SourceOp::Diff),
+            Self::Stat { .. } => Op::Source(SourceOp::Stat),
+            Self::Filter { .. } => Op::Transform(TransformOp::Filter),
+            Self::Project { .. } => Op::Transform(TransformOp::Project),
+            Self::Limit { .. } => Op::Transform(TransformOp::Limit),
+            Self::Count { .. } => Op::Transform(TransformOp::Count),
+            Self::Distinct { .. } => Op::Transform(TransformOp::Distinct),
+            Self::GroupBy { .. } => Op::Transform(TransformOp::GroupBy),
+            Self::SortBy { .. } => Op::Analysis(AnalysisOp::SortBy),
+            Self::Top { .. } => Op::Analysis(AnalysisOp::Top),
+            Self::Aggregate { .. } => Op::Analysis(AnalysisOp::Aggregate),
+            Self::Join { .. } => Op::Analysis(AnalysisOp::Join),
+            Self::Traversal { kind, .. } => Op::Traversal(*kind),
         }
     }
 
+    pub fn op_name(&self) -> &'static str {
+        self.operation().meta().name
+    }
+
     pub fn is_transform(&self) -> bool {
-        matches!(
-            self,
-            QueryStep::Filter(_)
-                | QueryStep::Project(_)
-                | QueryStep::Limit(_)
-                | QueryStep::Count
-                | QueryStep::Distinct(_)
-                | QueryStep::GroupBy(_)
-                | QueryStep::SortBy { .. }
-                | QueryStep::Top { .. }
-                | QueryStep::Aggregate { .. }
-                | QueryStep::Join { .. }
-        )
+        matches!(self.operation(), Op::Transform(_) | Op::Analysis(_))
     }
 
     pub fn is_traversal(&self) -> bool {
@@ -1265,8 +1228,13 @@ impl Parser {
             ));
         }
         let has_parens = self.is_punct("(", 0);
-        match op {
-            "count" => {
+        match Op::parse(op) {
+            None | Some(Op::Command(_)) => Err(dsl_err(
+                None,
+                format!("unknown query operation {op:?} at steps[{step_index}]. Use {}", operation_names(false)),
+                Some(name_tok.pos),
+            )),
+            Some(Op::Transform(TransformOp::Count)) => {
                 if has_parens {
                     self.expect_punct("(", Some("count"))?;
                     if !self.is_punct(")", 0) {
@@ -1280,17 +1248,17 @@ impl Parser {
                 }
                 Ok(QueryStep::Count)
             }
-            "limit" => self.parse_limit(step_index, has_parens),
-            "project" => {
-                let fields = self.parse_field_list("project", step_index, has_parens, false)?;
+            Some(Op::Transform(TransformOp::Limit)) => self.parse_limit(step_index, has_parens),
+            Some(Op::Transform(TransformOp::Project)) => {
+                let fields = self.parse_field_list(TransformOp::Project, step_index, has_parens, false)?;
                 Ok(QueryStep::Project(fields))
             }
-            "distinct" => {
-                let fields = self.parse_field_list("distinct", step_index, has_parens, true)?;
+            Some(Op::Transform(TransformOp::Distinct)) => {
+                let fields = self.parse_field_list(TransformOp::Distinct, step_index, has_parens, true)?;
                 Ok(QueryStep::Distinct(fields))
             }
-            "groupBy" => {
-                let fields = self.parse_field_list("groupBy", step_index, has_parens, false)?;
+            Some(Op::Transform(TransformOp::GroupBy)) => {
+                let fields = self.parse_field_list(TransformOp::GroupBy, step_index, has_parens, false)?;
                 if fields.iter().any(|f| f == "count") {
                     return Err(dsl_err(
                         Some("groupBy"),
@@ -1300,21 +1268,11 @@ impl Parser {
                 }
                 Ok(QueryStep::GroupBy(fields))
             }
-            "filter" => self.parse_filter(step_index, has_parens),
-            "sortBy" | "top" | "aggregate" | "join" | "dependencies" | "dependents" | "impact"
-            | "pathBetween" => self.parse_analysis(op, step_index, name_tok.pos),
-            "files" | "search" | "read" | "outline" | "symbols" | "refs" | "graph" | "bridges"
-            | "diagnostics" | "unit" | "unitCallers" | "slice" | "history" | "diff" | "stat" | "bashOutput" => {
-                self.parse_source(op, step_index, has_parens)
+            Some(Op::Transform(TransformOp::Filter)) => self.parse_filter(step_index, has_parens),
+            Some(operation @ (Op::Analysis(_) | Op::Traversal(_))) => {
+                self.parse_analysis(operation, step_index, name_tok.pos)
             }
-            _ => Err(dsl_err(
-                None,
-                format!(
-                    "unknown query operation {:?} at steps[{step_index}]. Use files, search, read, outline, symbols, refs, graph, bridges, diagnostics, unit, unitCallers, slice, history, diff, stat, dependencies, dependents, impact, pathBetween, filter, project, limit, count, distinct, groupBy, sortBy, top, aggregate, join, or standalone bashOutput",
-                    op
-                ),
-                Some(name_tok.pos),
-            )),
+            Some(Op::Source(source)) => self.parse_source(source, step_index, has_parens),
         }
     }
 
@@ -1329,7 +1287,7 @@ impl Parser {
         self.expect_punct("(", Some("limit"))?;
         let val = if self.peek(0).kind == TokenKind::Ident && self.is_punct("=", 1) {
             let key = self.consume();
-            if key.value != "count" {
+            if !TransformOp::Limit.meta().accepts(&key.value) {
                 return Err(dsl_err(
                     Some("limit"),
                     format!("steps[{step_index}] (limit) only accepts count"),
@@ -1360,11 +1318,12 @@ impl Parser {
 
     fn parse_field_list(
         &mut self,
-        op: &str,
+        transform: TransformOp,
         step_index: usize,
         has_parens: bool,
         allow_empty: bool,
     ) -> Result<Vec<String>, V2Error> {
+        let op = transform.meta().name;
         if !has_parens {
             if allow_empty {
                 return Ok(Vec::new());
@@ -1381,7 +1340,7 @@ impl Parser {
             self.consume();
         } else if self.peek(0).kind == TokenKind::Ident && self.is_punct("=", 1) {
             let key = self.consume();
-            if key.value != "fields" {
+            if !transform.meta().accepts(&key.value) {
                 return Err(dsl_err(
                     Some(op),
                     format!("steps[{step_index}] ({op}) only accepts fields"),
@@ -1564,6 +1523,7 @@ impl Parser {
             filter_spec_from_map(obj.as_object().unwrap(), step_index)?
         } else if self.peek(0).kind == TokenKind::Ident && self.is_punct("=", 1) {
             let named = self.parse_named_args_only(step_index, "filter")?;
+            check_keys("filter", &named, |key| TransformOp::Filter.meta().accepts(key))?;
             if let Some(where_val) = named.get("where") {
                 if named.len() != 1 || !where_val.is_object() {
                     return Err(dsl_err(
@@ -1592,52 +1552,33 @@ impl Parser {
 
     fn parse_analysis(
         &mut self,
-        op: &str,
+        operation: Op,
         step_index: usize,
         op_pos: usize,
     ) -> Result<QueryStep, V2Error> {
+        let meta = operation.meta();
+        let op = meta.name;
         self.expect_punct("(", Some(op))?;
         let mut args = Map::new();
         let mut join_source: Option<QueryStep> = None;
 
-        if op == "join" {
+        if operation == Op::Analysis(AnalysisOp::Join) {
             let tok = self.consume();
-            let src_op = tok.value.strip_prefix("q.").unwrap_or(&tok.value);
-            if tok.kind != TokenKind::Ident
-                || !matches!(
-                    src_op,
-                    "files"
-                        | "search"
-                        | "outline"
-                        | "symbols"
-                        | "refs"
-                        | "graph"
-                        | "unit"
-                        | "unitCallers"
-                        | "slice"
-                )
-                || !self.is_punct("(", 0)
-            {
-                return Err(dsl_err(
-                    Some("join"),
-                    "join expects one read-only lookup, e.g. join(symbols(\"run\"), on=path)",
-                    Some(tok.pos),
-                ));
-            }
+            let name = tok.value.strip_prefix("q.").unwrap_or(&tok.value);
+            let source = Op::parse(name).filter(|op| {
+                tok.kind == TokenKind::Ident && self.is_punct("(", 0) && op.meta().flags.contains(&Flag::Lookup)
+            });
+            let Some(Op::Source(source)) = source else {
+                return Err(dsl_err(Some(op), "join expects one read-only lookup", Some(tok.pos)));
+            };
             // A join lookup is independent: it cannot inherit the left paths.
-            join_source = Some(self.parse_source(src_op, 0, true)?);
+            join_source = Some(self.parse_source(source, 0, true)?);
             if !self.is_punct(")", 0) {
                 self.expect_punct(",", Some("join"))?;
             }
         }
 
-        let mut positional: Vec<&'static str> = match op {
-            "sortBy" => vec!["field"],
-            "top" => vec!["count"],
-            "pathBetween" => vec!["from", "to"],
-            "dependencies" | "dependents" | "impact" => vec!["target"],
-            _ => Vec::new(),
-        };
+        let mut positional = meta.positional.iter().copied();
         let mut saw_named = false;
 
         while !self.is_punct(")", 0) {
@@ -1646,18 +1587,19 @@ impl Parser {
                 let k = self.consume().value;
                 self.consume();
                 k
-            } else if !saw_named && !positional.is_empty() {
-                positional.remove(0).to_string()
             } else {
-                return Err(dsl_err(
-                    Some(op),
-                    format!("{op} expects key=value arguments"),
-                    Some(self.peek(0).pos),
-                ));
+                let Some(key) = positional.next().filter(|_| !saw_named) else {
+                    return Err(dsl_err(
+                        Some(op),
+                        format!("{op} expects key=value arguments"),
+                        Some(self.peek(0).pos),
+                    ));
+                };
+                key.to_string()
             };
 
             let tok = self.peek(0).clone();
-            let is_field_arg = op == "aggregate"
+            let is_field_arg = operation == Op::Analysis(AnalysisOp::Aggregate)
                 || matches!(key.as_str(), "field" | "by" | "on" | "right");
             let is_literal_ident = tok.kind == TokenKind::Ident
                 && matches!(tok.value.as_str(), "true" | "false" | "null");
@@ -1682,15 +1624,17 @@ impl Parser {
         }
         self.expect_punct(")", Some(op))?;
 
-        match op {
-            "sortBy" => {
-                check_allowed_keys(op, &args, &["field", "desc"])?;
+        // Aggregate keys are decoded and validated together below.
+        if operation != Op::Analysis(AnalysisOp::Aggregate) {
+            check_keys(op, &args, |key| meta.accepts(key))?;
+        }
+        match operation {
+            Op::Analysis(AnalysisOp::SortBy) => {
                 let field = req_field_path(op, &args, "field")?;
                 let desc = opt_bool(op, &args, "desc")?.unwrap_or(false);
                 Ok(QueryStep::SortBy { field, desc })
             }
-            "top" => {
-                check_allowed_keys(op, &args, &["count", "by"])?;
+            Op::Analysis(AnalysisOp::Top) => {
                 let count = args
                     .get("count")
                     .and_then(Value::as_u64)
@@ -1713,17 +1657,19 @@ impl Parser {
                 };
                 Ok(QueryStep::Top { count, by })
             }
-            "aggregate" => {
-                check_allowed_keys(op, &args, &["sum", "avg", "min", "max"])?;
+            Op::Analysis(AnalysisOp::Aggregate) => {
                 if args.is_empty() {
                     return Err(dsl_err(
                         Some("aggregate"),
-                        "aggregate requires at least one of sum, avg, min, max",
+                        format!("aggregate requires at least one of {}", AggregateOp::KEYS.join(", ")),
                         Some(op_pos),
                     ));
                 }
                 let mut specs = Vec::with_capacity(args.len());
                 for (k, v) in args {
+                    let operator = AggregateOp::parse(&k).ok_or_else(|| {
+                        dsl_err(Some(op), format!("unknown argument {k:?} for {op}"), None)
+                    })?;
                     let field = v
                         .as_str()
                         .filter(|s| validate_field_path(s))
@@ -1731,12 +1677,11 @@ impl Parser {
                             dsl_err(Some("aggregate"), format!("invalid aggregate field for {k}"), None)
                         })?
                         .to_string();
-                    specs.push((k, field));
+                    specs.push((operator, field));
                 }
                 Ok(QueryStep::Aggregate { specs })
             }
-            "join" => {
-                check_allowed_keys(op, &args, &["on", "right", "kind"])?;
+            Op::Analysis(AnalysisOp::Join) => {
                 let source = join_source.ok_or_else(|| {
                     dsl_err(Some("join"), "join needs a read-only lookup", Some(op_pos))
                 })?;
@@ -1763,19 +1708,7 @@ impl Parser {
                     kind,
                 })
             }
-            "dependencies" | "dependents" | "impact" | "pathBetween" => {
-                let kind = match op {
-                    "dependencies" => TraversalKind::Dependencies,
-                    "dependents" => TraversalKind::Dependents,
-                    "impact" => TraversalKind::Impact,
-                    _ => TraversalKind::PathBetween,
-                };
-                let allowed: &[&str] = match kind {
-                    TraversalKind::Dependencies | TraversalKind::Dependents => &["target", "files"],
-                    TraversalKind::Impact => &["target", "maxDepth", "files"],
-                    TraversalKind::PathBetween => &["from", "to", "maxDepth", "files"],
-                };
-                check_allowed_keys(op, &args, allowed)?;
+            Op::Traversal(kind) => {
                 let (from, to) = if kind == TraversalKind::PathBetween {
                     (req_nonempty_str(op, &args, "from")?, Some(req_nonempty_str(op, &args, "to")?))
                 } else {
@@ -1798,16 +1731,17 @@ impl Parser {
                     scope: graph_scope(op, &mut args)?,
                 })
             }
-            _ => unreachable!(),
+            Op::Source(_) | Op::Transform(_) | Op::Command(_) => unreachable!("not an analysis step"),
         }
     }
 
     fn parse_source(
         &mut self,
-        op: &str,
+        source: SourceOp,
         step_index: usize,
         has_parens: bool,
     ) -> Result<QueryStep, V2Error> {
+        let op = source.meta().name;
         let mut args = Map::new();
         let mut positional: Option<(Value, usize)> = None;
         if has_parens {
@@ -1856,7 +1790,8 @@ impl Parser {
             }
             self.expect_punct(")", Some(op))?;
         }
-        let step = compile_source_step(op, step_index, args, positional)?;
+        check_keys(op, &args, |key| source.meta().accepts(key))?;
+        let step = compile_source_step(source, step_index, args, positional)?;
         if (step_index == 0 && step.is_inherited_fanout())
             || matches!(&step, QueryStep::Diagnostics { targets: BatchTarget::Inherited }) {
             return Err(dsl_err(Some(op), format!("{op} requires an explicit target here"), None));
@@ -1881,79 +1816,15 @@ impl Parser {
             ));
         }
         let op = name_tok.value.as_str();
-        let (pos_names, allowed): (&[&str], &[&str]) = match op {
-            "resolve" => (&["ticket", "choice"], &["ticket", "choice", "teamTaskId", "receipt"]),
-            "commit" => (&["capsuleId", "reason"], &["capsuleId", "reason", "teamTaskId", "receipt"]),
-            "move" => (
-                &["path", "destination"],
-                &["path", "destination", "revision", "reason", "teamTaskId"],
-            ),
-            "copy" => (
-                &["path", "destination"],
-                &["path", "destination", "revision", "reason", "teamTaskId"],
-            ),
-            "remove" => (&["path"], &["path", "revision", "reason", "teamTaskId"]),
-            "replace" => (
-                &["path", "pattern", "replacement"],
-                &[
-                    "path",
-                    "pattern",
-                    "replacement",
-                    "glob",
-                    "maxReplacements",
-                    "maxFiles",
-                    "reason",
-                    "dryRun",
-                    "teamTaskId",
-                    "receipt",
-                    "allowSyntaxErrors",
-                ],
-            ),
-            "rollback" => (
-                &["target"],
-                &[
-                    "target",
-                    "reason",
-                    "mode",
-                    "rollbackMode",
-                    "planRevision",
-                    "path",
-                    "teamTaskId",
-                ],
-            ),
-            "recover" => (&[], &[]),
-            "rewrite" => (
-                &["path"],
-                &[
-                    "from",
-                    "path",
-                    "revision",
-                    "node",
-                    "step",
-                    "target",
-                    "replace",
-                    "symbol",
-                    "nearLine",
-                    "wrap",
-                    "insertBefore",
-                    "insertAfter",
-                    "appendArg",
-                    "appendParam",
-                    "reason",
-                    "teamTaskId",
-                    "receipt",
-                ],
-            ),
-            _ => {
-                return Err(dsl_err(
-                    Some("commit"),
-                    format!(
-                        "unknown command {op:?}; use resolve, commit, move, copy, remove, replace, rollback, recover, rewrite"
-                    ),
-                    Some(name_tok.pos),
-                ))
-            }
+        let Some(Op::Command(command)) = Op::parse(op) else {
+            return Err(dsl_err(
+                Some("commit"),
+                format!("unknown command {op:?}; use {}", operation_names(true)),
+                Some(name_tok.pos),
+            ));
         };
+        let meta = command.meta();
+        let pos_names = meta.positional;
 
         self.expect_punct("(", Some(op))?;
         let mut positional = Vec::new();
@@ -1975,7 +1846,7 @@ impl Parser {
                         Some(key_tok.pos),
                     ));
                 }
-                if !allowed.contains(&key_tok.value.as_str()) {
+                if !meta.accepts(&key_tok.value) {
                     return Err(dsl_err(
                         Some(op),
                         format!("unknown argument {:?} for {op}", key_tok.value),
@@ -2038,7 +1909,7 @@ impl Parser {
             args.insert(k, v);
         }
 
-        compile_ops_cmd(op, args)
+        compile_ops_cmd(command, args)
     }
 
     fn parse_ops_value(&mut self, op: &str, depth: usize) -> Result<Value, V2Error> {
@@ -2110,9 +1981,13 @@ pub fn validate_field_path(path: &str) -> bool {
         })
 }
 
-fn check_allowed_keys(op: &str, args: &Map<String, Value>, allowed: &[&str]) -> Result<(), V2Error> {
+fn check_keys(
+    op: &str,
+    args: &Map<String, Value>,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<(), V2Error> {
     for key in args.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !accepts(key) {
             return Err(dsl_err(
                 Some(op),
                 format!("unknown argument {key:?} for {op}"),
@@ -2367,7 +2242,7 @@ fn query_globs(op: &str, value: Option<&Value>) -> Result<Vec<String>, V2Error> 
 
 fn filter_spec_from_map(map: &Map<String, Value>, step_index: usize) -> Result<FilterSpec, V2Error> {
     for k in map.keys() {
-        if !matches!(k.as_str(), "field" | "op" | "value" | "valueJson") {
+        if !contract::FILTER_FIELDS.contains(&k.as_str()) {
             return Err(dsl_err(
                 Some("filter"),
                 format!("steps[{step_index}] (filter) unknown field {k:?}"),
@@ -2448,16 +2323,6 @@ fn bounded_int(
 }
 
 fn compile_search(mut args: Map<String, Value>) -> Result<SearchSpec, V2Error> {
-    const OPTIONS: &[&str] = &[
-        "mode",
-        "limit",
-        "before",
-        "after",
-        "multiline",
-        "outputMode",
-        "cursor",
-        "glob",
-    ];
     let invalid = |message: &str| dsl_err(Some("search"), message, None);
     for (alias, key) in [
         ("query", "pattern"),
@@ -2475,16 +2340,9 @@ fn compile_search(mut args: Map<String, Value>) -> Result<SearchSpec, V2Error> {
         let Value::Object(options) = value else {
             return Err(invalid("search options must be an object"));
         };
-        check_allowed_keys("search", &options, OPTIONS)?;
+        check_keys("search", &options, |key| contract::SEARCH_OPTIONS.contains(&key))?;
         for (key, value) in options {
             args.entry(key).or_insert(value);
-        }
-    }
-    for key in args.keys() {
-        if !OPTIONS.contains(&key.as_str())
-            && !matches!(key.as_str(), "pattern" | "patterns" | "what" | "dir")
-        {
-            return Err(invalid(&format!("unknown argument {key:?} for search")));
         }
     }
     // A singleton DSL array is a scalar (even for regex or multiline). The
@@ -2635,26 +2493,6 @@ fn expand_read_file_shorthand(
 
 fn compile_read(mut args: Map<String, Value>, step_index: usize) -> Result<ReadSpec, V2Error> {
     let invalid = |message: &str| dsl_err(Some("read"), message, None);
-    check_allowed_keys(
-        "read",
-        &args,
-        &[
-            "path",
-            "target",
-            "symbol",
-            "offset",
-            "limit",
-            "tail",
-            "files",
-            "cursor",
-            "format",
-            "sheet",
-            "encoding",
-            "headerMode",
-            "revision",
-            "charOffset",
-        ],
-    )?;
     let format = ReadFormat::parse(args.get("format")).map_err(|e| invalid(&e.message))?;
     if args.contains_key("files") || args.contains_key("cursor") {
         if args.contains_key("offset") || args.contains_key("limit") {
@@ -2765,9 +2603,10 @@ fn compile_read(mut args: Map<String, Value>, step_index: usize) -> Result<ReadS
     Ok(ReadSpec::Single { source, options })
 }
 
-fn compile_symbols(op: &str, args: &mut Map<String, Value>) -> Result<QueryStep, V2Error> {
+fn compile_symbols(source: SourceOp, args: &mut Map<String, Value>) -> Result<QueryStep, V2Error> {
+    let op = source.meta().name;
     let invalid = |message: &str| dsl_err(Some(op), message, None);
-    if op == "symbols" {
+    if source == SourceOp::Symbols {
         for (alias, key) in [("dir", "path"), ("query", "name")] {
             if let Some(value) = args.remove(alias) {
                 if args.insert(key.into(), value).is_some() {
@@ -2782,8 +2621,7 @@ fn compile_symbols(op: &str, args: &mut Map<String, Value>) -> Result<QueryStep,
     }
     let field = |key| symbols_v2::string_arg(args, key).map_err(|e| invalid(&e.message));
     let name = field("name")?;
-    if op == "symbols" {
-        check_allowed_keys(op, args, &["name", "path", "cursor", "view", "mode", "detail"])?;
+    if source == SourceOp::Symbols {
         let view = field("view")?.unwrap_or("definitions");
         if view == "references" && name.is_some_and(|name| name.contains('#')) {
             return Err(invalid("use refs(\"file#symbol\") for a file-qualified reference"));
@@ -2792,7 +2630,6 @@ fn compile_symbols(op: &str, args: &mut Map<String, Value>) -> Result<QueryStep,
             .map(QueryStep::Symbols)
             .map_err(|e| invalid(&e.message));
     }
-    check_allowed_keys(op, args, &["name", "target", "path", "cursor"])?;
     let (name, target_file) = match (name, field("target")?) {
         (Some(name), None) if !name.contains('#') => (name, None),
         (None, Some(target)) => {
@@ -2849,10 +2686,7 @@ fn scan_limit(
 }
 
 fn compile_unit_callers(mut args: Map<String, Value>) -> Result<UnitCallersSpec, V2Error> {
-    let op = "unitCallers";
-    check_allowed_keys(op, &args, &[
-        "target", "path", "symbol", "files", "includeTests", "maxFiles", "maxCalls", "snippet",
-    ])?;
+    let op = SourceOp::UnitCallers.meta().name;
     let (path, symbol) = if let Some(target) = opt_nonempty_str(op, &args, "target")? {
         if args.contains_key("path") || args.contains_key("symbol") {
             return Err(dsl_err(Some(op), "unitCallers cannot combine target with path or symbol", None));
@@ -2880,11 +2714,8 @@ fn compile_unit_callers(mut args: Map<String, Value>) -> Result<UnitCallersSpec,
 }
 
 fn compile_slice(mut args: Map<String, Value>) -> Result<SliceSpec, V2Error> {
-    let op = "slice";
+    let op = SourceOp::Slice.meta().name;
     let invalid = |message: &str| dsl_err(Some(op), message, None);
-    check_allowed_keys(op, &args, &[
-        "target", "entry", "line", "offset", "col", "files", "prop", "maxFiles", "budget",
-    ])?;
     let raw = match (opt_nonempty_str(op, &args, "entry")?, opt_nonempty_str(op, &args, "target")?) {
         (Some(entry), None) | (None, Some(entry)) => entry,
         _ => return Err(invalid("slice requires exactly one entry or target")),
@@ -2960,25 +2791,14 @@ pub(crate) fn compile_history(
     args: &Map<String, Value>,
     input: HistoryInput,
 ) -> Result<HistorySpec, V2Error> {
-    const LIST_KEYS: &[&str] = &[
-        "content", "since", "until", "todoId", "projectId", "pathContains", "keyword",
-        "actor", "kind", "limit", "teamId", "teamTaskId", "agentName", "parentAgentName",
-    ];
-    let op = "history";
+    let op = SourceOp::History.meta().name;
     let strict = input == HistoryInput::Dsl;
-    if strict {
-        for key in args.keys() {
-            if !matches!(key.as_str(), "batch" | "node") && !LIST_KEYS.contains(&key.as_str()) {
-                return Err(dsl_err(Some(op), format!("unknown argument {key:?} for {op}"), None));
-            }
-        }
-    }
     let node = args.get("node").map(|v| {
         v.as_str().and_then(node_address)
             .ok_or_else(|| dsl_err(Some(op), "invalid node; use b1:n0 for the first file of batch 1", None))
     }).transpose()?;
     if let Some(batch) = opt_pos_int(op, args, "batch")? {
-        if let Some(key) = LIST_KEYS.iter().find(|&&key| args.contains_key(key)) {
+        if let Some(key) = contract::HISTORY_FILTERS.iter().find(|&&key| args.contains_key(key)) {
             return Err(dsl_err(Some(op), format!("batch is exclusive with listing parameter {key}"), None));
         }
         if node.is_some_and(|(id, _)| id != batch) {
@@ -3071,7 +2891,7 @@ pub(crate) fn valid_git_path(path: &str) -> bool {
 fn git_paths(value: &Value) -> Result<Vec<String>, V2Error> {
     let mut paths = string_or_array("diff", "paths", value, 1, MAX_DIFF_PATHS)?;
     for path in &mut paths {
-        let raw = path.replace('\\', "/");
+        let raw = crate::paths::forward(path);
         let normalized = raw.split('/').filter(|p| !matches!(*p, "" | "."))
             .collect::<Vec<_>>().join("/");
         if raw.starts_with('/') || raw.ends_with('/') || !valid_git_path(&normalized) {
@@ -3106,7 +2926,7 @@ fn git_globs(value: &Value) -> Result<GitGlobs, V2Error> {
 }
 
 fn compile_diff(args: &Map<String, Value>) -> Result<DiffSpec, V2Error> {
-    let op = "diff";
+    let op = SourceOp::Diff.meta().name;
     let target = req_nonempty_str(op, args, "target")?;
     let target = match target.trim() {
         "head" => GitTarget::Head,
@@ -3121,11 +2941,11 @@ fn compile_diff(args: &Map<String, Value>) -> Result<DiffSpec, V2Error> {
                     .ok_or_else(|| dsl_err(Some(op), "invalid q.diff target", None))?;
                 (id, None)
             };
-            check_allowed_keys(op, args, &["target", "view"])?;
+            check_keys(op, args, |key| matches!(key, "target" | "view"))?;
             return Ok(DiffSpec::Ledger(LedgerDiff { batch, node, view: ledger_view(op, args)? }));
         }
     };
-    check_allowed_keys(op, args, &["target", "paths", "glob", "maxFiles", "includePatch"])?;
+    check_keys(op, args, |key| key == "target" || contract::GIT_DIFF_OPTIONS.contains(&key))?;
     let scope = match (args.get("paths"), args.get("glob")) {
         (Some(_), Some(_)) => return Err(dsl_err(Some(op), "q.diff paths cannot be combined with glob", None)),
         (Some(paths), None) => GitScope::Paths(git_paths(paths)?),
@@ -3146,17 +2966,46 @@ fn compile_diff(args: &Map<String, Value>) -> Result<DiffSpec, V2Error> {
 }
 
 fn compile_source_step(
-    op: &str,
+    source: SourceOp,
     step_index: usize,
     mut args: Map<String, Value>,
     positional: Option<(Value, usize)>,
 ) -> Result<QueryStep, V2Error> {
-    match op {
-        "bashOutput" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "outputRef", val, step_index, op, pos)?;
-            }
-            check_allowed_keys(op, &args, &["outputRef", "stream", "offset", "limit"])?;
+    let meta = source.meta();
+    let op = meta.name;
+    let [primary] = meta.positional else {
+        return Err(dsl_err(Some(op), "missing source selector", None));
+    };
+    // Batch selectors perform their own conflict checks before deduplication.
+    let positional = match (source, positional) {
+        (SourceOp::Outline | SourceOp::Unit | SourceOp::Stat | SourceOp::Diagnostics, target) => target,
+        (_, None) => None,
+        (_, Some((mut value, pos))) => {
+            let key = match source {
+                SourceOp::Search if value.is_array() => "patterns",
+                SourceOp::Read => {
+                    if let Value::Array(list) = &mut value {
+                        if list.len() == 1 && list[0].is_string() {
+                            value = list.remove(0);
+                        }
+                    }
+                    match value {
+                        Value::Array(_) => "files",
+                        Value::String(_) if ["offset", "limit", "tail", "symbol"].iter().any(|k| args.contains_key(*k)) => "path",
+                        Value::String(_) => primary,
+                        _ => return Err(dsl_err(Some(op), "read expects a path/target string or files array", Some(pos))),
+                    }
+                }
+                SourceOp::Refs if value.as_str().is_some_and(|s| s.contains('#')) => "target",
+                SourceOp::Graph => graph_positional_key(&value)?,
+                _ => primary,
+            };
+            assign_unique(&mut args, key, value, step_index, op, pos)?;
+            None
+        }
+    };
+    match source {
+        SourceOp::BashOutput => {
             let output_ref = req_nonempty_str(op, &args, "outputRef")?;
             let stream = match opt_nonempty_str(op, &args, "stream")?.as_deref() {
                 None | Some("stdout") => BashStream::Stdout,
@@ -3179,11 +3028,7 @@ fn compile_source_step(
             }
             Ok(QueryStep::BashOutput(BashOutput { output_ref, stream, offset, limit }))
         }
-        "files" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "glob", val, step_index, op, pos)?;
-            }
-            check_allowed_keys(op, &args, &["glob", "limit", "cursor", "rel", "path", "dir"])?;
+        SourceOp::Files => {
             let dir = match (args.get("dir"), args.get("path"), args.get("rel")) {
                 (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
                     return Err(dsl_err(
@@ -3211,32 +3056,10 @@ fn compile_source_step(
                 cursor,
             })
         }
-        "search" => {
-            if let Some((value, pos)) = positional {
-                let key = if value.is_array() { "patterns" } else { "pattern" };
-                assign_unique(&mut args, key, value, step_index, op, pos)?;
-            }
-            compile_search(args).map(QueryStep::Search)
-        }
-        "read" => {
-            if let Some((value, pos)) = positional {
-                let value = match value {
-                    Value::Array(mut list) if list.len() == 1 && list[0].is_string() => list.remove(0),
-                    other => other,
-                };
-                let key = match value {
-                    Value::Array(_) => "files",
-                    Value::String(_) if ["offset", "limit", "tail", "symbol"].iter().any(|k| args.contains_key(*k)) => "path",
-                    Value::String(_) => "target",
-                    _ => return Err(dsl_err(Some(op), "read expects a path/target string or files array", Some(pos))),
-                };
-                assign_unique(&mut args, key, value, step_index, op, pos)?;
-            }
-            compile_read(args, step_index).map(QueryStep::Read)
-        }
-        "outline" => {
-            check_allowed_keys(op, &args, &["path", "files", "cursor", "detail"])?;
-            let targets = parse_batch_target(op, positional, &mut args, "path", MAX_BATCH_TARGETS)?;
+        SourceOp::Search => compile_search(args).map(QueryStep::Search),
+        SourceOp::Read => compile_read(args, step_index).map(QueryStep::Read),
+        SourceOp::Outline => {
+            let targets = parse_batch_target(op, positional, &mut args, primary, MAX_BATCH_TARGETS)?;
             let cursor = opt_nonempty_str(op, &args, "cursor")?.map(|s| s.trim().to_owned());
             let detail = OutlineDetail::parse(opt_nonempty_str(op, &args, "detail")?.as_deref())
                 .map_err(|e| dsl_err(Some(op), e.message, None))?;
@@ -3253,19 +3076,16 @@ fn compile_source_step(
                 detail,
             })
         }
-        "diagnostics" => {
-            check_allowed_keys(op, &args, &["path", "files"])?;
-            let targets = parse_batch_target(op, positional, &mut args, "path", crate::diagnostics::MAX_PATHS)?;
+        SourceOp::Diagnostics => {
+            let targets = parse_batch_target(op, positional, &mut args, primary, crate::diagnostics::MAX_PATHS)?;
             Ok(QueryStep::Diagnostics { targets })
         }
-        "stat" => {
-            check_allowed_keys(op, &args, &["path", "files"])?;
-            let targets = parse_batch_target(op, positional, &mut args, "path", MAX_BATCH_TARGETS)?;
+        SourceOp::Stat => {
+            let targets = parse_batch_target(op, positional, &mut args, primary, MAX_BATCH_TARGETS)?;
             Ok(QueryStep::Stat { targets })
         }
-        "unit" => {
-            check_allowed_keys(op, &args, &["target", "path", "files", "symbol", "deep", "snippet"])?;
-            let targets = parse_batch_target(op, positional, &mut args, "target", MAX_BATCH_TARGETS)?;
+        SourceOp::Unit => {
+            let targets = parse_batch_target(op, positional, &mut args, primary, MAX_BATCH_TARGETS)?;
             let symbol = opt_nonempty_str(op, &args, "symbol")?.map(|s| s.trim().to_owned());
             if let Some(paths) = targets.paths() {
                 for target in paths {
@@ -3285,34 +3105,15 @@ fn compile_source_step(
                 snippet,
             })
         }
-        "symbols" | "refs" => {
-            if let Some((val, pos)) = positional {
-                let key = if op == "refs" && val.as_str().is_some_and(|s| s.contains('#')) {
-                    "target"
-                } else {
-                    "name"
-                };
-                assign_unique(&mut args, key, val, step_index, op, pos)?;
-            }
-            compile_symbols(op, &mut args)
-        }
-        "graph" => {
-            if let Some((val, pos)) = positional {
-                let key = graph_positional_key(&val)?;
-                assign_unique(&mut args, key, val, step_index, op, pos)?;
-            }
-            check_allowed_keys(op, &args, &["glob", "files", "dir", "includeBridges"])?;
+        SourceOp::Symbols | SourceOp::Refs => compile_symbols(source, &mut args),
+        SourceOp::Graph => {
             Ok(QueryStep::Graph {
                 scope: graph_scope(op, &mut args)?,
                 globs: query_globs(op, args.get("glob"))?,
                 include_bridges: opt_bool(op, &args, "includeBridges")?.unwrap_or(true),
             })
         }
-        "bridges" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "kind", val, step_index, op, pos)?;
-            }
-            check_allowed_keys(op, &args, &["kind", "key", "files", "view", "dir"])?;
+        SourceOp::Bridges => {
             let kind = match opt_nonempty_str(op, &args, "kind")?.as_deref().map(str::trim) {
                 None => None,
                 Some("ipc") => Some(BridgeKind::Ipc),
@@ -3333,35 +3134,10 @@ fn compile_source_step(
                 issues,
             })
         }
-        "unitCallers" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "target", val, step_index, op, pos)?;
-            }
-            compile_unit_callers(args).map(QueryStep::UnitCallers)
-        }
-        "slice" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "entry", val, step_index, op, pos)?;
-            }
-            compile_slice(args).map(QueryStep::Slice)
-        }
-        "history" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "batch", val, step_index, op, pos)?;
-            }
-            compile_history(&args, HistoryInput::Dsl).map(QueryStep::History)
-        }
-        "diff" => {
-            if let Some((val, pos)) = positional {
-                assign_unique(&mut args, "target", val, step_index, op, pos)?;
-            }
-            compile_diff(&args).map(QueryStep::Diff)
-        }
-        _ => Err(dsl_err(
-            None,
-            format!("unsupported source operation {op:?}"),
-            None,
-        )),
+        SourceOp::UnitCallers => compile_unit_callers(args).map(QueryStep::UnitCallers),
+        SourceOp::Slice => compile_slice(args).map(QueryStep::Slice),
+        SourceOp::History => compile_history(&args, HistoryInput::Dsl).map(QueryStep::History),
+        SourceOp::Diff => compile_diff(&args).map(QueryStep::Diff),
     }
 }
 
@@ -3373,12 +3149,17 @@ fn validate_query_pipeline(steps: &[QueryStep]) -> Result<(), V2Error> {
             None,
         ));
     }
-    if steps.len() > 1 && steps.iter().any(|step| matches!(step, QueryStep::BashOutput(_))) {
-        return Err(dsl_err(
-            Some("bashOutput"),
-            "bashOutput is a standalone read step and cannot be piped with other operations",
-            None,
-        ));
+    if steps.len() > 1 {
+        if let Some(meta) = steps.iter()
+            .map(|step| step.operation().meta())
+            .find(|meta| meta.flags.contains(&Flag::Standalone))
+        {
+            return Err(dsl_err(
+                Some(meta.name),
+                format!("{} is a standalone read step and cannot be piped with other operations", meta.name),
+                None,
+            ));
+        }
     }
     if steps[0].is_transform() {
         return Err(dsl_err(
@@ -3512,7 +3293,7 @@ fn compile_file_edit(value: Value) -> Result<EditStep, V2Error> {
         return Err(rewrite_err("rewrite file step must be one edit object"));
     };
     if fields.contains_key("target") || fields.contains_key("replace") {
-        check_allowed_keys("rewrite", &fields, &["target", "replace", "symbol", "nearLine"])?;
+        check_keys("rewrite", &fields, |key| matches!(key, "target" | "replace" | "symbol" | "nearLine"))?;
         for (alias, key) in [("target", "find"), ("replace", "replaceWith")] {
             let value = fields
                 .remove(alias)
@@ -3576,11 +3357,12 @@ fn compile_file_edit(value: Value) -> Result<EditStep, V2Error> {
         }
         _ => return Err(rewrite_err("invalid file step: use target/replace, find/replaceWith, line coordinates, a symbol anchor or op=file with text")),
     };
-    check_allowed_keys("rewrite", fields, allowed)?;
+    check_keys("rewrite", fields, |key| allowed.contains(&key))?;
     Ok(step)
 }
 
-fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2Error> {
+fn compile_ops_cmd(command: CommandOp, mut args: Map<String, Value>) -> Result<OpsCmd, V2Error> {
+    let op = command.meta().name;
     let parse_receipt = |args: &Map<String, Value>| -> Result<Option<String>, V2Error> {
         match args.get("receipt") {
             None => Ok(None),
@@ -3594,40 +3376,40 @@ fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2E
         }
     };
 
-    match op {
-        "resolve" => Ok(OpsCmd::Resolve {
+    match command {
+        CommandOp::Resolve => Ok(OpsCmd::Resolve {
             ticket: req_nonempty_str(op, &args, "ticket")?,
             choice: req_nonempty_str(op, &args, "choice")?,
             team_task_id: opt_nonempty_str(op, &args, "teamTaskId")?,
             receipt: parse_receipt(&args)?,
         }),
-        "commit" => Ok(OpsCmd::Commit {
+        CommandOp::Commit => Ok(OpsCmd::Commit {
             capsule_id: req_nonempty_str(op, &args, "capsuleId")?,
             reason: req_nonempty_str(op, &args, "reason")?,
             team_task_id: opt_nonempty_str(op, &args, "teamTaskId")?,
             receipt: parse_receipt(&args)?,
         }),
-        "move" => Ok(OpsCmd::Move {
+        CommandOp::Move => Ok(OpsCmd::Move {
             path: req_nonempty_str(op, &args, "path")?,
             destination: req_nonempty_str(op, &args, "destination")?,
             revision: req_nonempty_str(op, &args, "revision")?,
             reason: req_nonempty_str(op, &args, "reason")?,
             team_task_id: opt_nonempty_str(op, &args, "teamTaskId")?,
         }),
-        "copy" => Ok(OpsCmd::Copy {
+        CommandOp::Copy => Ok(OpsCmd::Copy {
             path: req_nonempty_str(op, &args, "path")?,
             destination: req_nonempty_str(op, &args, "destination")?,
             revision: req_nonempty_str(op, &args, "revision")?,
             reason: req_nonempty_str(op, &args, "reason")?,
             team_task_id: opt_nonempty_str(op, &args, "teamTaskId")?,
         }),
-        "remove" => Ok(OpsCmd::Remove {
+        CommandOp::Remove => Ok(OpsCmd::Remove {
             path: req_nonempty_str(op, &args, "path")?,
             revision: req_nonempty_str(op, &args, "revision")?,
             reason: req_nonempty_str(op, &args, "reason")?,
             team_task_id: opt_nonempty_str(op, &args, "teamTaskId")?,
         }),
-        "replace" => {
+        CommandOp::Replace => {
             let path = req_nonempty_str(op, &args, "path")?;
             let pattern = req_nonempty_str(op, &args, "pattern")?;
             let replacement = args
@@ -3675,7 +3457,7 @@ fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2E
                 allow_syntax_errors,
             })
         }
-        "rollback" => {
+        CommandOp::Rollback => {
             let target = RollbackTarget::parse(&req_nonempty_str(op, &args, "target")?)?;
             let reason = req_nonempty_str(op, &args, "reason")?;
             if args.contains_key("mode") && args.contains_key("rollbackMode") {
@@ -3724,8 +3506,8 @@ fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2E
                 team_task_id,
             })
         }
-        "recover" => Ok(OpsCmd::Recover),
-        "rewrite" => {
+        CommandOp::Recover => Ok(OpsCmd::Recover),
+        CommandOp::Rewrite => {
             let from_raw = opt_nonempty_str(op, &args, "from")?;
             let path = opt_nonempty_str(op, &args, "path")?;
             if from_raw.is_some() && path.is_some() {
@@ -3755,20 +3537,9 @@ fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2E
                     None,
                 ));
             }
-            const FLAT_KEYS: &[&str] = &[
-                "target",
-                "replace",
-                "symbol",
-                "nearLine",
-                "wrap",
-                "insertBefore",
-                "insertAfter",
-                "appendArg",
-                "appendParam",
-            ];
             let explicit_step = args.remove("step");
             let mut flat = Map::new();
-            for key in FLAT_KEYS {
+            for key in contract::REWRITE_FIELDS {
                 if let Some(val) = args.remove(*key) {
                     flat.insert((*key).to_string(), val);
                 }
@@ -3825,7 +3596,6 @@ fn compile_ops_cmd(op: &str, mut args: Map<String, Value>) -> Result<OpsCmd, V2E
                 receipt,
             })
         }
-        _ => unreachable!(),
     }
 }
 
@@ -3963,7 +3733,7 @@ mod tests {
             let err = parse_query(source).expect_err(source);
             let op = source.split_once('(').unwrap().0;
             assert_eq!(err.code, "EPARAM", "{source}");
-            assert!(err.recover.contains(op_example(op)), "{source}: {}", err.recover);
+            assert!(err.recover.contains(&op_example(op)), "{source}: {}", err.recover);
         }
     }
 
@@ -4053,7 +3823,7 @@ mod tests {
             let err = parse_query(source).expect_err(source);
             let op = if source.contains("unitCallers(") { "unitCallers" } else { "slice" };
             assert_eq!(err.code, "EPARAM", "{source}");
-            assert!(err.recover.contains(op_example(op)), "{source}: {}", err.recover);
+            assert!(err.recover.contains(&op_example(op)), "{source}: {}", err.recover);
         }
     }
 
@@ -4106,7 +3876,7 @@ mod tests {
             let err = parse_query(source).expect_err(source);
             let op = if source.contains("refs(") { "refs" } else { "symbols" };
             assert_eq!(err.code, "EPARAM", "{source}");
-            assert!(err.recover.contains(op_example(op)), "{source}: {}", err.recover);
+            assert!(err.recover.contains(&op_example(op)), "{source}: {}", err.recover);
         }
         for (op, prefix) in [("symbols", ""), ("refs", "a.ts#")] {
             let name = "é".repeat(256);
@@ -4211,7 +3981,7 @@ mod tests {
             };
             assert_eq!(err.code, "EPARAM", "{source}");
             assert!(
-                err.recover.contains(op_example(op)),
+                err.recover.contains(&op_example(op)),
                 "{source}: {}",
                 err.recover
             );
@@ -4362,7 +4132,7 @@ mod tests {
             "{}",
         ] {
             let e = parse_ops(&format!("rewrite('a.ts',step={raw})")).unwrap_err();
-            assert!(e.recover.contains(op_example("rewrite")), "{raw}: {e:?}");
+            assert!(e.recover.contains(&op_example("rewrite")), "{raw}: {e:?}");
         }
     }
 
@@ -4403,7 +4173,7 @@ mod tests {
             "appendArg='1'",
         ] {
             let e = parse_ops(&format!("rewrite(from='{from}',{args})")).unwrap_err();
-            assert!(e.recover.contains(op_example("rewrite")), "{args}: {e:?}");
+            assert!(e.recover.contains(&op_example("rewrite")), "{args}: {e:?}");
         }
         for suffix in [
             "project(path)",

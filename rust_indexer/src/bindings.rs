@@ -2,7 +2,10 @@
 //! its declaration, following unambiguous relative imports, re-exports, and
 //! bounded tsconfig/jsconfig path aliases inside the workspace root.
 use crate::facts::BridgeScopes;
-use crate::static_query::{walk_tree, Visit};
+use crate::static_query::{
+    index::{module_statements, NODE_LIMIT as MAX_NODES},
+    walk_tree, Visit,
+};
 use crate::{lang, source_index};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +13,6 @@ use tree_sitter::Node;
 
 const MAX_LINKS: usize = 6;
 const MAX_MODULES: usize = 256;
-const MAX_NODES: usize = 200_000;
 const MAX_NAMES: usize = 1024;
 pub fn is_js(language: &str) -> bool {
     matches!(language, "javascript" | "typescript" | "tsx")
@@ -98,10 +100,8 @@ impl Resolver {
             self.limited = true;
             return vec![];
         }
-        let mut cursor = root.walk();
-        for stmt in root
-            .named_children(&mut cursor)
-            .filter(|s| s.kind() == "export_statement" && !type_only(*s))
+        for stmt in
+            module_statements(&parsed).filter(|s| s.kind() == "export_statement" && !type_only(*s))
         {
             let Some(from) = module_name(stmt, &parsed.source) else {
                 continue;
@@ -166,10 +166,8 @@ impl Resolver {
             return None;
         }
         let mut names = HashMap::new();
-        let mut cursor = root.walk();
-        for stmt in root
-            .named_children(&mut cursor)
-            .filter(|n| n.kind() == "export_statement" && !type_only(*n))
+        for stmt in
+            module_statements(&parsed).filter(|n| n.kind() == "export_statement" && !type_only(*n))
         {
             if module_name(stmt, &parsed.source).is_some() {
                 continue;
@@ -321,28 +319,27 @@ pub enum Match {
 
 #[derive(Default)]
 pub struct Bindings<'a> {
-    scopes: Option<BridgeScopes<'a>>,
+    declarations: Option<&'a [(usize, usize)]>,
     names: HashMap<String, Import>,
     pub incomplete: bool,
 }
 
 impl<'a> Bindings<'a> {
     pub fn build(
-        root: Node<'a>,
-        source: &'a str,
+        parsed: &'a source_index::ParsedSource,
         file: &Path,
         needle: &str,
         resolver: &mut Resolver,
     ) -> Self {
+        let root = parsed.tree.root_node();
+        let source = &parsed.source;
         let mut out = Self::default();
         if root.has_error() || root.descendant_count() > MAX_NODES {
             out.incomplete = true;
             return out;
         }
-        let mut cursor = root.walk();
-        for stmt in root
-            .named_children(&mut cursor)
-            .filter(|s| s.kind() == "import_statement" && !type_only(*s))
+        for stmt in
+            module_statements(parsed).filter(|s| s.kind() == "import_statement" && !type_only(*s))
         {
             let Some(spec) = module_name(stmt, source) else {
                 continue;
@@ -394,45 +391,68 @@ impl<'a> Bindings<'a> {
                 Visit::Prune
             });
         }
-        if !out.names.is_empty() {
-            // BridgeScopes uses recursive grammar visitors. Check depth before
-            // building it for an untrusted or pathologically nested source.
+        if out.names.is_empty() {
+            return out;
+        }
+        // Preserve the binding coverage limit even for namespace-only imports
+        // with no matching literal property.
+        let shallow = parsed.sites.shallow.get_or_init(|| {
             let mut cursor = root.walk();
             let mut depth = 0;
             loop {
                 if cursor.goto_first_child() {
                     depth += 1;
                     if depth > 128 {
-                        out.incomplete = true;
-                        return out;
+                        return false;
                     }
                     continue;
                 }
                 while !cursor.goto_next_sibling() {
                     if !cursor.goto_parent() {
-                        // Namespace imports only bind literal properties. Preserve
-                        // the depth check above even if none can match.
-                        if out.names.values().any(|import| !import.namespace) || source.contains(needle) {
-                            out.scopes = Some(BridgeScopes::new(root, source.as_bytes()));
-                        }
-                        return out;
+                        return true;
                     }
                     depth -= 1;
                 }
             }
+        });
+        if !shallow {
+            out.incomplete = true;
+        } else if out.names.values().any(|import| !import.namespace) || source.contains(needle) {
+            out.declarations = Some(parsed.table(&parsed.sites.declarations, || {
+                let scopes = BridgeScopes::new(root, source.as_bytes());
+                let mut links = Vec::new();
+                // Tree-local identities only. Include all names regardless of
+                // which target triggered the first scope analysis. A missing
+                // link still means Shadowed when a name matches an import.
+                walk_tree(root, MAX_NODES, |node| {
+                    if matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+                        if let Some(decl) = scopes.binding_declaration(node, text(node, source)) {
+                            links.push((node.id(), decl.id()));
+                        }
+                    }
+                    Visit::Continue
+                });
+                links.sort_unstable_by_key(|&(id, _)| id);
+                links
+            }));
         }
         out
     }
 
-    /// Without scopes, classify cannot produce a bound or shadowed site.
     pub fn has_bindings(&self) -> bool {
-        self.scopes.is_some()
+        self.declarations.is_some()
+    }
+
+    /// A namespace member can bind by the requested owner, a local alias
+    /// by its own spelling. Exact reference matches are checked separately.
+    pub fn may_match(&self, raw: &str, needle: &str) -> bool {
+        self.has_bindings() && (raw == needle || self.names.contains_key(raw))
     }
 
     /// Match a single identifier, or the property of a namespace member.
     /// Never promote an unrelated object's same-spelled property.
     pub fn classify(&self, node: Node, source: &str, needle: &str) -> Match {
-        let Some(scopes) = &self.scopes else {
+        let Some(links) = self.declarations else {
             return Match::Other;
         };
         let namespace = node.kind() == "property_identifier";
@@ -464,9 +484,9 @@ impl<'a> Bindings<'a> {
         }) else {
             return Match::Other;
         };
-        if scopes
-            .binding_declaration(local, name)
-            .is_none_or(|decl| decl.id() != import.declaration)
+        if links
+            .binary_search_by_key(&local.id(), |&(id, _)| id)
+            .map_or(true, |index| links[index].1 != import.declaration)
         {
             return Match::Shadowed;
         }

@@ -27,6 +27,21 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// Depth-first source order, with one iterator per open scope, not per sibling.
+    pub fn preorder(roots: &[Self]) -> impl Iterator<Item = (usize, &Self)> {
+        let mut scopes = vec![roots.iter()];
+        std::iter::from_fn(move || loop {
+            if let Some(symbol) = scopes.last_mut()?.next() {
+                let depth = scopes.len() - 1;
+                if !symbol.children.is_empty() {
+                    scopes.push(symbol.children.iter());
+                }
+                return Some((depth, symbol));
+            }
+            scopes.pop();
+        })
+    }
+
     /// Public offsets are JavaScript UTF-16 indices. Tree-sitter and Rust
     /// string ranges use UTF-8 bytes in the same normalized, unmasked source.
     pub fn byte_span(&self, text: &str, include_comment: bool) -> (usize, usize) {

@@ -11,6 +11,8 @@ pub(crate) use bridge::BridgeScopes;
 mod ffi;
 mod java;
 mod js;
+#[cfg(test)]
+mod js_tests;
 mod modules;
 mod native;
 
@@ -163,6 +165,54 @@ pub(crate) fn text<'a>(node: Node, src: &'a [u8]) -> &'a str {
 
 pub(crate) fn line(node: Node) -> u64 {
     node.start_position().row as u64 + 1
+}
+
+/// Preserve the native JS fallback boundary. Scopes count from the program;
+/// the collector counts from each top-level statement.
+const JS_MAX_DEPTH: usize = 1500;
+
+enum Step<S> {
+    Continue,
+    Enter(S),
+    Prune,
+    Stop,
+}
+
+/// Pre-order over named children only. A new context applies to descendants,
+/// never siblings. Keep only context changes on the heap alongside the cursor.
+fn walk_named<'t, S>(
+    root: Node<'t>,
+    initial: S,
+    mut visit: impl FnMut(Node<'t>, usize, &S) -> Step<S>,
+) {
+    let mut cursor = root.walk();
+    let mut depth = 0;
+    let mut contexts = vec![(0, initial)];
+    loop {
+        let node = cursor.node();
+        if node.is_named() {
+            let action = visit(node, depth, &contexts.last().unwrap().1);
+            if matches!(action, Step::Stop) {
+                return;
+            }
+            if !matches!(action, Step::Prune) && cursor.goto_first_child() {
+                depth += 1;
+                if let Step::Enter(context) = action {
+                    contexts.push((depth, context));
+                }
+                continue;
+            }
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+            if contexts.last().unwrap().0 == depth {
+                contexts.pop();
+            }
+            depth -= 1;
+        }
+    }
 }
 
 /// `node.namedChildren`.

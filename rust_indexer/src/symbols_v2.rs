@@ -4,6 +4,7 @@
 use crate::budget::{clip_line, json_bytes, V2Error, CURSOR_TOTAL_BYTES, PAGE_BYTES};
 use crate::guard::sha256_hex;
 use crate::lang;
+use crate::paths::display_path;
 use crate::symbol::Symbol;
 use crate::v2::CursorStore;
 use serde_json::{json, Map, Value};
@@ -146,11 +147,77 @@ impl SymbolSpec {
     }
 }
 
-fn display_path(root: &Path, file: &Path) -> String {
-    file.strip_prefix(root)
-        .unwrap_or(file)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn code_files(
+    root: &Path,
+    scope: &Path,
+    with_sizes: bool,
+) -> (Vec<(String, u64)>, usize, bool) {
+    let mut errors = 0;
+    let mut truncated = false;
+    let mut out = Vec::new();
+    for entry in crate::walk::scoped(root, scope).build() {
+        let Ok(entry) = entry else {
+            errors += 1;
+            continue;
+        };
+        if entry.error().is_some() {
+            errors += 1;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || !crate::walk::is_source(entry.path())
+        {
+            continue;
+        }
+        if out.len() == crate::walk::SOURCE_LIMIT {
+            truncated = true;
+            break;
+        }
+        // A missing size hint forces a singleton, never a dropped source or a cache hit.
+        let size = if with_sizes {
+            entry.metadata().map_or(u64::MAX, |meta| meta.len())
+        } else {
+            0
+        };
+        out.push((entry.path().to_string_lossy().into_owned(), size));
+    }
+    (out, errors, truncated)
+}
+
+const GROUP_FILES: usize = 32;
+const GROUP_BYTES: u64 = 1024 * 1024;
+
+fn native_language(file: &str) -> Option<&'static str> {
+    lang::detect_lang(file).filter(|language| lang::supported(language))
+}
+
+/// Only native files consume a lookup. Geometric fallback and references stay
+/// on the ordered path. A large or unknown input uses the single-file cap.
+fn summary_groups<'a>(
+    files: &'a [String],
+    sizes: &'a [u64],
+) -> impl Iterator<Item = Vec<(&'a Path, &'static str, u64)>> + 'a {
+    let mut pending = files
+        .iter()
+        .zip(sizes)
+        .filter_map(|(file, &size)| Some((Path::new(file), native_language(file)?, size)))
+        .peekable();
+    std::iter::from_fn(move || {
+        let first = pending.next()?;
+        let mut bytes = first.2;
+        let mut group = Vec::with_capacity(GROUP_FILES);
+        group.push(first);
+        while group.len() < GROUP_FILES && bytes < GROUP_BYTES {
+            let Some(next) = pending.next_if(|item| item.2 <= GROUP_BYTES - bytes) else {
+                break;
+            };
+            bytes += next.2;
+            group.push(next);
+        }
+        if group.len() == 1 {
+            group[0].2 = crate::budget::READ_SOURCE_BYTES;
+        }
+        Some(group)
+    })
 }
 
 fn definition_rows<'a>(
@@ -162,17 +229,24 @@ fn definition_rows<'a>(
     revision: &str,
     source: &'a str,
     lines: &mut Option<Vec<&'a str>>,
-    depth: usize,
     summary: bool,
     rows: &mut Vec<Value>,
 ) {
-    for symbol in symbols {
-        let qualified = symbol.qualified_name.replace("::", ".");
+    for (depth, symbol) in Symbol::preorder(symbols) {
         let score = query.map(|name| {
             if mode == SymbolMode::Fuzzy {
                 let q = query_normalized.unwrap_or(&[]);
-                fuzzy_symbol_score(q, &symbol.name).max(fuzzy_symbol_score(q, &qualified))
-            } else if name == symbol.name || name == qualified {
+                // Fuzzy normalization discards both ':' and '.'.
+                let simple = fuzzy_symbol_score(q, &symbol.name);
+                if symbol.name == symbol.qualified_name {
+                    simple
+                } else {
+                    simple.max(fuzzy_symbol_score(q, &symbol.qualified_name))
+                }
+            } else if name == symbol.name
+                || name == symbol.qualified_name
+                || (name.contains('.') && name == symbol.qualified_name.replace("::", "."))
+            {
                 Some(1_000)
             } else {
                 None
@@ -180,8 +254,9 @@ fn definition_rows<'a>(
         });
         // Skip ordinary JS fields and object-literal pairs before allocating
         // rows or cursor pages. Still descend into callable children.
-        let hidden = summary && (symbol.kind == "field"
-            || (symbol.kind == "object" && symbol.list_member == Some(true)));
+        let hidden = summary
+            && (symbol.kind == "field"
+                || (symbol.kind == "object" && symbol.list_member == Some(true)));
         if !hidden && (query.is_none() || score.is_some_and(|score| score.is_some())) {
             let line_slice = lines.get_or_insert_with(|| source.split('\n').collect());
             let sig = line_slice
@@ -201,19 +276,6 @@ fn definition_rows<'a>(
             }
             rows.push(row);
         }
-        definition_rows(
-            &symbol.children,
-            query,
-            query_normalized,
-            mode,
-            file,
-            revision,
-            source,
-            lines,
-            depth + 1,
-            summary,
-            rows,
-        );
     }
 }
 
@@ -475,11 +537,14 @@ pub fn query_symbols(
     let root=root.canonicalize()?;
     let scope=scope.canonicalize()?;
     let target=target_file.map(|file|crate::static_query::canonical_file_for_query(&root,file)).transpose()?;
-    let (mut files,walk_errors,walk_truncated)=if scope.is_file() {
-        (vec![scope.to_string_lossy().into_owned()],0,false)
-    } else { crate::walk_code_files_with_errors(&scope.to_string_lossy()) };
-    files.sort();
-    files.dedup();
+    let (mut entries, walk_errors, walk_truncated) = if scope.is_file() {
+        (vec![(scope.to_string_lossy().into_owned(), u64::MAX)], 0, false)
+    } else {
+        code_files(&root, &scope, !references)
+    };
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let (files, sizes): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
     let normalized_query = query.filter(|_| !references).map(|name| name.replace("::", "."));
     let normalized_fuzzy = (mode == SymbolMode::Fuzzy)
         .then(|| normalized_query.as_deref().map(normalize_symbol_match))
@@ -497,17 +562,19 @@ pub fn query_symbols(
     let mut bytes = 0;
     let mut syntax_limited=0usize;
     let mut resolver=crate::bindings::Resolver::new(&root,target,&files);
-    let mut cache = (!references).then(|| batch.get(&root));
-    for file in files {
-        let shown = display_path(&root, Path::new(&file));
+    let mut summaries = (!references).then(|| {
+        let cache = &*batch.get(&root);
+        summary_groups(&files, &sizes).flat_map(move |group| cache.load_group(group, false))
+    });
+    for file in &files {
+        let shown = display_path(&root, Path::new(file));
         let previous = rows.len();
-        let Some(language) = lang::detect_lang(&file).filter(|language| lang::supported(language))
-        else {
-            if !references && crate::geo::detect_geo_lang(&file).is_some() {
-                match crate::read_v2::read_source(&file) {
+        let Some(language) = native_language(file) else {
+            if !references && crate::geo::detect_geo_lang(file).is_some() {
+                match crate::read_v2::read_source(file) {
                     Ok((text, revision)) => {
                         let mut lines: Option<Vec<&str>> = None;
-                        let geo_rows = crate::geo::extract(&file, &text);
+                        let geo_rows = crate::geo::extract(file, &text);
                         for item in geo_rows {
                             let before_len = rows.len();
                             definition_rows(
@@ -519,7 +586,6 @@ pub fn query_symbols(
                                 &revision,
                                 &text,
                                 &mut lines,
-                                0,
                                 false,
                                 &mut rows,
                             );
@@ -548,11 +614,14 @@ pub fn query_symbols(
             }
             continue;
         };
-        if let Some(cache) = cache.as_deref_mut() {
-            let parsed=match cache.load(Path::new(&file),language,false) {
-                Ok((summary,_))=>summary,
-                Err(error) if scope.is_file()=>return Err(error),
-                Err(_)=>{skipped+=1;continue;}
+        if let Some(summaries) = &mut summaries {
+            let parsed = match summaries.next().expect("one lookup per native file") {
+                Ok((summary, _)) => summary,
+                Err(error) if scope.is_file() => return Err(error),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
             };
             partial+=usize::from(parsed.partial);
             let text = parsed.source.as_str();
@@ -560,7 +629,7 @@ pub fn query_symbols(
             let mut lines: Option<Vec<&str>> = None;
             if parsed.partial && parsed.symbols.is_empty() {
                 // Broken-AST geometric fallback when Tree-sitter loses all declarations.
-                let geo_rows = crate::geo::extract(&file, text);
+                let geo_rows = crate::geo::extract(file, text);
                 if !geo_rows.is_empty() {
                     heuristic = true;
                     for item in geo_rows {
@@ -574,7 +643,6 @@ pub fn query_symbols(
                             revision,
                             text,
                             &mut lines,
-                            0,
                             false,
                             &mut rows,
                         );
@@ -594,19 +662,18 @@ pub fn query_symbols(
                     revision,
                     text,
                     &mut lines,
-                    0,
                     summary && matches!(language, "javascript" | "typescript" | "tsx"),
                     &mut rows,
                 );
             }
         } else {
-            let parsed=match crate::source_index::load(Path::new(&file),language) {
+            let parsed=match crate::source_index::load(Path::new(file),language) {
                 Ok(source)=>source,
                 Err(error) if scope.is_file()=>return Err(error),
                 Err(_)=>{skipped+=1;continue;}
             };
             partial+=usize::from(parsed.partial);
-            let complete=crate::references::rows(&parsed,language,Path::new(&file),&shown,needle,binding_name,target_file.is_some(),&mut resolver,&mut rows,&mut bytes)?;
+            let complete=crate::references::rows(&parsed,language,Path::new(file),&shown,needle,binding_name,target_file.is_some(),&mut resolver,&mut rows,&mut bytes)?;
             syntax_limited+=usize::from(!complete);
         }
         scanned += 1;
@@ -673,6 +740,116 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn summary_group_caps_keep_input_order_and_isolate_unknown_or_large_files() {
+        let mut sizes = vec![0; GROUP_FILES];
+        sizes.extend([
+            1,
+            GROUP_BYTES - 1,
+            GROUP_BYTES + 1,
+            u64::MAX,
+            GROUP_BYTES - 1,
+            2,
+            3,
+        ]);
+        let files: Vec<_> = (0..sizes.len()).rev().map(|i| format!("{i}.ts")).collect();
+        let groups: Vec<_> = summary_groups(&files, &sizes).collect();
+        assert_eq!(
+            groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [GROUP_FILES, 2, 1, 1, 1, 2]
+        );
+        for group in &groups {
+            let cap = if group.len() == 1 {
+                crate::budget::READ_SOURCE_BYTES
+            } else {
+                GROUP_BYTES
+            };
+            assert!(group.iter().map(|item| item.2).sum::<u64>() <= cap);
+        }
+        let paths: Vec<_> = groups.iter().flatten().map(|item| item.0).collect();
+        assert_eq!(paths, files.iter().map(Path::new).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn grouped_definitions_keep_coverage_and_metrics_across_edits_and_reset() {
+        let _guard = crate::ledger::test_lock();
+        let ws = Workspace::new();
+        let root = ws.0.canonicalize().unwrap();
+        crate::ledger::use_test_data_dir(&root.join("data"));
+        let names: Vec<_> = (0..GROUP_FILES + 3).map(|i| format!("{i:03}.ts")).collect();
+        for name in names.iter().rev() {
+            std::fs::write(root.join(name), "export function alpha() {}\n").unwrap();
+        }
+        let run = |symbol: &str| {
+            let request = ws.request(json!({"view":"definitions", "symbol":symbol}));
+            crate::metrics::measure(&json!({"metrics":true}), std::time::Duration::ZERO, || {
+                symbols(&request, &mut CursorStore::default()).unwrap().0
+            })
+        };
+        let n = names.len();
+        let cold = run("alpha");
+        assert_eq!(cold["metrics"]["sourceCache"], json!({"misses":n,"hits":0}));
+        assert_eq!(
+            cold["metrics"]["semanticCache"],
+            json!({"misses":n,"hits":0,"diskHits":0})
+        );
+        assert_eq!(cold["coverage"]["scannedFiles"], n);
+        assert_eq!(cold["complete"], true);
+        let paths: Vec<_> = cold["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, names);
+        let warm = run("alpha");
+        assert_eq!(warm["items"], cold["items"]);
+        assert_eq!(
+            warm["metrics"]["semanticCache"],
+            json!({"misses":0,"hits":n,"diskHits":0})
+        );
+        assert_eq!(warm["metrics"]["sourceCache"], json!({"misses":0,"hits":0}));
+
+        let first = root.join(&names[0]);
+        let mtime = first.metadata().unwrap().modified().unwrap();
+        std::fs::write(&first, "export function bravo() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        let changed = run("bravo");
+        assert_eq!(changed["total"], 1);
+        assert_eq!(changed["items"][0]["path"], names[0]);
+        assert_ne!(
+            changed["items"][0]["revision"],
+            cold["items"][0]["revision"]
+        );
+        assert_eq!(
+            changed["metrics"]["semanticCache"],
+            json!({"misses":1,"hits":n-1,"diskHits":0})
+        );
+        assert_eq!(
+            changed["metrics"]["sourceCache"],
+            json!({"misses":1,"hits":0})
+        );
+
+        crate::semantic_index::reset(Some(&root));
+        crate::source_index::reset(Some(&root));
+        std::fs::write(root.join(&names[1]), b"bad\0data").unwrap();
+        std::fs::write(root.join(&names[2]), b"function broken( {").unwrap();
+        let reset = run("alpha");
+        assert_eq!(reset["metrics"]["semanticCache"]["misses"], n);
+        assert_eq!(reset["coverage"]["skippedFiles"], 1);
+        assert_eq!(reset["coverage"]["scannedFiles"], n - 1);
+        assert_eq!(reset["coverage"]["parseErrors"], 1);
+        assert_eq!(reset["scanComplete"], false);
+        assert_eq!(reset["total"], n - 3);
+        crate::semantic_index::reset(Some(&root));
+        crate::source_index::reset(Some(&root));
     }
 
     #[test]

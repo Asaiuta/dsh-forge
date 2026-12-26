@@ -8,7 +8,10 @@
 //! except for leaf-like kinds (TERMINAL) that report none; `kids` mirrors that.
 
 use super::bridge::{BridgeScopes, Receiver};
-use super::{children as named, field, is_js_space, line, nodes, slice_utf16, span_of, text, Span};
+use super::{
+    children as named, field, is_js_space, line, nodes, slice_utf16, span_of, text, walk_named,
+    Span, Step, JS_MAX_DEPTH,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -37,8 +40,6 @@ const FUNCTION_NODES: &[&str] = &[
     "generator_function",
 ];
 const REGISTER_METHODS: &[&str] = &["handle", "handleOnce", "on", "once", "addListener", "addHandler", "removeHandler"];
-/// Deeper trees fall back to the WASM path (whose own recursion has a limit).
-const MAX_DEPTH: usize = 1500;
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -358,8 +359,7 @@ pub fn js_facts<'t>(root: Node<'t>, src: &'t [u8]) -> Option<FileFacts> {
         used_seen: HashSet::new(),
         too_deep: false,
     };
-    let mut cursor = root.walk();
-    c.collect(root, &mut cursor);
+    c.collect(root);
     (!c.too_deep).then_some(c.out)
 }
 
@@ -386,16 +386,6 @@ fn kids(node: Node) -> Vec<Node> {
         Vec::new()
     } else {
         named(node)
-    }
-}
-
-/// `kids` on a reused cursor: the walk visits every named node, and a fresh
-/// TreeCursor per node is a heap allocation each time.
-fn kids_with<'t>(node: Node<'t>, cursor: &mut tree_sitter::TreeCursor<'t>) -> Vec<Node<'t>> {
-    if TERMINAL.contains(&node.kind()) {
-        Vec::new()
-    } else {
-        node.named_children(cursor).collect()
     }
 }
 
@@ -534,7 +524,7 @@ impl<'a> Collector<'a> {
         field(node, "object").map(|o| self.t(o))
     }
 
-    fn collect<'t>(&mut self, root: Node<'t>, cursor: &mut tree_sitter::TreeCursor<'t>) {
+    fn collect(&mut self, root: Node) {
         let source = self.t(root);
         self.has_ipc = source.contains("ipcMain")
             || source.contains("ipcRenderer")
@@ -565,8 +555,9 @@ impl<'a> Collector<'a> {
             }
         }
         self.scan_wrappers(root);
-        for child in &top {
-            self.walk(*child, &TOP, 0, cursor);
+        self.walk(root);
+        if self.too_deep {
+            return;
         }
         for (index, wrapper) in std::mem::take(&mut self.param_calls) {
             if self.wrapper_call_sites.get(&wrapper).copied().unwrap_or(0) == 0 {
@@ -631,14 +622,15 @@ impl<'a> Collector<'a> {
 
     // ---- pass 1: top-level const channels, aliases, global defs -------------
 
-    fn scan_top_level(&mut self, stmt: Node) {
+    fn scan_top_level(&mut self, mut stmt: Node) {
+        while stmt.kind() == "export_statement" {
+            self.scan_export(stmt);
+            let Some(inner) = field(stmt, "declaration") else {
+                return;
+            };
+            stmt = inner;
+        }
         match stmt.kind() {
-            "export_statement" => {
-                self.scan_export(stmt);
-                if let Some(inner) = field(stmt, "declaration") {
-                    self.scan_top_level(inner);
-                }
-            }
             "import_statement" => self.scan_import_bindings(stmt),
             "lexical_declaration" | "variable_declaration" => {
                 let t = self.t(stmt);
@@ -659,13 +651,7 @@ impl<'a> Collector<'a> {
                         continue;
                     };
                     if kind == "const" {
-                        self.scan_const_value(
-                            self.t(name).to_string(),
-                            value,
-                            line(declarator),
-                            true,
-                            0,
-                        );
+                        self.scan_const_value(self.t(name).to_string(), value);
                         self.scan_require_binding(name, value);
                     }
                     if name.kind() == "identifier" {
@@ -816,12 +802,17 @@ impl<'a> Collector<'a> {
 
     fn declared(&self, node: Option<Node>, out: &mut Vec<String>) {
         let Some(node) = node else { return };
-        match node.kind() {
-            "ambient_declaration" => {
-                for child in kids(node) {
-                    self.declared(Some(child), out)
-                }
+        walk_named(node, (), |node, _, _| {
+            if node.kind() == "ambient_declaration" {
+                return Step::Continue;
             }
+            self.declared_names(node, out);
+            Step::Prune
+        });
+    }
+
+    fn declared_names(&self, node: Node, out: &mut Vec<String>) {
+        match node.kind() {
             "lexical_declaration" | "variable_declaration" => {
                 for declarator in kids(node)
                     .into_iter()
@@ -1001,17 +992,22 @@ impl<'a> Collector<'a> {
     }
 
     /// const NAME = 'lit' | Object.freeze({k: 'lit'}) | {k: 'lit'} | window.Y (alias).
-    fn scan_const_value(
-        &mut self,
-        name: String,
-        value: Node,
-        ln: u64,
-        top_level: bool,
-        depth: usize,
-    ) {
-        if depth > MAX_DEPTH {
-            self.too_deep = true;
-            return;
+    fn scan_const_value(&mut self, name: String, mut value: Node) {
+        let mut depth = 0;
+        while value.kind() == "call_expression" {
+            let callee = field(value, "function").map(|c| self.t(c));
+            if !matches!(callee, Some("Object.freeze" | "Object.seal")) {
+                return;
+            }
+            let Some(first) = args_of(value).first().copied() else {
+                return;
+            };
+            depth += 1;
+            if depth > JS_MAX_DEPTH {
+                self.too_deep = true;
+                return;
+            }
+            value = first;
         }
         match value.kind() {
             "string" | "template_string" => {
@@ -1019,18 +1015,8 @@ impl<'a> Collector<'a> {
                     self.consts.set(name, lit);
                 }
             }
-            "call_expression" => {
-                let callee = field(value, "function").map(|c| self.t(c));
-                if matches!(callee, Some("Object.freeze") | Some("Object.seal")) {
-                    if let Some(arg) = args_of(value).first().copied() {
-                        self.scan_const_value(name, arg, ln, top_level, depth + 1);
-                    }
-                }
-            }
             "object" => {
-                let shape = self
-                    .object_shape(Some(value), 0)
-                    .expect("object literal shape");
+                let shape = self.literal_shape(value);
                 self.const_shapes.insert(name.clone(), shape);
                 for pair in kids(value).into_iter().filter(|c| c.kind() == "pair") {
                     let (Some(key), Some(pair_value)) = (field(pair, "key"), field(pair, "value"))
@@ -1052,11 +1038,11 @@ impl<'a> Collector<'a> {
                     }
                 }
             }
-            _ => self.record_bridge_alias(name, value, ln, top_level),
+            _ => self.record_bridge_alias(name, value),
         }
     }
 
-    fn record_bridge_alias(&mut self, name: String, value: Node, _ln: u64, _top_level: bool) {
+    fn record_bridge_alias(&mut self, name: String, value: Node) {
         if let Some(alias) = self.bridge.alias(&name, value) {
             // One alias per declaration: the binding is the declaration's span.
             if !self
@@ -1084,88 +1070,85 @@ impl<'a> Collector<'a> {
         }
     }
 
-    /// Member names of an exposed object when statically knowable.
-    fn object_shape(&mut self, node: Option<Node>, depth: usize) -> Option<Shape> {
-        let node = node?;
-        if depth > MAX_DEPTH {
-            self.too_deep = true;
-            return None;
-        }
-        match node.kind() {
-            "parenthesized_expression" => {
-                let inner = kids(node).into_iter().next();
-                inner.and_then(|i| self.object_shape(Some(i), depth + 1))
-            }
-            "object" => {
-                let mut keys = Vec::new();
-                let mut complete = true;
-                for entry in kids(node) {
-                    match entry.kind() {
-                        "pair" => {
-                            let key = field(entry, "key");
-                            match key.and_then(|k| {
-                                if k.kind() == "string" {
-                                    self.literal(Some(k))
-                                } else {
-                                    Some(self.t(k).to_string())
-                                }
-                            }) {
-                                None => complete = false,
-                                Some(name) => keys.push(name),
-                            }
+    fn literal_shape(&self, node: Node) -> Shape {
+        let mut keys = Vec::new();
+        let mut complete = true;
+        for entry in kids(node) {
+            match entry.kind() {
+                "pair" => {
+                    let key = field(entry, "key");
+                    match key.and_then(|k| {
+                        if k.kind() == "string" {
+                            self.literal(Some(k))
+                        } else {
+                            Some(self.t(k).to_string())
                         }
-                        "shorthand_property_identifier"
-                        | "shorthand_property_identifier_pattern" => {
-                            keys.push(self.t(entry).to_string())
-                        }
-                        "method_definition" => {
-                            if let Some(name) = field(entry, "name") {
-                                keys.push(self.t(name).to_string())
-                            }
-                        }
-                        "spread_element" => complete = false,
-                        _ => {}
+                    }) {
+                        None => complete = false,
+                        Some(name) => keys.push(name),
                     }
                 }
-                Some(Shape { keys, complete })
-            }
-            "call_expression" => {
-                let callee = field(node, "function");
-                let method = callee
-                    .filter(|c| c.kind() == "member_expression")
-                    .and_then(|c| self.property_name(c));
-                match method {
-                    Some("freeze") | Some("seal") => {
-                        let first = args_of(node).first().copied();
-                        self.object_shape(first, depth + 1)
-                    }
-                    Some("assign") => {
-                        let parts: Vec<Option<Shape>> = args_of(node)
-                            .into_iter()
-                            .map(|a| self.object_shape(Some(a), depth + 1))
-                            .collect();
-                        if parts.is_empty() || parts.iter().any(Option::is_none) {
-                            return None;
-                        }
-                        let mut keys: Vec<String> = Vec::new();
-                        for part in parts.iter().flatten() {
-                            for key in &part.keys {
-                                if !keys.contains(key) {
-                                    keys.push(key.clone());
-                                }
-                            }
-                        }
-                        Some(Shape {
-                            keys,
-                            complete: parts.iter().flatten().all(|p| p.complete),
-                        })
-                    }
-                    _ => None,
+                "shorthand_property_identifier" | "shorthand_property_identifier_pattern" => {
+                    keys.push(self.t(entry).to_string())
                 }
+                "method_definition" => {
+                    if let Some(name) = field(entry, "name") {
+                        keys.push(self.t(name).to_string())
+                    }
+                }
+                "spread_element" => complete = false,
+                _ => {}
             }
-            "identifier" => self.const_shapes.get(self.t(node)).cloned(),
-            _ => None,
         }
+        Shape { keys, complete }
+    }
+
+    /// Unary wrappers forward a shape unchanged. Nested assigns can be flattened
+    /// in source order: only assigns deduplicate, keeping each key's first slot.
+    fn object_shape(&mut self, node: Option<Node>) -> Option<Shape> {
+        let mut pending = vec![(node?, 0)];
+        let mut merged = false;
+        let mut keys = Vec::new();
+        let mut complete = true;
+        while let Some((node, depth)) = pending.pop() {
+            if depth > JS_MAX_DEPTH {
+                self.too_deep = true;
+                return None;
+            }
+            let part = match node.kind() {
+                "parenthesized_expression" => {
+                    pending.push((node.named_child(0)?, depth + 1));
+                    continue;
+                }
+                "call_expression" => {
+                    let callee =
+                        field(node, "function").filter(|c| c.kind() == "member_expression")?;
+                    match self.property_name(callee)? {
+                        "freeze" | "seal" => pending.push((*args_of(node).first()?, depth + 1)),
+                        "assign" => {
+                            let args = args_of(node);
+                            if args.is_empty() {
+                                return None;
+                            }
+                            merged = true;
+                            pending.extend(args.into_iter().rev().map(|a| (a, depth + 1)));
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                }
+                "object" => self.literal_shape(node),
+                "identifier" => self.const_shapes.get(self.t(node))?.clone(),
+                _ => return None,
+            };
+            keys.extend(part.keys);
+            complete &= part.complete;
+        }
+        if merged {
+            let mut seen = HashSet::new();
+            keys.retain(|key| seen.insert(key.clone()));
+        }
+        Some(Shape { keys, complete })
     }
 
     // ---- pass 2: wrapper definitions (ipc passthrough bodies) ---------------
@@ -1174,33 +1157,26 @@ impl<'a> Collector<'a> {
         if !self.has_ipc {
             return;
         }
-        for node in nodes(root, &["call_expression"]) {
-            let Some((side, method)) = self.classify(field(node, "function")) else {
-                continue;
-            };
-            let Some(arg0) = args_of(node)
-                .first()
-                .copied()
-                .filter(|a| a.kind() == "identifier")
-            else {
-                continue;
-            };
-            let mut ancestors = Vec::new();
-            let mut parent = node.parent();
-            while let Some(p) = parent {
-                ancestors.push(p);
-                parent = p.parent();
+        // This pass also sees calls inside pruned import arguments. Carry the
+        // scope down once instead of repeatedly looking up each call's parents.
+        walk_named(root, TOP, |node, _, ctx| {
+            if node.kind() == "call_expression" {
+                self.scan_wrapper(node, ctx);
             }
-            let mut ctx = TOP;
-            for ancestor in ancestors.iter().rev() {
-                if let Some(next) = self.descend(*ancestor, &ctx) {
-                    ctx = next;
-                }
-            }
-            if let (Some(owner), Some(param)) = (&ctx.owner, &ctx.first_param) {
-                if param == self.t(arg0) && !self.wrappers.has(owner) {
-                    self.set_wrapper(owner.clone(), side, method);
-                }
+            self.descend(node, ctx).map_or(Step::Continue, Step::Enter)
+        });
+    }
+
+    fn scan_wrapper(&mut self, node: Node, ctx: &Ctx) {
+        let (Some(owner), Some(param)) = (&ctx.owner, &ctx.first_param) else {
+            return;
+        };
+        let Some((side, method)) = self.classify(field(node, "function")) else {
+            return;
+        };
+        if let Some(arg) = args_of(node).first().filter(|a| a.kind() == "identifier") {
+            if param == self.t(*arg) && !self.wrappers.has(owner) {
+                self.set_wrapper(owner.clone(), side, method);
             }
         }
     }
@@ -1235,20 +1211,24 @@ impl<'a> Collector<'a> {
 
     // ---- pass 3: full fact walk ----------------------------------------------
 
-    fn walk<'t>(
-        &mut self,
-        node: Node<'t>,
-        ctx: &Ctx,
-        depth: usize,
-        cursor: &mut tree_sitter::TreeCursor<'t>,
-    ) {
-        if depth > MAX_DEPTH {
-            self.too_deep = true;
-            return;
-        }
-        if self.too_deep || node.kind() == "comment" {
-            return;
-        }
+    fn walk(&mut self, root: Node) {
+        walk_named(root, TOP, |node, depth, ctx| {
+            // The original walk starts at the program's children with depth 0.
+            if depth == 0 {
+                return Step::Continue;
+            }
+            if self.too_deep || depth - 1 > JS_MAX_DEPTH {
+                self.too_deep = true;
+                return Step::Stop;
+            }
+            if node.kind() == "comment" {
+                return Step::Prune;
+            }
+            self.visit(node, ctx)
+        });
+    }
+
+    fn visit(&mut self, node: Node, ctx: &Ctx) -> Step<Ctx> {
         let ln = line(node);
 
         if node.kind() == "variable_declarator" {
@@ -1256,7 +1236,7 @@ impl<'a> Collector<'a> {
                 field(node, "name").filter(|n| n.kind() == "identifier"),
                 field(node, "value"),
             ) {
-                self.record_bridge_alias(self.t(name).to_string(), value, ln, false);
+                self.record_bridge_alias(self.t(name).to_string(), value);
             }
         }
 
@@ -1326,13 +1306,9 @@ impl<'a> Collector<'a> {
                         }
                     }
                 }
-                return;
+                return Step::Prune;
             }
         }
-
-        // Named function scope for the children.
-        let scoped = self.descend(node, ctx);
-        let inner = scoped.as_ref().unwrap_or(ctx);
 
         if node.kind() == "assignment_expression" {
             if let Some(left) = field(node, "left").filter(|l| l.kind() == "member_expression") {
@@ -1415,7 +1391,7 @@ impl<'a> Collector<'a> {
                         .map(|a| self.t(*a).to_string());
                     if let Some(name) = literal.clone().or(identifier) {
                         let table = args.get(1).copied();
-                        let shape = self.object_shape(table, 0);
+                        let shape = self.object_shape(table);
                         let known = shape.as_ref().is_some_and(|s| {
                             !s.keys.is_empty() || table.is_some_and(|t| t.kind() == "object")
                         });
@@ -1439,8 +1415,10 @@ impl<'a> Collector<'a> {
             }
         }
 
-        for child in kids_with(node, cursor) {
-            self.walk(child, inner, depth + 1, cursor);
+        if TERMINAL.contains(&node.kind()) {
+            Step::Prune
+        } else {
+            self.descend(node, ctx).map_or(Step::Continue, Step::Enter)
         }
     }
 

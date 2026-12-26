@@ -5,13 +5,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 
-fn invalid(msg: impl Into<String>) -> V2Error {
-    V2Error::eparam(
-        msg.into(),
-        r#"use impact("src/a.ts", maxDepth=5) or graph() | pathBetween("a.ts","b.ts")"#,
-    )
-}
-
 pub(super) type Walk = (Vec<Value>, Value, bool);
 
 pub(super) fn is_reverse(kind: &TraversalKind) -> bool {
@@ -61,15 +54,14 @@ pub(super) fn walk_with<'a>(
     unresolved: usize,
     mut adjacent: impl FnMut(&str) -> Option<BTreeMap<&'a str, &'a Value>>,
 ) -> Result<Walk, V2Error> {
-    let op = kind.as_str();
+    let meta = kind.meta();
+    let op = meta.name;
+    let invalid = |msg| V2Error::eparam(msg, meta.example);
     let root = Path::new(root).canonicalize()?;
     let resolve_rel = |raw: &str| -> Result<String, V2Error> {
         let file = crate::static_query::canonical_file_for_query(&root, raw)?;
-        Ok(file
-            .strip_prefix(&root)
-            .map_err(|_| invalid("outside workspace"))?
-            .to_string_lossy()
-            .replace('\\', "/"))
+        let relative = file.strip_prefix(&root).map_err(|_| invalid("outside workspace"))?;
+        Ok(crate::paths::to_forward_slash(relative))
     };
     let start = resolve_rel(from)?;
     let end = to.map(resolve_rel).transpose()?;

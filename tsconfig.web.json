@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [
+      "react",
+      "@deepseek-ai/dsh-client-locale/client",
+      "@deepseek-ai/dsh-client-ui-renderer/client",
+      "@deepseek-ai/dsh-client-ui-settings/client",
+      "@deepseek-ai/dsh-client-ui-plugin-manager/client"
+    ],
+    "jsx": "react-jsx"
+  },
+  "include": ["web", "shared"]
+}

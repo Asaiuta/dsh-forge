@@ -117,7 +117,9 @@ pub fn inspect(
             "restart at offset 1 without revision to read the current file",
         ));
     }
-    let display_path = format_display_path(path, root);
+    let display_path = crate::paths::relative_forward(Path::new(root), path)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::paths::to_forward_slash(&crate::paths::native_path(path)));
 
     let magic = detect_magic(&bytes).ok_or_else(|| {
         V2Error::eparam(
@@ -861,18 +863,6 @@ fn build_page(
     }
 
     (value, rendered)
-}
-
-fn format_display_path(path: &Path, root: &str) -> String {
-    if !root.is_empty() {
-        if let Ok(rel) = path.strip_prefix(Path::new(root)) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    path.to_string_lossy().replace('\\', "/")
 }
 
 fn clip_str(s: &str, max_chars: usize) -> String {

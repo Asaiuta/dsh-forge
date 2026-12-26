@@ -1,4 +1,4 @@
-//! Persistent workspace trigram inverted index with lazy sync-on-query.
+//! Persistent workspace trigram inverted index with background reconciliation.
 //!
 //! Maintains an in-memory LRU registry (up to 4 canonical workspace roots) of
 //! per-workspace trigram inverted indexes, backed by gzipped snapshots
@@ -18,6 +18,9 @@
 //!   and sorted.
 
 use crate::ledger;
+use crate::paths::{
+    fold_path_case as path_key, native_path, relative_forward, to_forward_slash, watch_relative,
+};
 use crate::watcher::DirWatcher;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -25,12 +28,20 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 const MAX_WORKSPACES: usize = 4;
-const MAX_PENDING_DIRTY_WORKSPACES: usize = 8;
+const SAVE_DELAY: Duration = Duration::from_millis(100);
+// Bound both the decoded snapshot and live postings. An over-budget workspace
+// must fall back as a whole; truncating a postings list loses valid matches.
+const MAX_FILES: usize = 32_768;
+const MAX_POSTINGS: usize = 4 * 1024 * 1024;
+const MAX_DISTINCT_GRAMS: usize = 256 * 1024;
+const MAX_PATH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_INDEXED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_UNIQUE_TRIGRAMS: usize = 131_072;
 const MAX_DIRTY_QUEUE: usize = 2_048;
@@ -39,98 +50,299 @@ const SCHEMA_VERSION: u32 = 2;
 const EXTRACTOR_VERSION: u32 = 1;
 const INDEX_FILE_NAME: &str = "index.v1.gz";
 const PERSIST_MAGIC: &[u8; 4] = b"DFWI";
-const MAX_PERSIST_HEADER_BYTES: usize = 64 * 1024 * 1024;
-
-
+const MAX_PERSIST_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
 static REGISTRY: OnceLock<Mutex<IndexRegistry>> = OnceLock::new();
 
 #[derive(Default)]
 struct IndexRegistry {
-    entries: HashMap<String, Arc<Mutex<WorkspaceIndex>>>,
+    entries: HashMap<String, Arc<Workspace>>,
     lru: VecDeque<String>,
-    pending_dirty: HashMap<String, HashSet<String>>,
 }
 
 impl IndexRegistry {
-    fn touch_lru(&mut self, key: &str) {
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
+    fn get_or_create(&mut self, key: String, root: PathBuf, store_root: String) -> Arc<Workspace> {
+        self.lru.retain(|k| k != &key);
+        self.lru.push_back(key.clone());
+        if let Some(ws) = self.entries.get(&key) {
+            return Arc::clone(ws);
         }
-        self.lru.push_back(key.to_string());
-    }
-
-    fn get_existing(&mut self, key: &str) -> Option<Arc<Mutex<WorkspaceIndex>>> {
-        if let Some(ws) = self.entries.get(key).cloned() {
-            self.touch_lru(key);
-            return Some(ws);
-        }
-        None
-    }
-
-    fn get_or_create(
-        &mut self,
-        key: String,
-        root: PathBuf,
-        store_root: String,
-    ) -> Arc<Mutex<WorkspaceIndex>> {
-        if let Some(ws) = self.entries.get(&key).cloned() {
-            self.touch_lru(&key);
-            return ws;
-        }
-
-        while self.entries.len() >= MAX_WORKSPACES {
-            if let Some(evicted_key) = self.lru.pop_front() {
-                self.entries.remove(&evicted_key);
-            } else {
-                break;
+        if self.entries.len() >= MAX_WORKSPACES {
+            if let Some(old) = self.lru.pop_front() {
+                self.invalidate(&old);
             }
         }
-
-        let pending = self.pending_dirty.remove(&key).unwrap_or_default();
-        let mut ws = WorkspaceIndex::new_uninitialized(root, store_root);
-        for rel in pending {
-            ws.enqueue_dirty(rel);
-        }
-        let arc = Arc::new(Mutex::new(ws));
-        self.entries.insert(key.clone(), Arc::clone(&arc));
-        self.lru.push_back(key);
-        arc
-    }
-
-    fn record_pending_dirty(&mut self, key: &str, rels: Vec<String>) {
-        if rels.is_empty() {
-            return;
-        }
-        if !self.pending_dirty.contains_key(key)
-            && self.pending_dirty.len() >= MAX_PENDING_DIRTY_WORKSPACES
-        {
-            if let Some(drop_key) = self.pending_dirty.keys().next().cloned() {
-                self.pending_dirty.remove(&drop_key);
-            }
-        }
-        let set = self.pending_dirty.entry(key.to_string()).or_default();
-        for rel in rels {
-            if rel.is_empty() || set.len() >= MAX_DIRTY_QUEUE {
-                set.clear();
-                set.insert(String::new());
-                break;
-            }
-            set.insert(rel);
-        }
+        let ws = Arc::new(Workspace {
+            root,
+            store: ledger::store_for(&store_root),
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            retired: AtomicBool::new(false),
+            writer: Mutex::new(()),
+            #[cfg(test)]
+            after_walk: Mutex::default(),
+        });
+        self.entries.insert(key, Arc::clone(&ws));
+        ws
     }
 
     fn invalidate(&mut self, key: &str) {
-        self.entries.remove(key);
-        self.pending_dirty.remove(key);
-        if let Some(pos) = self.lru.iter().position(|k| k == key) {
-            self.lru.remove(pos);
+        self.lru.retain(|k| k != key);
+        if let Some(ws) = self.entries.remove(key) {
+            ws.retire();
         }
     }
 }
 
 fn registry() -> &'static Mutex<IndexRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(IndexRegistry::default()))
+}
+
+// A slot is one generation. Only its worker can mutate the index, and only
+// while the index is private. A query never waits for a walk or compression.
+struct Workspace {
+    root: PathBuf,
+    store: ledger::StorePaths,
+    state: Mutex<State>,
+    wake: Condvar,
+    retired: AtomicBool,
+    writer: Mutex<()>,
+    #[cfg(test)]
+    after_walk: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[derive(Default)]
+struct State {
+    watcher: Option<DirWatcher>,
+    index: Option<Arc<WorkspaceIndex>>,
+    pending: Changes,
+    running: bool,
+    disabled: bool,
+}
+
+#[derive(Default)]
+struct Changes {
+    paths: HashSet<String>,
+    full: bool,
+}
+
+impl Changes {
+    fn any(&self) -> bool {
+        self.full || !self.paths.is_empty()
+    }
+
+    fn enqueue(&mut self, rel: String) {
+        if self.full {
+            return;
+        }
+        if rel.is_empty()
+            || crate::walk::changes_visibility(&rel)
+            || self.paths.len() >= MAX_DIRTY_QUEUE
+        {
+            self.paths.clear();
+            self.full = true;
+        } else {
+            self.paths.insert(rel);
+        }
+    }
+}
+
+impl State {
+    fn drain(&mut self, root: &Path) -> bool {
+        let Some(watcher) = &self.watcher else {
+            return false;
+        };
+        self.merge(root, watcher.drain())
+    }
+
+    fn merge(&mut self, root: &Path, delta: crate::watcher::WatchDelta) -> bool {
+        if delta.failed {
+            self.disabled = true;
+            return false;
+        }
+        if delta.needs_full_rescan {
+            self.pending.enqueue(String::new());
+        } else {
+            for path in delta.dirty_paths {
+                self.pending
+                    .enqueue(watch_relative(root, &path).unwrap_or_default());
+            }
+        }
+        !delta.busy
+    }
+}
+
+// Evictions can overlap a retiring worker. Count those workers too; there is
+// no unbounded work queue and a later query can retry a missed admission.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct WorkerPermit;
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Workspace {
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.wake.notify_one();
+        // Fence an atomic replacement already in progress, never a build or gzip.
+        drop(self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn schedule(self: &Arc<Self>, state: &mut State) {
+        if state.disabled || self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        if state.running {
+            self.wake.notify_one();
+            return;
+        }
+        let previous = WORKERS.fetch_add(1, Ordering::Acquire);
+        let permit = WorkerPermit;
+        if previous >= MAX_WORKSPACES {
+            return;
+        }
+        let ws = Arc::clone(self);
+        state.running = std::thread::Builder::new()
+            .name("forge-search-index".into())
+            .spawn(move || {
+                let _permit = permit;
+                ws.run();
+            })
+            .is_ok();
+    }
+
+    fn candidates(self: &Arc<Self>, terms: &[&str], insensitive: bool) -> Option<Vec<PathBuf>> {
+        let mut state = self.state.try_lock().ok()?;
+        if state.disabled || self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        let settled = state.drain(&self.root);
+        if state.index.is_none() || state.pending.any() {
+            self.schedule(&mut state);
+            return None;
+        }
+        if !settled {
+            return None;
+        }
+        state.index.as_ref()?.query_candidates(terms, insensitive)
+    }
+
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.watcher.is_none() {
+            drop(state);
+            // Arm before both hydration and enumeration. Forge writes queue in
+            // the slot even while the watcher is starting or the index is private.
+            let watcher = DirWatcher::start(self.root.clone());
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.disabled = watcher.is_none();
+            state.watcher = watcher;
+        }
+        let mut unsaved = false;
+        while !state.disabled && !self.retired.load(Ordering::Acquire) {
+            if state.index.is_none() || state.pending.any() {
+                let previous = state.index.take();
+                let changes = std::mem::take(&mut state.pending);
+                drop(state);
+                let result = self.build(previous, changes);
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((index, changed)) = result else {
+                    // A partial walk or overlapping transaction must not publish.
+                    // Retry from disk on demand, not in a tight failure loop.
+                    break;
+                };
+                unsaved |= changed;
+                state.drain(&self.root);
+                if self.retired.load(Ordering::Acquire) || state.disabled {
+                    break;
+                }
+                // If new changes arrived, the next pass takes this image back
+                // under the same lock. No reader can observe the intermediate state.
+                state.index = Some(Arc::new(index));
+                continue;
+            }
+            if !unsaved {
+                break;
+            }
+            // Publish to readers before saving. Coalesce bursts, including
+            // notifications that arrive without a foreground query.
+            let (guard, timeout) = self
+                .wake
+                .wait_timeout_while(state, SAVE_DELAY, |s| {
+                    !s.pending.any() && !self.retired.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if !timeout.timed_out() || !state.drain(&self.root) || state.pending.any() {
+                continue;
+            }
+            let image = Arc::clone(state.index.as_ref().unwrap());
+            drop(state);
+            // If a custom data directory is itself searchable, rewriting the
+            // cache would feed its own change back into the worker forever.
+            let target = self.store.dir.join(INDEX_FILE_NAME);
+            let searchable = relative_forward(&self.root, &target).is_some_and(|rel| {
+                image.path_to_id.contains_key(&path_key(&rel))
+            });
+            let encoded = if searchable {
+                None
+            } else {
+                image.encode(&self.retired)
+            };
+            drop(image);
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.drain(&self.root) || state.pending.any() {
+                continue;
+            }
+            drop(state);
+            if let Some(bytes) = encoded {
+                let _write = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.retired.load(Ordering::Acquire) {
+                    let _ = ledger::atomic_write(&target, &bytes);
+                }
+            }
+            unsaved = false;
+            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drain(&self.root);
+        }
+        state.running = false;
+        self.wake.notify_all();
+    }
+
+    fn build(
+        &self,
+        previous: Option<Arc<WorkspaceIndex>>,
+        changes: Changes,
+    ) -> Option<(WorkspaceIndex, bool)> {
+        let cold = previous.is_none();
+        let mut index = match previous {
+            Some(image) => Arc::try_unwrap(image).ok()?,
+            None => WorkspaceIndex::new(self.root.clone()),
+        };
+        let dirty = (!cold && !changes.full).then_some(changes.paths);
+        let hydrated =
+            cold && index.hydrate_from_disk(&self.store.dir.join(INDEX_FILE_NAME), &self.retired);
+        let changed = ledger::with_consistent_read(&self.store, || {
+            let changed = index.reconcile(dirty, &self.retired);
+            #[cfg(test)]
+            if let Some(hook) = self.after_walk.lock().unwrap().take() {
+                hook();
+            }
+            Ok(changed)
+        })
+        .ok()?;
+        if index.over_budget() {
+            // A query on a huge tree must not continuously rebuild the same
+            // oversized prefix. Eviction/reset allows a fresh attempt.
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .disabled = true;
+        }
+        Some((index, changed? || (cold && !hydrated)))
+    }
 }
 
 struct IndexedFile {
@@ -142,16 +354,13 @@ struct IndexedFile {
 
 struct WorkspaceIndex {
     root: PathBuf,
-    store_root: String,
-    initialized: bool,
+    postings: usize,
+    path_bytes: usize,
     files: Vec<Option<IndexedFile>>,
     free_ids: Vec<u32>,
     path_to_id: HashMap<String, u32>,
     trigrams: HashMap<[u8; 3], Vec<u32>>,
     always_match: Vec<u32>,
-    watcher: Option<DirWatcher>,
-    dirty_queue: HashSet<String>,
-    needs_full_rescan: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -170,123 +379,40 @@ struct PersistedFileMeta {
 }
 
 impl WorkspaceIndex {
-    fn new_uninitialized(root: PathBuf, store_root: String) -> Self {
+    fn new(root: PathBuf) -> Self {
         Self {
             root,
-            store_root,
-            initialized: false,
+            postings: 0,
+            path_bytes: 0,
             files: Vec::new(),
             free_ids: Vec::new(),
             path_to_id: HashMap::new(),
             trigrams: HashMap::new(),
             always_match: Vec::new(),
-            watcher: None,
-            dirty_queue: HashSet::new(),
-            needs_full_rescan: true,
         }
     }
 
-    fn ensure_initialized(&mut self) {
-        if self.initialized {
-            return;
-        }
-        self.initialized = true;
-        // Start the OS directory watcher BEFORE hydrating/walking so concurrent
-        // modifications during startup are captured in WatchDelta.
-        self.watcher = DirWatcher::start(self.root.clone());
-        if self.watcher.is_none() {
-            // Without an OS directory watcher, external edits cannot be detected
-            // incrementally. Skip disk hydration so `sync` bypasses cleanly and
-            // callers fall back to a single direct walk without double I/O + hashing.
-            self.dirty_queue.clear();
-            self.needs_full_rescan = true;
-            return;
-        }
-
-        self.hydrate_from_disk();
-        // Never trust a persisted negative based only on length and mtime.
-        self.needs_full_rescan = true;
-    }
-
-    fn enqueue_dirty(&mut self, rel: String) {
-        if rel.is_empty() || is_ignore_config_file(&rel) {
-            self.dirty_queue.clear();
-            self.needs_full_rescan = true;
-            return;
-        }
-        if self.needs_full_rescan {
-            return;
-        }
-        if !self.dirty_queue.contains(&rel) {
-            if self.dirty_queue.len() >= MAX_DIRTY_QUEUE {
-                self.dirty_queue.clear();
-                self.needs_full_rescan = true;
-            } else {
-                self.dirty_queue.insert(rel);
-            }
-        }
-    }
-
-    fn sync(&mut self) -> bool {
-        self.ensure_initialized();
-
-        let Some(watcher) = &self.watcher else {
-            self.dirty_queue.clear();
-            self.needs_full_rescan = true;
-            return false;
-        };
-        let delta = watcher.drain();
-        if delta.needs_full_rescan {
-            self.dirty_queue.clear();
-            self.needs_full_rescan = true;
-        } else {
-            for abs in delta.dirty_paths {
-                if let Some(rel) = normalize_rel_path(&self.root, &abs) {
-                    self.enqueue_dirty(rel);
-                }
-            }
-        }
-
-        self.apply_pending_reconcile()
-    }
-
-    fn apply_pending_reconcile(&mut self) -> bool {
-        if !self.needs_full_rescan && self.dirty_queue.is_empty() {
-            return true;
-        }
-        let dirty = std::mem::take(&mut self.dirty_queue);
-        let full = self.needs_full_rescan;
-        self.needs_full_rescan = false;
-        match self.reconcile(if full { None } else { Some(dirty) }) {
-            Some(true) => {
-                self.save_to_disk();
-                true
-            }
-            Some(false) => true,
-            // Let the normal walk report errors and partial results. Do not
-            // serve or persist a partial index as a complete candidate list.
-            None => {
-                self.needs_full_rescan = true;
-                false
-            }
-        }
-    }
-
-    fn reconcile(&mut self, dirty: Option<HashSet<String>>) -> Option<bool> {
+    fn reconcile(&mut self, dirty: Option<HashSet<String>>, retired: &AtomicBool) -> Option<bool> {
         // Walk only the branches leading to changed paths. Starting at the
         // workspace root preserves ignore precedence, anchored rules, excluded
         // parents and symlink pruning, even for files not seen on the last walk.
         let mut pending = HashSet::new();
         let mut visit = HashSet::new();
+        let mut visit_bytes = 0;
         if let Some(paths) = &dirty {
             for rel in paths {
                 let path = self.root.join(rel);
                 if path.is_dir() {
-                    return self.reconcile(None);
+                    return self.reconcile(None, retired);
                 }
                 pending.insert(path_key(rel));
                 for ancestor in path.ancestors() {
-                    visit.insert(path_key(&to_forward_slash(ancestor)));
+                    let key = path_key(&to_forward_slash(ancestor));
+                    visit_bytes += key.len();
+                    if visit_bytes > MAX_PATH_BYTES {
+                        return self.reconcile(None, retired);
+                    }
+                    visit.insert(key);
                     if ancestor == self.root {
                         break;
                     }
@@ -296,11 +422,14 @@ impl WorkspaceIndex {
             pending.extend(self.path_to_id.keys().cloned());
         }
         let full = dirty.is_none();
-        let walker = crate::search_v2::workspace_walk(&self.root, move |path| {
+        let walker = crate::walk::builder(&self.root, move |path| {
             full || visit.contains(&path_key(&to_forward_slash(path)))
         });
         let mut changed = false;
         for entry in walker.build() {
+            if retired.load(Ordering::Acquire) {
+                return None;
+            }
             let entry = entry.ok()?;
             if entry.error().is_some() {
                 return None;
@@ -309,28 +438,48 @@ impl WorkspaceIndex {
                 continue;
             }
             let path = entry.path();
-            let rel = to_forward_slash(path.strip_prefix(&self.root).ok()?);
+            let rel = crate::paths::relative_utf8(&self.root, path)?;
             let key = path_key(&rel);
             pending.remove(&key);
             let bytes = read_indexable(path, entry.metadata().ok()?.len());
             let digest = bytes.as_deref().map(crate::guard::sha256_hex);
-            if self.path_to_id.get(&key)
+            if self
+                .path_to_id
+                .get(&key)
                 .and_then(|&id| self.files[id as usize].as_ref())
-                .is_some_and(|file| file.rel_path == rel && file.digest == digest)
+                .is_some_and(|file| {
+                    file.rel_path == rel
+                        && file.digest == digest
+                        && (file.always_match
+                            || !file.trigrams.is_empty()
+                            || bytes.as_ref().is_some_and(|b| b.len() < 3))
+                })
             {
                 continue;
             }
-            let (always_match, trigrams) = bytes.as_deref()
+            let (always_match, trigrams) = bytes
+                .as_deref()
                 .map(extract_file_trigrams)
                 .unwrap_or_else(|| (true, Vec::new()));
-            self.insert_indexed(IndexedFile { rel_path: rel, digest, always_match, trigrams });
+            self.insert_indexed(IndexedFile {
+                rel_path: rel,
+                digest,
+                always_match,
+                trigrams,
+            })?;
             changed = true;
         }
         if !full && !pending.is_empty() {
             // A deleted directory can produce just one notification.
-            let descendants: Vec<_> = self.path_to_id.keys().filter(|key| {
-                key.match_indices('/').any(|(i, _)| pending.contains(&key[..i]))
-            }).cloned().collect();
+            let descendants: Vec<_> = self
+                .path_to_id
+                .keys()
+                .filter(|key| {
+                    key.match_indices('/')
+                        .any(|(i, _)| pending.contains(&key[..i]))
+                })
+                .cloned()
+                .collect();
             pending.extend(descendants);
         }
         for key in pending {
@@ -339,7 +488,14 @@ impl WorkspaceIndex {
         Some(changed)
     }
 
-    fn insert_indexed(&mut self, file: IndexedFile) {
+    fn over_budget(&self) -> bool {
+        self.files.len() > MAX_FILES
+            || self.postings > MAX_POSTINGS
+            || self.path_bytes > MAX_PATH_BYTES
+            || self.trigrams.len() > MAX_DISTINCT_GRAMS
+    }
+
+    fn insert_indexed(&mut self, file: IndexedFile) -> Option<()> {
         let key = path_key(&file.rel_path);
         let id = if let Some(&existing_id) = self.path_to_id.get(&key) {
             self.detach_file_postings(existing_id);
@@ -354,21 +510,32 @@ impl WorkspaceIndex {
             next
         };
 
+        self.postings += file.trigrams.len();
+        self.path_bytes += file.rel_path.len();
+        if self.over_budget() {
+            return None;
+        }
         if file.always_match {
             insert_sorted(&mut self.always_match, id);
         } else {
             for &gram in &file.trigrams {
                 let list = self.trigrams.entry(gram).or_default();
                 insert_sorted(list, id);
+                if self.trigrams.len() > MAX_DISTINCT_GRAMS {
+                    return None;
+                }
             }
         }
         self.files[id as usize] = Some(file);
+        Some(())
     }
 
     fn detach_file_postings(&mut self, id: u32) {
         let Some(old) = self.files.get_mut(id as usize).and_then(|slot| slot.take()) else {
             return;
         };
+        self.postings -= old.trigrams.len();
+        self.path_bytes -= old.rel_path.len();
         if old.always_match {
             remove_sorted(&mut self.always_match, id);
         } else {
@@ -395,28 +562,8 @@ impl WorkspaceIndex {
         true
     }
 
-    fn clear_index(&mut self) {
-        self.files.clear();
-        self.free_ids.clear();
-        self.path_to_id.clear();
-        self.trigrams.clear();
-        self.always_match.clear();
-    }
-
-    fn index_file_path(&self) -> PathBuf {
-        ledger::store_for(&self.store_root)
-            .dir
-            .join(INDEX_FILE_NAME)
-    }
-
-    fn save_to_disk(&self) {
-        let store = ledger::store_for(&self.store_root);
-        if std::fs::create_dir_all(&store.dir).is_err() {
-            return;
-        }
-
+    fn encode(&self, retired: &AtomicBool) -> Option<Vec<u8>> {
         let mut header_files = Vec::with_capacity(self.path_to_id.len());
-        let mut trigram_total_bytes: usize = 0;
 
         for slot in &self.files {
             let Some(file) = slot.as_ref() else { continue };
@@ -425,7 +572,6 @@ impl WorkspaceIndex {
             } else {
                 file.trigrams.len()
             };
-            trigram_total_bytes = trigram_total_bytes.saturating_add(count * 3);
             header_files.push(PersistedFileMeta {
                 rel_path: file.rel_path.clone(),
                 digest: file.digest.clone(),
@@ -439,24 +585,25 @@ impl WorkspaceIndex {
             extractor_version: EXTRACTOR_VERSION,
             files: header_files,
         };
-        let Ok(header_json) = serde_json::to_vec(&header) else {
-            return;
-        };
-        let Ok(header_len) = u32::try_from(header_json.len()) else {
-            return;
-        };
-
+        let header_json = serde_json::to_vec(&header).ok()?;
+        if header_json.len() > MAX_PERSIST_HEADER_BYTES {
+            return None;
+        }
+        let header_len = header_json.len() as u32;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         if encoder.write_all(PERSIST_MAGIC).is_err()
             || encoder.write_all(&header_len.to_le_bytes()).is_err()
             || encoder.write_all(&header_json).is_err()
         {
-            return;
+            return None;
         }
 
-        let mut raw_buf = Vec::with_capacity(trigram_total_bytes.min(1024 * 1024));
+        let mut raw_buf = Vec::with_capacity((self.postings * 3).min(1024 * 1024));
         for slot in &self.files {
             let Some(file) = slot.as_ref() else { continue };
+            if retired.load(Ordering::Acquire) {
+                return None;
+            }
             if file.always_match || file.trigrams.is_empty() {
                 continue;
             }
@@ -466,31 +613,35 @@ impl WorkspaceIndex {
                 raw_buf.extend_from_slice(gram);
             }
             if encoder.write_all(&raw_buf).is_err() {
-                return;
+                return None;
             }
         }
 
-        let Ok(compressed) = encoder.finish() else {
-            return;
-        };
-        let path = store.dir.join(INDEX_FILE_NAME);
-        let _ = ledger::atomic_write(&path, &compressed);
+        encoder.finish().ok()
     }
 
-    fn hydrate_from_disk(&mut self) -> bool {
-        let path = self.index_file_path();
-        let Ok(compressed) = std::fs::read(&path) else {
+    fn hydrate_from_disk(&mut self, path: &Path, retired: &AtomicBool) -> bool {
+        let Ok(mut file) = std::fs::File::open(path) else {
             return false;
         };
-        if self.load_from_compressed(&compressed) {
+        let mut compressed = Vec::new();
+        if (&mut file)
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut compressed)
+            .is_err()
+            || compressed.len() as u64 > MAX_SNAPSHOT_BYTES
+        {
+            return false;
+        }
+        if self.load_from_compressed(&compressed, retired) {
             true
         } else {
-            self.clear_index();
+            *self = Self::new(self.root.clone());
             false
         }
     }
 
-    fn load_from_compressed(&mut self, compressed: &[u8]) -> bool {
+    fn load_from_compressed(&mut self, compressed: &[u8], retired: &AtomicBool) -> bool {
         let mut decoder = GzDecoder::new(compressed);
 
         let mut magic = [0u8; 4];
@@ -514,19 +665,23 @@ impl WorkspaceIndex {
         let Ok(header) = serde_json::from_slice::<PersistedHeader>(&header_json) else {
             return false;
         };
-        if header.schema_version != SCHEMA_VERSION
-            || header.extractor_version != EXTRACTOR_VERSION
+        if header.schema_version != SCHEMA_VERSION || header.extractor_version != EXTRACTOR_VERSION
         {
             return false;
         }
 
-        self.clear_index();
+        if header.files.len() > MAX_FILES {
+            return false;
+        }
         self.files.reserve(header.files.len());
         self.path_to_id.reserve(header.files.len());
 
         let mut raw_buf: Vec<u8> = Vec::new();
         for meta in header.files {
-            if meta.rel_path.is_empty() {
+            if retired.load(Ordering::Acquire)
+                || meta.rel_path.is_empty()
+                || !meta.always_match && meta.digest.is_none()
+            {
                 return false;
             }
             let key = path_key(&meta.rel_path);
@@ -550,24 +705,30 @@ impl WorkspaceIndex {
                     return false;
                 }
                 for chunk in raw_buf.chunks_exact(3) {
-                    trigrams.push([chunk[0], chunk[1], chunk[2]]);
+                    let gram = [chunk[0], chunk[1], chunk[2]];
+                    if trigrams.last().is_some_and(|last| *last >= gram) {
+                        return false;
+                    }
+                    trigrams.push(gram);
                 }
             }
 
-            self.insert_indexed(IndexedFile {
-                rel_path: meta.rel_path,
-                digest: meta.digest,
-                always_match: meta.always_match,
-                trigrams,
-            });
+            if self
+                .insert_indexed(IndexedFile {
+                    rel_path: meta.rel_path,
+                    digest: meta.digest,
+                    always_match: meta.always_match,
+                    trigrams,
+                })
+                .is_none()
+            {
+                return false;
+            }
         }
 
         // Ensure there are no unexpected trailing bytes.
         let mut extra = [0u8; 1];
-        match decoder.read(&mut extra) {
-            Ok(0) => true,
-            _ => false,
-        }
+        matches!(decoder.read(&mut extra), Ok(0))
     }
 
     fn query_candidates(&self, literal_terms: &[&str], insensitive: bool) -> Option<Vec<PathBuf>> {
@@ -647,31 +808,21 @@ pub fn mark_dirty(workspace_root: &str, paths: &[PathBuf]) {
         return;
     };
 
-    let rels: Vec<String> = paths
-        .iter()
-        .filter_map(|p| normalize_rel_path(&root, p))
-        .collect();
-    if rels.is_empty() {
-        return;
-    }
-
-    let existing = {
-        let mut reg = registry()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ws) = reg.get_existing(&key) {
-            Some(ws)
-        } else {
-            reg.record_pending_dirty(&key, rels.clone());
-            None
+    // A root without a slot will always receive a full content check on first use.
+    let ws = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(&key)
+        .cloned();
+    if let Some(ws) = ws {
+        let mut state = ws.state.lock().unwrap_or_else(|e| e.into_inner());
+        for path in paths {
+            state
+                .pending
+                .enqueue(watch_relative(&root, path).unwrap_or_default());
         }
-    };
-
-    if let Some(ws) = existing {
-        let mut guard = ws.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        for rel in rels {
-            guard.enqueue_dirty(rel);
-        }
+        ws.schedule(&mut state);
     }
 }
 
@@ -680,15 +831,14 @@ pub fn mark_dirty(workspace_root: &str, paths: &[PathBuf]) {
 /// `always_match`), deduplicated and sorted.
 ///
 /// Returns `None` when trigram pre-filtering does not apply (empty terms, any
-/// term < 3 bytes, case-insensitive non-ASCII term, invalid workspace root, or
-/// OS directory watcher unavailable), signaling the caller to fall back to a
-/// full walk.
+/// term < 3 bytes, case-insensitive non-ASCII term, invalid workspace root)
+/// or when the index is cold, dirty or unverified. The caller must walk.
 pub fn candidate_files(
     workspace_root: &str,
     literal_terms: &[&str],
     insensitive: bool,
 ) -> Option<Vec<PathBuf>> {
-    if literal_terms.is_empty() {
+    if !cfg!(windows) || literal_terms.is_empty() {
         return None;
     }
     for &term in literal_terms {
@@ -702,18 +852,11 @@ pub fn candidate_files(
         return None;
     }
 
-    let ws = {
-        let mut reg = registry()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reg.get_or_create(key, root, store_root)
-    };
-
-    let mut guard = ws.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !guard.sync() {
-        return None;
-    }
-    guard.query_candidates(literal_terms, insensitive)
+    let ws = registry()
+        .try_lock()
+        .ok()?
+        .get_or_create(key, root, store_root);
+    ws.candidates(literal_terms, insensitive)
 }
 
 /// Removes the cached workspace entry (stopping its watcher and freeing memory).
@@ -732,9 +875,10 @@ pub fn invalidate_all() {
     let mut reg = registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    reg.entries.clear();
+    for (_, ws) in reg.entries.drain() {
+        ws.retire();
+    }
     reg.lru.clear();
-    reg.pending_dirty.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -746,13 +890,19 @@ fn read_indexable(path: &Path, size: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    std::fs::File::open(path).ok()?.take(MAX_INDEXED_FILE_BYTES + 1)
-        .read_to_end(&mut bytes).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_INDEXED_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     (bytes.len() as u64 <= MAX_INDEXED_FILE_BYTES).then_some(bytes)
 }
 
 fn extract_file_trigrams(bytes: &[u8]) -> (bool, Vec<[u8; 3]>) {
-    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() || contains_unicode_ascii_case_fold(bytes) {
+    if bytes.contains(&0)
+        || std::str::from_utf8(bytes).is_err()
+        || contains_unicode_ascii_case_fold(bytes)
+    {
         return (true, Vec::new());
     }
     if bytes.len() < 3 {
@@ -775,7 +925,13 @@ fn extract_file_trigrams(bytes: &[u8]) -> (bool, Vec<[u8; 3]>) {
 
     let grams = packed
         .into_iter()
-        .map(|v| [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8])
+        .map(|v| {
+            [
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+            ]
+        })
         .collect();
     (false, grams)
 }
@@ -795,7 +951,13 @@ fn extract_query_trigrams(bytes: &[u8]) -> Vec<[u8; 3]> {
     packed.dedup();
     packed
         .into_iter()
-        .map(|v| [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8])
+        .map(|v| {
+            [
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+            ]
+        })
         .collect()
 }
 
@@ -864,6 +1026,9 @@ fn insert_sorted(list: &mut Vec<u32>, id: u32) {
 fn remove_sorted(list: &mut Vec<u32>, id: u32) {
     if let Ok(pos) = list.binary_search(&id) {
         list.remove(pos);
+        if list.capacity() > 16.max(list.len() * 4) {
+            list.shrink_to_fit();
+        }
     }
 }
 
@@ -888,153 +1053,16 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
 // Path & metadata helpers
 // ---------------------------------------------------------------------------
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let raw = path.to_string_lossy();
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
-
 fn resolve_workspace_root(workspace_root: &str) -> Option<(String, PathBuf, String)> {
     let trimmed = workspace_root.trim();
     if trimmed.is_empty() {
         return None;
     }
     let raw = Path::new(trimmed);
-    let root = match std::fs::canonicalize(raw) {
-        Ok(canon) => strip_verbatim_prefix(canon),
-        Err(_) => strip_verbatim_prefix(raw.to_path_buf()),
-    };
+    let canonical = raw.canonicalize().unwrap_or_else(|_| raw.to_path_buf());
+    let root = native_path(&canonical).into_owned();
     let store_root = root.to_string_lossy().into_owned();
-    let key = canonical_workspace_key(&store_root);
-    Some((key, root, store_root))
-}
-
-fn canonical_workspace_key(root: &str) -> String {
-    #[cfg(windows)]
-    {
-        let mut s = root.replace('/', "\\").to_lowercase();
-        while s.len() > 3 && s.ends_with('\\') {
-            s.pop();
-        }
-        s
-    }
-    #[cfg(not(windows))]
-    {
-        let mut s = root.to_string();
-        while s.len() > 1 && s.ends_with('/') {
-            s.pop();
-        }
-        s
-    }
-}
-
-fn path_key(rel: &str) -> String {
-    #[cfg(windows)]
-    {
-        rel.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        rel.to_string()
-    }
-}
-
-fn to_forward_slash(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-#[cfg(any(windows, test))]
-fn component_eq_case_insensitive(a: Component<'_>, b: Component<'_>) -> bool {
-    match (a, b) {
-        (Component::Prefix(pa), Component::Prefix(pb)) => {
-            pa.as_os_str().to_string_lossy().to_lowercase()
-                == pb.as_os_str().to_string_lossy().to_lowercase()
-        }
-        (Component::RootDir, Component::RootDir) => true,
-        (Component::CurDir, Component::CurDir) => true,
-        (Component::ParentDir, Component::ParentDir) => true,
-        (Component::Normal(na), Component::Normal(nb)) => {
-            na.to_string_lossy().to_lowercase() == nb.to_string_lossy().to_lowercase()
-        }
-        _ => false,
-    }
-}
-
-#[cfg(any(windows, test))]
-fn strip_prefix_case_insensitive(root: &Path, path: &Path) -> Option<String> {
-    let mut root_comps = root.components().filter(|c| !matches!(c, Component::CurDir));
-    let mut path_comps = path.components().filter(|c| !matches!(c, Component::CurDir));
-    for rc in &mut root_comps {
-        let pc = path_comps.next()?;
-        if !component_eq_case_insensitive(rc, pc) {
-            return None;
-        }
-    }
-    let mut tail = Vec::new();
-    for pc in path_comps {
-        match pc {
-            Component::Normal(seg) => tail.push(seg.to_string_lossy().into_owned()),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(tail.join("/"))
-}
-
-fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
-    if path.is_relative() {
-        let mut parts: Vec<String> = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        return Some(parts.join("/"));
-    }
-
-    let clean_path = strip_verbatim_prefix(path.to_path_buf());
-    if let Ok(stripped) = clean_path.strip_prefix(root) {
-        return Some(to_forward_slash(stripped));
-    }
-
-    #[cfg(windows)]
-    {
-        let clean_root = strip_verbatim_prefix(root.to_path_buf());
-        if let Some(rel) = strip_prefix_case_insensitive(&clean_root, &clean_path) {
-            return Some(rel);
-        }
-    }
-
-    if let Ok(canon) = std::fs::canonicalize(&clean_path) {
-        let canon = strip_verbatim_prefix(canon);
-        if let Ok(stripped) = canon.strip_prefix(root) {
-            return Some(to_forward_slash(stripped));
-        }
-        #[cfg(windows)]
-        {
-            let clean_root = strip_verbatim_prefix(root.to_path_buf());
-            if let Some(rel) = strip_prefix_case_insensitive(&clean_root, &canon) {
-                return Some(rel);
-            }
-        }
-    }
-
-    None
-}
-
-fn is_ignore_config_file(rel: &str) -> bool {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    base.eq_ignore_ascii_case(".gitignore") || base.eq_ignore_ascii_case(".ignore")
+    Some((crate::paths::native_key(&root), root, store_root))
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,7 +1094,7 @@ mod tests {
             let data_dir = base.join("data");
             std::fs::create_dir_all(&root).unwrap();
             std::fs::create_dir_all(&data_dir).unwrap();
-            let root = strip_verbatim_prefix(std::fs::canonicalize(&root).unwrap());
+            let root = native_path(&root.canonicalize().unwrap()).into_owned();
             Self { root, data_dir }
         }
 
@@ -1101,7 +1129,7 @@ mod tests {
 
     fn naive_scan(root: &Path, terms: &[&str], insensitive: bool) -> BTreeSet<PathBuf> {
         let mut out = BTreeSet::new();
-        let builder = crate::search_v2::workspace_walk(root, |_| true);
+        let builder = crate::walk::builder(root, |_| true);
         for entry in builder.build().flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
@@ -1123,49 +1151,206 @@ mod tests {
         out
     }
 
-    #[cfg(windows)]
-    fn test_candidate_files(
-        workspace_root: &str,
-        literal_terms: &[&str],
-        insensitive: bool,
-    ) -> Option<Vec<PathBuf>> {
-        candidate_files(workspace_root, literal_terms, insensitive)
+    fn slot(root: &str) -> Arc<Workspace> {
+        let (key, root, store_root) = resolve_workspace_root(root).unwrap();
+        registry()
+            .lock()
+            .unwrap()
+            .get_or_create(key, root, store_root)
     }
 
-    #[cfg(not(windows))]
-    fn test_candidate_files(
-        workspace_root: &str,
-        literal_terms: &[&str],
-        insensitive: bool,
-    ) -> Option<Vec<PathBuf>> {
-        if literal_terms.is_empty() {
-            return None;
+    fn wait_idle(ws: &Workspace) {
+        let state = ws.state.lock().unwrap();
+        let (state, _) = ws
+            .wake
+            .wait_timeout_while(state, Duration::from_secs(5), |s| s.running)
+            .unwrap();
+        assert!(!state.running, "index worker did not finish");
+    }
+
+    // These assertions exercise the actual published candidates and disk image,
+    // never a direct walk standing in for an index hit. Only tests wait for save.
+    fn test_candidate_files(root: &str, terms: &[&str], insensitive: bool) -> Option<Vec<PathBuf>> {
+        let ws = slot(root);
+        #[cfg(not(windows))]
+        {
+            // Other platforms test the same builder with explicit mark_dirty.
+            ws.state.lock().unwrap().watcher = Some(DirWatcher::test_only());
         }
-        for &term in literal_terms {
-            if term.len() < 3 || (insensitive && !term.is_ascii()) {
-                return None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            #[cfg(windows)]
+            let result = candidate_files(root, terms, insensitive);
+            #[cfg(not(windows))]
+            let result = ws.candidates(terms, insensitive);
+            if result.is_some()
+                || terms.is_empty()
+                || terms
+                    .iter()
+                    .any(|s| s.len() < 3 || insensitive && !s.is_ascii())
+            {
+                wait_idle(&ws);
+                return result;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no published candidates for {terms:?}"
+            );
+            wait_idle(&ws);
+            std::thread::yield_now();
         }
-        let (key, root, store_root) = resolve_workspace_root(workspace_root)?;
-        if !root.is_dir() {
-            return None;
-        }
-        let ws = {
-            let mut reg = registry()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            reg.get_or_create(key, root, store_root)
+    }
+
+    #[cfg(windows)]
+    fn pause_after_walk(
+        ws: &Workspace,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (walked, ready) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        *ws.after_walk.lock().unwrap() = Some(Box::new(move || {
+            walked.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        (ready, resume)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paused_build_serves_the_real_walk_then_merges_changes_before_publication() {
+        let _lock = ledger::test_lock();
+        let fixture = TestWorkspace::new("during-build");
+        ledger::use_test_data_dir(&fixture.data_dir);
+        let root = fixture.root_str();
+        fixture.write("a.txt", "obsoleteName");
+        fixture.write("deleted.txt", "obsoleteName");
+        fixture.write("skip.bin", b"\0");
+        let ws = slot(&root);
+        let (walked, resume) = pause_after_walk(&ws);
+        assert!(candidate_files(&root, &["obsoleteName"], false).is_none());
+        walked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let a = fixture.write("a.txt", "newName");
+        let b = fixture.write("b.txt", "newName");
+        let deleted = fixture.remove("deleted.txt");
+        mark_dirty(&root, &[a.clone(), deleted]);
+        mark_dirty(&root, std::slice::from_ref(&b));
+        // A waiting foreground request or a second publisher would fail here.
+        assert!(candidate_files(&root, &["newName"], false).is_none());
+        let query = || {
+            crate::query::query(
+                &serde_json::json!({"root": root, "dsl": "search(\"newName\")"}),
+                &crate::v2::CursorStore::default(),
+            )
+            .unwrap()
         };
-        let mut guard = ws.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.initialized {
-            guard.initialized = true;
-            guard.hydrate_from_disk();
-            guard.needs_full_rescan = true;
+        let cold = query();
+        assert_eq!(cold.0["items"][0]["path"], "a.txt");
+        assert_eq!(cold.0["items"][1]["path"], "b.txt");
+        assert_eq!(cold.0["sources"][0]["skipReasons"]["binaryNul"], 1);
+        assert!(!ws.store.dir.join(INDEX_FILE_NAME).exists());
+        resume.send(()).unwrap();
+        wait_idle(&ws);
+        let skip = fixture.root.join("skip.bin");
+        assert_eq!(
+            candidate_files(&root, &["newName"], false).unwrap(),
+            vec![a, b, skip.clone()]
+        );
+        assert_eq!(
+            candidate_files(&root, &["obsoleteName"], false).unwrap(),
+            vec![skip]
+        );
+        assert_eq!(cold, query());
+        let mut disk = WorkspaceIndex::new(fixture.root.clone());
+        assert!(disk.hydrate_from_disk(&ws.store.dir.join(INDEX_FILE_NAME), &ws.retired));
+        assert_eq!(
+            disk.query_candidates(&["newName"], false),
+            candidate_files(&root, &["newName"], false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retired_worker_cannot_overwrite_replacement_or_serve_its_old_snapshot() {
+        let _lock = ledger::test_lock();
+        let fixture = TestWorkspace::new("reset-building");
+        ledger::use_test_data_dir(&fixture.data_dir);
+        let root = fixture.root_str();
+        fixture.write("a.txt", "oldGeneration");
+        let old = slot(&root);
+        let (walked, resume) = pause_after_walk(&old);
+        assert!(candidate_files(&root, &["oldGeneration"], false).is_none());
+        walked.recv_timeout(Duration::from_secs(5)).unwrap();
+        invalidate_workspace(&root);
+        let fresh = fixture.write("a.txt", "newGeneration");
+        assert_eq!(
+            test_candidate_files(&root, &["newGeneration"], false).unwrap(),
+            vec![fresh]
+        );
+        let path = old.store.dir.join(INDEX_FILE_NAME);
+        let replacement = std::fs::read(&path).unwrap();
+        resume.send(()).unwrap();
+        wait_idle(&old);
+        assert!(old.candidates(&["oldGeneration"], false).is_none());
+        assert_eq!(std::fs::read(path).unwrap(), replacement);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn crossed_ledger_generation_rejects_publish_then_retries_on_demand() {
+        let _lock = ledger::test_lock();
+        let fixture = TestWorkspace::new("generation");
+        ledger::use_test_data_dir(&fixture.data_dir);
+        let root = fixture.root_str();
+        let file = fixture.write("a.txt", "versionA");
+        let ws = slot(&root);
+        let (walked, resume) = pause_after_walk(&ws);
+        assert!(candidate_files(&root, &["versionA"], false).is_none());
+        walked.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::create_dir_all(&ws.store.dir).unwrap();
+        std::fs::write(ws.store.dir.join("transaction.lock"), [0u8]).unwrap();
+        resume.send(()).unwrap();
+        wait_idle(&ws);
+        assert!(ws.state.lock().unwrap().index.is_none());
+        assert!(!ws.store.dir.join(INDEX_FILE_NAME).exists());
+        assert_eq!(
+            test_candidate_files(&root, &["versionA"], false).unwrap(),
+            vec![file]
+        );
+    }
+
+    #[test]
+    fn overflow_rechecks_unlisted_content_and_dead_listener_stays_off() {
+        let _lock = ledger::test_lock();
+        let fixture = TestWorkspace::new("overflow");
+        ledger::use_test_data_dir(&fixture.data_dir);
+        let root = fixture.root_str();
+        let a = fixture.write("a.txt", "original");
+        assert!(test_candidate_files(&root, &["changed"], false)
+            .unwrap()
+            .is_empty());
+        let ws = slot(&root);
+        {
+            let mut state = ws.state.lock().unwrap();
+            for i in 0..=MAX_DIRTY_QUEUE {
+                state.pending.enqueue(format!("unrelated-{i}"));
+            }
+            assert!(state.pending.full && state.pending.paths.is_empty());
+            fixture.write("a.txt", "changed");
         }
-        if !guard.apply_pending_reconcile() {
-            return None;
+        assert!(ws.candidates(&["changed"], false).is_none());
+        assert_eq!(
+            test_candidate_files(&root, &["changed"], false).unwrap(),
+            vec![a]
+        );
+        ws.state.lock().unwrap().merge(
+            &fixture.root,
+            crate::watcher::WatchDelta {
+                failed: true,
+                ..Default::default()
+            },
+        );
+        for _ in 0..2 {
+            assert!(ws.candidates(&["changed"], false).is_none());
         }
-        guard.query_candidates(literal_terms, insensitive)
     }
 
     #[test]
@@ -1176,7 +1361,10 @@ mod tests {
 
         ws.write("src/alpha.rs", "pub fn AlphaEngine() { let x = 42; }\n");
         ws.write("src/beta.ts", "export const betaService = 'HelloWorld';\n");
-        ws.write("src/gamma.py", "def gamma_worker():\n    return '中文标识符'\n");
+        ws.write(
+            "src/gamma.py",
+            "def gamma_worker():\n    return '中文标识符'\n",
+        );
         ws.write("src/kelvin.txt", "temperature Key value\n");
         ws.write("src/unrelated.md", "nothing matching here at all\n");
         ws.write("src/tiny.txt", "hi");
@@ -1204,7 +1392,10 @@ mod tests {
             .collect();
         let naive = naive_scan(&ws.root, terms, false);
         assert_eq!(naive.len(), 2);
-        assert!(naive.is_subset(&cands), "zero false negatives for multi-term OR");
+        assert!(
+            naive.is_subset(&cands),
+            "zero false negatives for multi-term OR"
+        );
         assert!(!cands.contains(&ws.root.join("src/unrelated.md")));
 
         // 3. Case-insensitive ASCII + Unicode Kelvin sign fold
@@ -1288,14 +1479,42 @@ mod tests {
         ws.write("src/.gitignore", "/generated.ts\n");
         let root = ws.root_str();
         for marker in ["beforeMarker", "afterMarker"] {
-            let expected = vec![ws.write("generated.ts", marker), ws.write("src/target/header.ts", marker)];
+            let expected = vec![
+                ws.write("generated.ts", marker),
+                ws.write("src/target/header.ts", marker),
+            ];
             let ignored = ws.write("src/generated.ts", marker);
             mark_dirty(&root, &[expected[0].clone(), expected[1].clone(), ignored]);
-            assert_eq!(test_candidate_files(&root, &[marker], false).unwrap(), expected);
+            assert_eq!(
+                test_candidate_files(&root, &[marker], false).unwrap(),
+                expected
+            );
         }
         ws.write("src/.gitignore", "");
         mark_dirty(&root, &[ws.root.join("src/.gitignore")]);
-        assert_eq!(test_candidate_files(&root, &["afterMarker"], false).unwrap().len(), 3);
+        assert_eq!(
+            test_candidate_files(&root, &["afterMarker"], false)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn artifact_marker_changes_invalidate_sibling_postings() {
+        let _lock = ledger::test_lock();
+        let ws = TestWorkspace::new("marker");
+        ledger::use_test_data_dir(&ws.data_dir);
+        let root = ws.root_str();
+        let source = ws.write(".dump/sub/live.ts", "markerProbe");
+        let paths = || test_candidate_files(&root, &["markerProbe"], false).unwrap();
+        assert_eq!(paths(), [source.clone()]);
+        let marker = ws.write(".dump/_dsh", "");
+        mark_dirty(&root, std::slice::from_ref(&marker));
+        assert!(paths().is_empty());
+        std::fs::remove_file(&marker).unwrap();
+        mark_dirty(&root, &[marker]);
+        assert_eq!(paths(), [source]);
     }
 
     #[test]
@@ -1306,12 +1525,27 @@ mod tests {
         let root = ws.root_str();
         let path = ws.write("same.ts", "staleOne");
         let time = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(test_candidate_files(&root, &["staleOne"], false).unwrap().len(), 1);
+        assert_eq!(
+            test_candidate_files(&root, &["staleOne"], false)
+                .unwrap()
+                .len(),
+            1
+        );
         invalidate_workspace(&root);
         ws.write("same.ts", "freshTwo");
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
-        assert_eq!(test_candidate_files(&root, &["freshTwo"], false).unwrap(), vec![path]);
-        assert!(test_candidate_files(&root, &["staleOne"], false).unwrap().is_empty());
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert_eq!(
+            test_candidate_files(&root, &["freshTwo"], false).unwrap(),
+            vec![path]
+        );
+        assert!(test_candidate_files(&root, &["staleOne"], false)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1324,17 +1558,20 @@ mod tests {
         let _f2 = ws.write("src/two.rs", "pub fn other_symbol_beta() {}\n");
         let root_str = ws.root_str();
 
-        // First query builds and persists index.v1.gz
+        // Wait for the first background build and coalesced save.
         let first = test_candidate_files(&root_str, &["persisted_symbol_alpha"], false).unwrap();
         assert_eq!(first, vec![f1.clone()]);
 
         let index_file = ledger::store_for(&root_str).dir.join(INDEX_FILE_NAME);
-        assert!(index_file.is_file(), "index.v1.gz must be persisted on disk");
+        assert!(
+            index_file.is_file(),
+            "index.v1.gz must be persisted on disk"
+        );
 
         // Verify direct hydration succeeds from persisted file
-        let mut hydrated_ws = WorkspaceIndex::new_uninitialized(ws.root.clone(), root_str.clone());
+        let mut hydrated_ws = WorkspaceIndex::new(ws.root.clone());
         assert!(
-            hydrated_ws.hydrate_from_disk(),
+            hydrated_ws.hydrate_from_disk(&index_file, &AtomicBool::new(false)),
             "hydrate_from_disk should load valid index.v1.gz"
         );
         assert_eq!(hydrated_ws.path_to_id.len(), 2);
@@ -1355,9 +1592,9 @@ mod tests {
         assert_eq!(rebuilt, vec![f1.clone()]);
 
         // Verify corrupt file was healed on disk
-        let mut healed_ws = WorkspaceIndex::new_uninitialized(ws.root.clone(), root_str.clone());
+        let mut healed_ws = WorkspaceIndex::new(ws.root.clone());
         assert!(
-            healed_ws.hydrate_from_disk(),
+            healed_ws.hydrate_from_disk(&index_file, &AtomicBool::new(false)),
             "rebuilt index.v1.gz must be valid again"
         );
 
@@ -1405,7 +1642,9 @@ mod tests {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         let mut high_gram = Vec::with_capacity(246_000);
         for _ in 0..245_000 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let idx = ((state >> 33) as usize) % alphabet.len();
             high_gram.push(alphabet[idx]);
         }
@@ -1423,7 +1662,10 @@ mod tests {
 
         // Confirm high_gram actually triggers MAX_UNIQUE_TRIGRAMS -> always_match
         let (is_always, grams) = extract_file_trigrams(&high_gram);
-        assert!(is_always && grams.is_empty(), "high-trigram file should be always_match");
+        assert!(
+            is_always && grams.is_empty(),
+            "high-trigram file should be always_match"
+        );
 
         // All three always_match files must be returned even for a needle absent
         // from plain.rs, while plain.rs is pruned.
@@ -1450,8 +1692,8 @@ mod tests {
         for i in 0..(MAX_WORKSPACES + 1) {
             let ws = TestWorkspace::new(&format!("lru-{i}"));
             ws.write("a.rs", format!("fn lru_marker_{i}() {{}}\n"));
-            let cands = test_candidate_files(&ws.root_str(), &[&format!("lru_marker_{i}")], false)
-                .unwrap();
+            let cands =
+                test_candidate_files(&ws.root_str(), &[&format!("lru_marker_{i}")], false).unwrap();
             assert_eq!(cands.len(), 1);
             spaces.push(ws);
         }
@@ -1473,16 +1715,14 @@ mod tests {
         ws.write("src/lib.rs", "pub fn AlphaEngine() {}\n");
         let root_str = ws.root_str();
 
-        let mut idx = WorkspaceIndex::new_uninitialized(ws.root.clone(), root_str.clone());
-        idx.initialized = true;
-        idx.watcher = None;
-        idx.enqueue_dirty("src/lib.rs".to_string());
-
-        assert!(!idx.sync(), "watcherless index must bypass sync");
-        assert!(!idx.sync(), "repeated watcherless sync must continue bypassing");
-        assert!(idx.files.is_empty(), "must not scan or index files without a watcher");
-        assert!(idx.path_to_id.is_empty());
-        assert!(idx.dirty_queue.is_empty());
+        let idx = slot(&root_str);
+        // Simulate the root going away between admission and watcher startup.
+        std::fs::remove_dir_all(&ws.root).unwrap();
+        assert!(idx.candidates(&["AlphaEngine"], false).is_none());
+        wait_idle(&idx);
+        assert!(idx.candidates(&["AlphaEngine"], false).is_none());
+        let state = idx.state.lock().unwrap();
+        assert!(state.disabled && !state.running && state.index.is_none());
         let index_file = ledger::store_for(&root_str).dir.join(INDEX_FILE_NAME);
         assert!(
             !index_file.exists(),
@@ -1515,66 +1755,39 @@ mod tests {
         let ws = TestWorkspace::new("live-watch");
         ledger::use_test_data_dir(&ws.data_dir);
 
-        let f = ws.write("src/watched.rs", "pub fn before_external_edit() {}\n");
+        let f = ws.write(
+            "src/target/watched.rs",
+            "pub fn before_external_edit() {}\n",
+        );
         let root_str = ws.root_str();
 
         // Warm index and arm DirWatcher
-        let initial = candidate_files(&root_str, &["before_external_edit"], false).unwrap();
+        let initial = test_candidate_files(&root_str, &["before_external_edit"], false).unwrap();
         assert_eq!(initial, vec![f.clone()]);
 
         // Modify file externally WITHOUT calling mark_dirty
-        ws.write("src/watched.rs", "pub fn after_external_edit_xyz() {}\n");
+        ws.write(
+            "src/target/watched.rs",
+            "pub fn after_external_edit_xyz() {}\n",
+        );
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut saw_new = false;
         while std::time::Instant::now() < deadline {
-            let cands = candidate_files(&root_str, &["after_external_edit_xyz"], false).unwrap();
-            if cands.contains(&f) {
+            if candidate_files(&root_str, &["after_external_edit_xyz"], false)
+                .is_some_and(|cands| cands.contains(&f))
+            {
                 saw_new = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(saw_new, "DirWatcher should surface external file edit to workspace_index");
+        assert!(
+            saw_new,
+            "DirWatcher should surface external file edit to workspace_index"
+        );
 
-        let old_cands = candidate_files(&root_str, &["before_external_edit"], false).unwrap();
+        let old_cands = test_candidate_files(&root_str, &["before_external_edit"], false).unwrap();
         assert!(!old_cands.contains(&f));
-    }
-
-    #[test]
-    fn normalize_rel_path_handles_unicode_case_folding_without_panicking() {
-        // U+0130 ('İ', 2 UTF-8 bytes) folds to "i\u{0307}" (3 UTF-8 bytes) and
-        // U+212A ('K', 3 UTF-8 bytes) folds to "k" (1 UTF-8 byte).
-        let root = Path::new("/Users/\u{0130}stanbul/\u{212A}ey/Repo");
-        let child = Path::new("/users/i\u{0307}stanbul/kEy/repo/src/lib.rs");
-        assert_eq!(
-            strip_prefix_case_insensitive(root, child).as_deref(),
-            Some("src/lib.rs")
-        );
-        assert_eq!(
-            strip_prefix_case_insensitive(root, Path::new("/users/i\u{0307}stanbul/key/repo"))
-                .as_deref(),
-            Some("")
-        );
-        assert!(strip_prefix_case_insensitive(
-            root,
-            Path::new("/users/i\u{0307}stanbul/key/repo2/src/lib.rs")
-        )
-        .is_none());
-
-        #[cfg(windows)]
-        {
-            let win_root = Path::new(r"C:\Users\İstanbul\Key\Repo");
-            let win_child = Path::new("c:\\users\\i\u{0307}stanbul\\key\\repo\\src\\mod.rs");
-            assert_eq!(
-                normalize_rel_path(win_root, win_child).as_deref(),
-                Some("src/mod.rs")
-            );
-            let win_same_case_fold = Path::new(r"c:\users\İstanbul\Key\repo\src\a.rs");
-            assert_eq!(
-                normalize_rel_path(win_root, win_same_case_fold).as_deref(),
-                Some("src/a.rs")
-            );
-        }
     }
 }

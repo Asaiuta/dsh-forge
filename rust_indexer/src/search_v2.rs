@@ -15,6 +15,7 @@
 use crate::absence;
 use crate::budget::{output_fit, text_bytes, V2Error, GREP_MAX_MATCHES_PER_FILE, PAGE_BYTES};
 use crate::guard::sha256_hex;
+use crate::paths::{display_path, fold_path_case};
 use crate::render::{
     cap_lines, render_find_items, ContextLine, FindItem, GrepItem as LineGrepItem,
 };
@@ -39,7 +40,6 @@ const WEAK_MAX_ITEMS: usize = 12;
 const WEAK_SCORE_FLOOR: f64 = 150.0;
 /// Single read cap for one scanned file (src/overlay.ts MAX_FILE_BYTES).
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-pub(crate) const VCS_DIRS: &[&str] = &[".git", ".svn", ".hg", ".bzr", ".jj", ".sl"];
 
 // ---------------------------------------------------------------------------
 // File enumeration
@@ -132,7 +132,7 @@ impl WalkEntries {
 
 // Only capacity hints survive a query. Never reuse the file list. This keeps
 // small scopes on the cheaper serial path and new files visible immediately.
-fn adaptive_walk(start: &Path, mode: &str) -> WalkEntries {
+fn adaptive_walk(root: &Path, start: &Path, mode: &str) -> WalkEntries {
     const MIN_PARALLEL_FILES: usize = 256;
     const HINT_LIMIT: usize = 32;
     static HINTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -140,7 +140,7 @@ fn adaptive_walk(start: &Path, mode: &str) -> WalkEntries {
         "off" | "filter" => false,
         _ => HINTS.lock().is_ok_and(|paths| paths.iter().any(|p| p == start)),
     };
-    let entries = walk_entries(start, parallel);
+    let entries = walk_entries(root, start, parallel);
     if let Ok(mut large) = HINTS.lock() {
         large.retain(|p| p != start);
         if entries.files.len() >= MIN_PARALLEL_FILES {
@@ -151,33 +151,9 @@ fn adaptive_walk(start: &Path, mode: &str) -> WalkEntries {
     entries
 }
 
-/// Shared by plain searches, the trigram index and replacement discovery.
-/// Keep the same parent and nested ignore semantics for every enumeration.
-pub(crate) fn workspace_walk(
-    start: &Path,
-    include: impl Fn(&Path) -> bool + Send + Sync + 'static,
-) -> ignore::WalkBuilder {
-    let mut builder = ignore::WalkBuilder::new(start);
-    builder
-        .hidden(false)
-        .ignore(true)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
-        .parents(true)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            include(entry.path())
-                && (!entry.file_type().is_some_and(|kind| kind.is_dir())
-                    || !VCS_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()))
-        });
-    builder
-}
-
-fn walk_entries(start: &Path, parallel: bool) -> WalkEntries {
+fn walk_entries(root: &Path, start: &Path, parallel: bool) -> WalkEntries {
     let mut out = WalkEntries::default();
-    let mut builder = workspace_walk(start, |_| true);
+    let mut builder = crate::walk::scoped(root, start);
     if !parallel || !start.is_dir() {
         for entry in builder.build() { out.record(entry); }
     } else {
@@ -213,22 +189,6 @@ fn walk_entries(start: &Path, parallel: bool) -> WalkEntries {
         out.files.sort_unstable_by(|l,r| l.0.as_os_str().cmp(r.0.as_os_str()));
     }
     out
-}
-
-/// Rel path with forward slashes, relative to `root` (falls back to the full
-/// path for anything outside the root).
-fn rel_of(root: &Path, file: &Path) -> String {
-    file.strip_prefix(root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| file.to_string_lossy().replace('\\', "/"))
-}
-
-fn path_sort_key(path: &str) -> String {
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.to_string()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,7 +828,7 @@ fn overlay_from(root: &Path, map: Option<&Value>) -> Result<Overlay, V2Error> {
     let mut issues = ScanIssues::default();
     for key in object.keys() {
         let abs = crate::paths::workspace_scope(root, key)?;
-        let rel = rel_of(root, &abs);
+        let rel = display_path(root, &abs);
         shadowed.push(rel.clone());
         match std::fs::metadata(&abs) {
             Ok(meta) if meta.is_file() => {
@@ -1321,7 +1281,7 @@ fn scan_tree<M: Matcher + Sync>(
     let scoped: Vec<&(PathBuf, SystemTime)> = files
         .iter()
         .filter(|(file, _)| {
-            let rel = rel_of(root, file);
+            let rel = display_path(root, file);
             glob_keeps(matchers, &rel, file) && !shadow.contains(rel.as_str())
         })
         .collect();
@@ -1334,7 +1294,7 @@ fn scan_tree<M: Matcher + Sync>(
         .par_iter()
         .map(|(file, _)| {
             (
-                rel_of(root, file),
+                display_path(root, file),
                 scan_file(file, matcher, before, after, cap, guard, multiline, literals),
             )
         })
@@ -1385,8 +1345,8 @@ fn scan_tree<M: Matcher + Sync>(
     facts.matched = total_matched;
     facts.files_matched = counts.len();
     walk_items.sort_by(|a, b| {
-        path_sort_key(&a.file)
-            .cmp(&path_sort_key(&b.file))
+        fold_path_case(&a.file)
+            .cmp(&fold_path_case(&b.file))
             .then(a.line.cmp(&b.line))
             .then(a.col.cmp(&b.col))
     });
@@ -1882,12 +1842,12 @@ fn search_page(
                 .collect(),
             issues: ScanIssues::default(),
         },
-        None => adaptive_walk(&start, &mode),
+        None => adaptive_walk(&root, &start, &mode),
     };
     if matches!(req.spec.target, SearchTarget::Name(_)) && !matchers.is_empty() {
         files
             .files
-            .retain(|(file, _)| glob_keeps(&matchers, &rel_of(&root, file), file));
+            .retain(|(file, _)| glob_keeps(&matchers, &display_path(&root, file), file));
     }
     match &req.spec.target {
         SearchTarget::Name(pattern) => {
@@ -1968,7 +1928,7 @@ fn search_name(
     let pattern_chars = pattern_lower.chars().count() as f64;
     let mut rows: Vec<(String, f64, &'static str)> = Vec::new();
     for (file, _) in files {
-        let rel = rel_of(root, file);
+        let rel = display_path(root, file);
         if let Some((score, kind)) = name_score(&rel, &pattern_lower, pattern_chars) {
             rows.push((rel, score, kind));
         }
@@ -1976,7 +1936,7 @@ fn search_name(
     rows.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| path_sort_key(&a.0).cmp(&path_sort_key(&b.0)))
+            .then_with(|| fold_path_case(&a.0).cmp(&fold_path_case(&b.0)))
     });
     // No subsequence match at all: fall back to a ranked character-overlap
     // coincidence list (the old fffind "scattered coincidences" page). Capped
@@ -1987,7 +1947,7 @@ fn search_name(
     if rows.is_empty() {
         fallback = true;
         for (file, _) in files {
-            let rel = rel_of(root, file);
+            let rel = display_path(root, file);
             if let Some(score) = overlap_score(&rel, pattern) {
                 rows.push((rel, score, "overlap"));
             }
@@ -1995,7 +1955,7 @@ fn search_name(
         rows.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| path_sort_key(&a.0).cmp(&path_sort_key(&b.0)))
+                .then_with(|| fold_path_case(&a.0).cmp(&fold_path_case(&b.0)))
         });
         display_omitted = rows.len().saturating_sub(WEAK_MAX_ITEMS) as u64;
         rows.truncate(WEAK_MAX_ITEMS);
@@ -2101,7 +2061,7 @@ fn search_path(
     let matchers = glob_filters(&req.spec.globs)?;
     let mut rels: Vec<(String, SystemTime)> = Vec::new();
     for (file, modified) in files {
-        let rel = rel_of(root, file);
+        let rel = display_path(root, file);
         if !glob_keeps(&matchers, &rel, file) {
             continue;
         }
@@ -2110,7 +2070,7 @@ fn search_path(
     // Old glob order: newest first, then host-equal path order.
     rels.sort_by(|a, b| {
         b.1.cmp(&a.1)
-            .then_with(|| path_sort_key(&a.0).cmp(&path_sort_key(&b.0)))
+            .then_with(|| fold_path_case(&a.0).cmp(&fold_path_case(&b.0)))
     });
     let total_matched = rels.len();
     let facts = ScanFacts {
@@ -2255,7 +2215,7 @@ mod tests {
             }
         }
         let collect = |parallel| {
-            let mut walk = walk_entries(&root, parallel);
+            let mut walk = walk_entries(&root, &root, parallel);
             assert!(walk.issues.complete());
             walk.files.sort();
             walk.files

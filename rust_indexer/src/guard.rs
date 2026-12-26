@@ -3,6 +3,7 @@
 //! the caller asked "are all of these still the bytes I saw".
 
 use crate::budget::V2Error;
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -33,47 +34,72 @@ pub struct GuardOutcome {
     pub mismatches: Vec<Value>,
 }
 
+// Bound in-flight opens, SHA states and out-of-order results even for a
+// direct RPC with more checks than a read page. Use the existing Rayon pool.
+const GUARD_WIDTH: usize = 4;
+
+fn check_one(check: &GuardCheck) -> Result<Option<Value>, V2Error> {
+    let actual = match std::fs::metadata(&check.path) {
+        Ok(meta) if meta.is_file() => match std::fs::File::open(&check.path).and_then(|mut file| {
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher)?;
+            Ok(hex_digest(hasher))
+        }) {
+            Ok(digest) => Some(digest),
+            Err(e) => {
+                return Err(V2Error::eio(
+                    format!("cannot read {}: {e}", check.path),
+                    "check the file is readable, then re-run the guard",
+                ))
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(V2Error::eio(
+                format!("cannot stat {}: {e}", check.path),
+                "check the file is accessible and retry",
+            ))
+        }
+        Ok(_) => {
+            return Err(V2Error::eparam(
+                format!("not a file: {}", check.path),
+                "check a regular file or an absent path",
+            ))
+        }
+    };
+    let matches = if check.expected == "absent" {
+        actual.is_none()
+    } else {
+        actual.as_deref() == Some(check.expected.as_str())
+    };
+    Ok((!matches).then(|| {
+        json!({
+            "path": check.path,
+            "expected": check.expected,
+            "actual": actual,
+        })
+    }))
+}
+
 /// Verify every check against the current disk bytes. A file that no longer
 /// exists is a mismatch with `actual: null`, not an error: the caller needs the
 /// news to re-read, and an error envelope would hide which paths moved.
 pub fn check_all(checks: &[GuardCheck]) -> Result<GuardOutcome, V2Error> {
     let mut mismatches = Vec::new();
-    for check in checks {
-        let actual = match std::fs::metadata(&check.path) {
-            Ok(meta) if meta.is_file() => match std::fs::File::open(&check.path).and_then(|mut file| {
-                let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)?;
-                Ok(hex_digest(hasher))
-            }) {
-                Ok(digest) => Some(digest),
-                Err(e) => {
-                    return Err(V2Error::eio(
-                        format!("cannot read {}: {e}", check.path),
-                        "check the file is readable, then re-run the guard",
-                    ))
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(V2Error::eio(
-                format!("cannot stat {}: {e}", check.path),
-                "check the file is accessible and retry",
-            )),
-            Ok(_) => return Err(V2Error::eparam(
-                format!("not a file: {}", check.path),
-                "check a regular file or an absent path",
-            )),
-        };
-        let matches = if check.expected == "absent" {
-            actual.is_none()
-        } else {
-            actual.as_deref() == Some(check.expected.as_str())
-        };
-        if !matches {
-            mismatches.push(json!({
-                "path": check.path,
-                "expected": check.expected,
-                "actual": actual,
-            }));
+    for group in checks.chunks(GUARD_WIDTH) {
+        if let [check] = group {
+            mismatches.extend(check_one(check)?);
+            continue;
+        }
+        let counters = crate::metrics::current();
+        // Collect the indexed results, not Result<Vec<_>, _>: the first
+        // error and every mismatch must follow caller order, not finish order.
+        let results: Vec<_> = group
+            .par_iter()
+            .map(|check| crate::metrics::scoped(&counters, || check_one(check)))
+            .collect();
+        for result in results {
+            mismatches.extend(result?);
         }
     }
     Ok(GuardOutcome {
@@ -128,6 +154,32 @@ mod tests {
         assert_eq!(out.mismatches[0]["actual"], json!(sha256_hex(b"changed")));
         assert_eq!(out.mismatches[1]["actual"], json!(null));
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn parallel_groups_keep_duplicates_and_first_error_in_input_order() {
+        let file = temp_file("order", &vec![42; 128 * 1024]);
+        let absent = file.with_extension("absent");
+        let mut checks: Vec<_> = (0..11)
+            .map(|i| GuardCheck {
+                path: if i % 3 == 0 { &file } else { &absent }
+                    .to_string_lossy()
+                    .into_owned(),
+                expected: format!("{i:064x}"),
+            })
+            .collect();
+        let outcome = check_all(&checks).unwrap();
+        assert_eq!(outcome.mismatches.len(), checks.len());
+        for (index, mismatch) in outcome.mismatches.iter().enumerate() {
+            assert_eq!(mismatch["expected"], checks[index].expected);
+            assert_eq!(mismatch["actual"].is_null(), index % 3 != 0);
+        }
+        checks[5].path = file.parent().unwrap().to_string_lossy().into_owned();
+        checks[6].path = format!("{}/.", checks[5].path);
+        let error = check_all(&checks).err().unwrap();
+        assert_eq!(error.code, "EPARAM");
+        assert_eq!(error.message, format!("not a file: {}", checks[5].path));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

@@ -2,11 +2,11 @@
 use crate::bindings::{self,Bindings,Match,Resolver};
 use crate::budget::{CURSOR_TOTAL_BYTES,V2Error,json_bytes};
 use crate::source_index::ParsedSource;
-use crate::static_query::{Visit,walk_tree};
+use crate::static_query::{Visit, index::{self, NODE_LIMIT}};
 use serde_json::{Value,json};
 use std::path::Path;
 
-fn is_identifier(kind:&str)->bool {
+pub(crate) fn is_identifier(kind:&str)->bool {
     matches!(kind,"identifier"|"type_identifier"|"field_identifier"|"property_identifier"|
         "shorthand_property_identifier"|"shorthand_property_identifier_pattern"|"namespace_identifier"|
         "package_identifier"|"simple_identifier"|"constant"|"self"|"name")
@@ -43,16 +43,15 @@ pub fn rows(parsed:&ParsedSource,language:&str,absolute:&Path,path:&str,needle:&
     let root=parsed.tree.root_node();
     let source=&parsed.source;
     let aliases=if bindings::is_js(language) && !parsed.partial {
-        Bindings::build(root,source,absolute,binding_name,resolver)
+        Bindings::build(parsed,absolute,binding_name,resolver)
     } else {Bindings::default()};
-    const NODE_LIMIT: usize = 200_000;
     let needs_binding = target_file && !resolver.target_matches(absolute);
     // Resolve imports first: a renamed re-export need not contain the needle.
     // With no possible row, the walk would never prune a subtree.
     if !aliases.has_bindings() && (needs_binding || !source.contains(needle)) {
         return Ok(!aliases.incomplete && root.descendant_count() <= NODE_LIMIT);
     }
-    let finished = walk_tree(root, NODE_LIMIT, |node| {
+    let finished = index::references(parsed, needle, binding_name, &aliases, |node| {
         let kind = node.kind();
         let is_key = matches!(kind, "string" | "string_literal");
         if !is_key && !is_identifier(kind) {

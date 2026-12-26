@@ -50,6 +50,7 @@ mod symbol;
 mod symbols_v2;
 mod trigram;
 mod v2;
+mod walk;
 mod watcher;
 mod workspace_index;
 mod write_impact;
@@ -127,69 +128,6 @@ fn reply(id: &Value, result: Result<(Value, String), budget::V2Error>) -> Value 
     }
 }
 
-const IGNORE_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "out",
-    "target",
-    "vendor",
-    "coverage",
-    ".next",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "tmp",
-    ".cache",
-];
-
-fn walk_code_files_with_errors(root: &str) -> (Vec<String>, usize, bool) {
-    const FILE_LIMIT: usize = 20_000;
-    let mut errors = 0;
-    let mut truncated = false;
-    let mut out = Vec::new();
-    for entry in ignore::WalkBuilder::new(root)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(false)
-        .ignore(false)
-        .parents(false)
-        .hidden(false)
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if !is_dir {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !IGNORE_DIRS.iter().any(|d| *d == name)
-        })
-        .build()
-    {
-        let Ok(entry) = entry else {
-            errors += 1;
-            continue;
-        };
-        if entry.error().is_some() {
-            errors += 1;
-        }
-        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            let s = entry.path().to_string_lossy();
-            if lang::detect_lang(s.as_ref()).is_some() {
-                if out.len() == FILE_LIMIT {
-                    truncated = true;
-                    continue;
-                }
-                out.push(s.into_owned());
-            }
-        }
-    }
-    (out, errors, truncated)
-}
-
 fn dispatch(req: &Value, cursors: &mut v2::CursorStore) -> Value {
     let id = &req["id"];
     let method = req["method"].as_str().unwrap_or("");
@@ -216,29 +154,31 @@ fn dispatch(req: &Value, cursors: &mut v2::CursorStore) -> Value {
 }
 
 fn main() {
-    // The fact walk recurses per syntax level (bounded by facts::js MAX_DEPTH);
-    // give pool threads room so a deep tree declines instead of overflowing.
-    let _ = rayon::ThreadPoolBuilder::new()
-        .stack_size(64 * 1024 * 1024)
-        .build_global();
+    rayon::ThreadPoolBuilder::new()
+        .stack_size(4 * 1024 * 1024)
+        .build_global()
+        .expect("initialize the shared Rayon pool");
     let reader = std::io::stdin().lock();
-    let stdout = std::io::stdout();
-    let served = scheduler::run(reader.lines().map_while(Result::ok), |job, cursors| {
-        // Losing one worker must not strand its callers while stdin waits for more work.
-        // On panic the state of an in-flight mutation is unknown: fail the transport, never retry.
-        let Ok(response) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute(cursors))) else {
-            std::process::exit(1);
-        };
-        // One lock per complete JSONL frame, never held during query execution.
-        let mut writer = BufWriter::new(stdout.lock());
-        if serde_json::to_writer(&mut writer, &response).is_err()
-            || writer.write_all(b"\n").is_err()
-            || writer.flush().is_err()
-        {
-            std::process::exit(1);
-        }
-    });
+    let mut writer = BufWriter::new(std::io::stdout());
+    let served = scheduler::run(
+        reader.lines().map_while(Result::ok),
+        |job, cursors| {
+            // A worker panic leaves in-flight effects unknown. Fail the transport
+            // immediately, even when stdin is idle; never replay the request.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.execute(cursors)))
+                .unwrap_or_else(|_| std::process::exit(1))
+        },
+        move |response| {
+            if serde_json::to_writer(&mut writer, &response).is_err()
+                || writer.write_all(b"\n").is_err()
+                || writer.flush().is_err()
+            {
+                std::process::exit(1);
+            }
+        },
+    );
     if served.is_err() {
         std::process::exit(1);
     }
+    semantic_index::drain();
 }

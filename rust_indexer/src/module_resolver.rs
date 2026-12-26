@@ -408,13 +408,9 @@ impl Modules {
                 _ => continue,
             };
             for target in &rule.targets {
-                let Ok(rel) = target.strip_prefix(&self.root) else {
+                let Some(relative) = crate::paths::relative_utf8(&self.root, target) else {
                     continue;
                 };
-                let Some(rel) = rel.to_str() else {
-                    continue;
-                };
-                let relative = rel.replace('\\', "/");
                 let Some(candidate) = local_join(&self.root, &relative.replacen('*', wildcard, 1))
                 else {
                     continue;

@@ -474,6 +474,14 @@ fn check(store: &StorePaths, session: &str) -> Result<Value, V2Error> {
     )
 }
 
+/// The scheduler and interprocess lock must agree on project read access.
+pub(crate) fn is_read_action(action: &str) -> bool {
+    matches!(
+        action,
+        "info" | "list" | "select" | "check" | "topics" | "members" | "canvas" | "report"
+    )
+}
+
 pub fn project(req: &Value, root: &str) -> Result<(Value, String), V2Error> {
     let session = req["rootSessionId"]
         .as_str()
@@ -514,10 +522,7 @@ pub fn project(req: &Value, root: &str) -> Result<(Value, String), V2Error> {
             return Err(param(&format!("{key} is invalid for {action}")));
         }
     }
-    let writing = matches!(
-        action,
-        "create" | "register" | "archive" | "restore" | "topic" | "todo" | "layer" | "unlayer"
-    );
+    let writing = !is_read_action(action);
     // Compare-and-save under the same interprocess writer lock as the ledger.
     let _writer = writing.then(|| ledger::lock_writer(&store)).transpose()?;
     let workspace = project_id(root)?;

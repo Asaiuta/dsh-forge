@@ -22,12 +22,11 @@ for (const retired of ['eval-worker.cjs', 'eval-worker.py']) {
 // only genuinely stale chunks, which is normally zero to a handful.
 const result = await build({
   entryPoints: [
-    'src-ng/index.ts',
-    'src/http-plugin.ts',
+    'plugin/index.ts',
+    'plugin/http-plugin.ts',
   ],
   outdir: 'lib',
-  // Entries live in two directories (src-ng, src); flatten so src-ng/index.ts
-  // lands at lib/index.js where package.json exports point.
+  // Preserve package exports independently of the source tree.
   entryNames: '[name]',
   chunkNames: 'chunks/[name]-[hash]',
   bundle: true,
@@ -51,10 +50,9 @@ const result = await build({
 // bundle that inlined its own React would render into a different dispatcher
 // than the page it lives in.
 //
-// `src/client` is excluded from tsconfig.json on purpose: react and the
-// primitives are not installable here (they ship inside the app), so a local
-// stub would only confirm the stub. esbuild catches the mechanical errors and
-// the assertions below catch the contract ones.
+// `pnpm run typecheck:web` checks the browser sources against React and the
+// DSH client SDK in devDependencies. The assertions below check the emitted
+// bundle, including the shell loader contract that tsc cannot see.
 // ---------------------------------------------------------------------------
 const CLIENT_ID = 'dsh-forge-ng'  // must match the plugin id — a stale id collides with the old forge's cached client bundle
 
@@ -69,7 +67,7 @@ const platformExternal = [
 ]
 
 await build({
-  entryPoints: ['src/client/index.tsx'],
+  entryPoints: ['web/index.tsx'],
   outfile: 'lib/client.js',
   bundle: true,
   format: 'cjs',
@@ -152,6 +150,7 @@ function javascriptFiles(directory = 'lib') {
 
 let dangling = 0
 for (const file of javascriptFiles()) {
+  if (file.replace(/\\/g, '/') === 'lib/client.js') continue
   const source = readFileSync(file, 'utf8')
   for (const match of source.matchAll(/(?:from\s*|import\s*\(?\s*)["'](\.{1,2}\/[^"']+\.js)["']/g)) {
     if (existsSync(resolve(dirname(file), match[1]))) continue
@@ -160,8 +159,8 @@ for (const file of javascriptFiles()) {
   }
 }
 if (dangling > 0) {
-  console.error(`build produced ${dangling} dangling module reference(s)`)
-  process.exitCode = 1
-} else if (pruned > 0) {
+  throw new Error(`build produced ${dangling} dangling module reference(s)`)
+}
+if (pruned > 0) {
   console.log(`pruned ${pruned} stale build output(s)`)
 }

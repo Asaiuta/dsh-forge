@@ -901,6 +901,7 @@ mod tests {
         let calls = query("unitCallers", json!({"target":"src/计算.ts#sum"}));
         assert_eq!(calls["items"][0]["importRelation"], "direct", "{calls}");
         assert_eq!(calls["items"][1]["importRelation"], "reexport", "{calls}");
+        crate::semantic_index::reset(Some(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -943,6 +944,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "EPARAM");
+        crate::semantic_index::reset(Some(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,7 @@
 //! Shared single-step and composed Query read selector. Keep access rooted,
 //! including when a previously missing batch member appears on a later page.
 use crate::budget::{BatchBudget, V2Error};
+use crate::compact_render::read::ReadDisplay;
 use crate::dsl::{ReadSource, ReadSpec, ReadWindow};
 use crate::read_dispatch::{self, ReadFormat};
 use crate::read_v2::{self, ReadMode};
@@ -16,7 +17,7 @@ pub fn read(
     batch_budget: BatchBudget,
     batch: &mut crate::semantic_index::QueryBatch,
     inherited: Option<&str>,
-) -> Result<(Value, String), V2Error> {
+) -> Result<(Value, ReadDisplay), V2Error> {
     let base = Path::new(root).canonicalize()?;
     let base_str = base.to_string_lossy();
     let mode = match spec {
@@ -93,7 +94,7 @@ pub fn read(
                         offset.unwrap_or(1) as usize,
                         limit.map(|n| n as usize),
                         revision.as_deref(),
-                    );
+                    ).map(|(value, text)| (value, ReadDisplay::Formatted(text)));
                 }
                 // The existing document readers consume protocol fields, not DSL selectors.
                 let mut req = json!({
@@ -106,7 +107,8 @@ pub fn read(
                 if let Some(fields) = req.as_object_mut() {
                     fields.retain(|_, value| !value.is_null());
                 }
-                return crate::documents_v2::read_document(&req);
+                return crate::documents_v2::read_document(&req)
+                    .map(|(value, text)| (value, ReadDisplay::Formatted(text)));
             }
             let hex = format == ReadFormat::Hex;
             ReadMode::Single {

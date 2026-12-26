@@ -633,11 +633,7 @@ pub fn read_document(req: &Value) -> Result<(Value, String), V2Error> {
             ));
         }
     }
-    let display = path
-        .strip_prefix(root)
-        .unwrap_or(&path)
-        .to_string_lossy()
-        .replace('\\', "/");
+    let display = crate::paths::display_path(Path::new(root), &path);
     let notes = match format {
         "xlsx" => vec!["Sparse cells keyed by address. Formula values are cached, formulas are never evaluated. Dates retain their stored values. Offsets count physical row records."],
         "docx" => vec!["Main-body paragraphs and physical table/row/cell coordinates; excludes layout, headers, footers, notes, deleted text and text boxes."],
