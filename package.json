@@ -1,7 +1,7 @@
 {
   "name": "dsh-forge-ng",
   "description": "Rust-backed workspace queries, atomic edit plans and session history for DeepSeek Harness.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -32,6 +32,7 @@
   },
   "files": [
     "lib",
+    "rust_indexer/bin/dsh_forge_indexer.exe",
     "cordis.patch.yml",
     "README.md",
     "docs/DESIGN.md",
