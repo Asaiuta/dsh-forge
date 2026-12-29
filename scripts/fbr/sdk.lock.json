@@ -1,0 +1,23 @@
+{
+  "repository": "git-for-windows/git-sdk-64",
+  "commit": "e5d2be6c34c53e14dbcf15a274e282085dec660b",
+  "runtime": "3.6.12-5",
+  "mtreeSha256": "8f54392298c30b59fa6a4d06a0f0371ed5d1fdde06a2f72e96b8db404b3778a9",
+  "sha256": {
+    "awk.exe": "70ecde4b3f649f913f473b3c8695d0c7c5a587102396c3142ecbd6f071ae8de2",
+    "bash.exe": "c33c40ebb006cdb5f0f651672d577fdf7c785f1141ba7ccdff9d6a1e32001417",
+    "grep.exe": "939e4d11cdcbc2866c5eeb1db5af2a83610244c1d7e62a16eb45ac9e25577407",
+    "msys-2.0.dll": "7bd333bd9d0993372623cd3386dfce42f4f470ef554a9c0dd43f87e9f1ff3f1c",
+    "msys-gcc_s-seh-1.dll": "38118e2bb6231318025efdfd8fc836baa6697e0e9ec9f9ac25deddcdda4bd136",
+    "msys-gmp-10.dll": "e3d88ffc1bd3bb3bdda1d84f3f823e6f0f07c89dfd17e2d003c588f56dd80784",
+    "msys-iconv-2.dll": "26245bdadc04ef282ec7f64a434cb0390a1965da9c2e329cad546926c0510e36",
+    "msys-intl-8.dll": "50f7de0c712d867ddca2c9eb8562ca6ee2d69e120e798ec6126ad29dd1ed5402",
+    "msys-mpfr-6.dll": "a0d6bb59bad6451951e1e58839b17e818f4ce86d029115fb3e72a8b2e0cad269",
+    "msys-ncursesw6.dll": "aef26ffbcd20ee5781c3a5e81265390494090e13561a13336d000d9d5f9a84cb",
+    "msys-pcre2-8-0.dll": "cc42a85562b98b6210adf9360bd07a086668c29d687350b8e2dfb802891c753c",
+    "msys-readline8.dll": "f96d42dea0595e08787f2729686fe7c1f4632e9d245d2f18f7c328ae0e62de7b",
+    "sed.exe": "bcdfe1ebfb79e3e4175feb1dcc0292f30d5143cf83a3af4c00bdc45048d983a7",
+    "uname.exe": "c678ef9dc230475ee3e20618d147d0c70f767622459b15f6a88f3d95f989907b",
+    "wc.exe": "eb549f23748f51f0395ab7ed607b135b8a58150a5e916bdd0872bbdc40704012"
+  }
+}

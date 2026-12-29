@@ -2,11 +2,11 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%5E22.19%20%7C%7C%20%3E%3D24-brightgreen.svg)](https://nodejs.org)
-[![DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.2.0--rc.2-orange.svg)](https://github.com/deepseek-ai)
+[![DeepSeek Harness](https://img.shields.io/badge/DSH-%3E%3D0.4.0--rc.1-orange.svg)](https://github.com/deepseek-ai)
 
 [dsh-forge](https://github.com/Asaiuta/dsh-forge) 的 Rust-first 重写。**forge-core sidecar**（Rust，stdio JSON-lines 协议 v2）执行查询、编辑和事务；TypeScript 接入 DSH 的文件权限、锁、子进程与工具注册。
 
-> **状态** 重写验证版（基于 dsh-forge v0.2.0 脏树快照 + 全场景对比） · 未发布 npm · MIT · Node `^22.19 || >=24`、DSH `>=0.2.0-rc.2`、仅构建时需要 Rust 1.89 或更高版本
+> **状态** 重写验证版（基于 dsh-forge v0.2.0 脏树快照 + 全场景对比） · 未发布 npm · MIT · Node `^22.19 || >=24`、DSH `>=0.4.0-rc.1 <0.5.0`、仅构建时需要 Rust 1.89 或更高版本
 
 ## 架构
 
@@ -117,7 +117,7 @@
 ## 安装
 
 ```bash
-dsh plugin --profile desktop add https://github.com/Asaiuta/dsh-forge/releases/download/v0.3.0/dsh-forge-ng-0.3.0.tgz
+dsh plugin --profile desktop add https://github.com/Asaiuta/dsh-forge/releases/download/v0.3.1/dsh-forge-ng-0.3.1.tgz
 ```
 
 安装包已附带预编译的 Rust sidecar，无需本地 Rust 工具链。重启后 `/forge-ng-status` 查看状态。
